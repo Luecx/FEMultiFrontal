@@ -11,7 +11,7 @@ supernode grouping and therefore `delayed_candidates` and front traffic.
 
 The solver has independent settings: `--ldlt-block-size N` controls the
 numerical panel rank and `--ldlt-supernode-size N` controls the maximum
-supernode amalgamation width. The current tuned defaults are **32 and 64**,
+supernode amalgamation width. The current tuned defaults are **64 and 96**,
 respectively, for both `mfsolve` and the C++ `PivotFactor` API.
 
 The explicit `--ldlt-supernode-size 0` (or `PivotFactor::supernode_size=0`)
@@ -58,7 +58,7 @@ sweep the medians were 9.9674 s (32:32) versus 8.9005 s (32:64) on
 haken, and 0.18761 s versus 0.18464 s on connector_2_quad. All settings
 preserved numerical rank, inertia and small original-system residuals.
 
-**Default selection:** panel=32, supernode=64. Use
+**Historical default selection:** panel=32, supernode=64. Use
 `--ldlt-supernode-size 0` to reproduce legacy coupled-width behavior;
 with panel=32, this means 32:32. This is an empirically tuned default,
 not a universal optimum for all matrix structures and platforms.

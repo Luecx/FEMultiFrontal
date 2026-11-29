@@ -33,6 +33,20 @@ int main() {
     auto seconds = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
     std::cout << std::unitbuf << std::setprecision(12);
     int failures = 0;
+    // Keep the reference path and the individual ablations independent of
+    // changes to the tuned production switches.
+    mf::PivotFactor reference_settings;
+    reference_settings.block_size = 32;
+    reference_settings.supernode_size = 64;
+    reference_settings.pivot_major_cache_refresh = false;
+    reference_settings.simd_cache_apply = false;
+    reference_settings.segmented_extend_add = false;
+    reference_settings.signed_batch_panels = false;
+    reference_settings.signed_batch_skip_diagonal_cache = false;
+    reference_settings.signed_batch_simd_rectangle = false;
+    reference_settings.signed_batch_register_blocking = false;
+    reference_settings.signed_batch_simd_columns = false;
+    reference_settings.signed_batch_width = 16;
     std::vector<int> thread_counts{1};
 #ifdef _OPENMP
     thread_counts.push_back(4);
@@ -62,13 +76,12 @@ int main() {
         if (incompatible) { std::fill(rhs.begin(), rhs.end(), 1.0); }
         for (int threads : thread_counts) {
             const auto symbolic = mf::Symbolic::analyze(matrix.ordering_graph(), threads);
-            mf::PivotFactor factor;
+            auto factor = reference_settings;
             factor.kind = symmetric ? mf::PivotFactor::Kind::Symmetric : mf::PivotFactor::Kind::General;
             factor.threads = threads;
             // This fixture is intentionally constructed to force a delayed
-            // candidate across a 32-wide supernode boundary. With the tuned
-            // 64-wide default the pivot stays inside the enlarged front;
-            // keep the targeted delay contract under the former topology.
+            // candidate across a 32-wide supernode boundary. Keep that
+            // topology for the targeted delay test.
             if (name == "delayed_across_supernode") {
                 factor.supernode_size = 32;
             }
@@ -106,7 +119,7 @@ int main() {
                 // check rank/inertia and independent system residual for all
                 // symmetric cases, including 2x2, delays and FE-like grids.
                 if (symmetric && !incompatible && threads == 1) {
-                    mf::PivotFactor legacy;
+                    auto legacy = reference_settings;
                     legacy.kind = mf::PivotFactor::Kind::Symmetric;
                     legacy.fast_pivoting = false;
                     legacy.tiled_schur = false;
@@ -135,11 +148,11 @@ int main() {
                     }
                 }
                 // With an explicitly configured supernode width equal to the
-                // active policy (normally tuned 64, forced 32 for the targeted
+                // active policy (normally 64, forced 32 for the targeted
                 // cross-supernode-delay test), reconstruct the same factor
                 // bit-for-bit. This guards the C++ API against divergence.
                 if (symmetric && !incompatible && threads == 1 && n >= 96) {
-                    mf::PivotFactor explicitly_matched;
+                    auto explicitly_matched = reference_settings;
                     explicitly_matched.kind = mf::PivotFactor::Kind::Symmetric;
                     explicitly_matched.supernode_size = factor.supernode_size;
                     explicitly_matched.factorize(matrix,symbolic);
@@ -176,7 +189,7 @@ int main() {
                 // Exercise 2x2 pivots, delayed candidates and low-rank
                 // matrices with both the scalar and SIMD candidate rebuilds.
                 if (symmetric && !incompatible && threads == 1 && n >= 96) {
-                    mf::PivotFactor pivot_major;
+                    auto pivot_major = reference_settings;
                     pivot_major.kind = mf::PivotFactor::Kind::Symmetric;
                     pivot_major.supernode_size = factor.supernode_size;
                     pivot_major.pivot_major_cache_refresh = true;
@@ -214,7 +227,7 @@ int main() {
                 // numerical contracts, including delayed 2x2 pivots and
                 // singular test cases, with an independent original residual.
                 if (symmetric && !incompatible && threads == 1 && n >= 96) {
-                    mf::PivotFactor simd;
+                    auto simd = reference_settings;
                     simd.kind = mf::PivotFactor::Kind::Symmetric;
                     simd.supernode_size = factor.supernode_size;
                     simd.pivot_major_cache_refresh = true;
@@ -251,7 +264,7 @@ int main() {
                 // Validate complete factorization across indefinite,
                 // delayed-2x2 and singular examples independently.
                 if (symmetric && !incompatible && threads == 1 && n >= 96) {
-                    mf::PivotFactor segment;
+                    auto segment = reference_settings;
                     segment.kind = mf::PivotFactor::Kind::Symmetric;
                     segment.supernode_size = factor.supernode_size;
                     segment.pivot_major_cache_refresh = true;
@@ -289,7 +302,7 @@ int main() {
                 // 2x2, delayed and singular matrices. Always compare against
                 // the unchanged regular solver on identical symbolic input.
                 if (symmetric && !incompatible && threads == 1 && n >= 96) {
-                    mf::PivotFactor batch;
+                    auto batch = reference_settings;
                     batch.kind = mf::PivotFactor::Kind::Symmetric;
                     batch.supernode_size = factor.supernode_size;
                     batch.pivot_major_cache_refresh = true;
@@ -331,7 +344,7 @@ int main() {
                 // residual; a dense signed fixture must really skip work.
                 if (symmetric && !incompatible && threads == 1 && n >= 96) {
                     for (int batch_width : {16,31}) {
-                        mf::PivotFactor skip;
+                        auto skip = reference_settings;
                         skip.kind = mf::PivotFactor::Kind::Symmetric;
                         skip.supernode_size = factor.supernode_size;
                         skip.pivot_major_cache_refresh = true;
@@ -373,7 +386,8 @@ int main() {
                 // Widths exercise vector boundaries and scalar tails.
                 if (symmetric && !incompatible && n >= 96) {
                     for (int batch_width : {8,16,31}) {
-                        mf::PivotFactor reference, simd;
+                        auto reference = reference_settings;
+                        auto simd = reference_settings;
                         for (auto* variant : {&reference,&simd}) {
                             variant->kind = mf::PivotFactor::Kind::Symmetric;
                             variant->threads = threads;
@@ -427,7 +441,8 @@ int main() {
                 // as well as actual 4x4 tile coverage on the dense fixture.
                 if (symmetric && !incompatible && n >= 96) {
                     for (int batch_width : {8,16,31}) {
-                        mf::PivotFactor reference, tiled;
+                        auto reference = reference_settings;
+                        auto tiled = reference_settings;
                         for (auto* variant : {&reference,&tiled}) {
                             variant->kind = mf::PivotFactor::Kind::Symmetric;
                             variant->threads = threads;
@@ -482,7 +497,8 @@ int main() {
                 // with the same rectangular update kernel on both sides.
                 if (symmetric && !incompatible && n >= 96) {
                     for (int batch_width : {8,16,31}) {
-                        mf::PivotFactor reference, tiled;
+                        auto reference = reference_settings;
+                        auto tiled = reference_settings;
                         for (auto* variant : {&reference,&tiled}) {
                             variant->kind = mf::PivotFactor::Kind::Symmetric;
                             variant->threads = threads;
@@ -540,7 +556,7 @@ int main() {
                 // operators, while holding every other flag fixed.
                 if (symmetric && !incompatible && threads == 1 && n >= 96) {
                   for (int ablation=0; ablation<2; ++ablation) {
-                    mf::PivotFactor previous;
+                    auto previous = reference_settings;
                     previous.kind = mf::PivotFactor::Kind::Symmetric;
                     previous.supernode_size = factor.supernode_size;
                     previous.fast_contribution_copy = (ablation != 0);

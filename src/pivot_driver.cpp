@@ -39,19 +39,20 @@ int run_pivot_driver(int argc, char** argv) {
     int threads = 1;
     double rank_tolerance = 1e-12;
     double pivot_tolerance = 0.1;
-    int ldlt_block_size = 32;
-    int ldlt_supernode_size = 64; // Tuned default; 0 follows --ldlt-block-size (legacy).
+    const PivotFactor defaults;
+    int ldlt_block_size = defaults.block_size;
+    int ldlt_supernode_size = defaults.supernode_size;
     bool fast_pivoting = true, tiled_schur = true, relaxed_supernodes = true;
     bool cached_pivot_rows = true;
-    bool pivot_major_cache_refresh = false;
-    bool simd_cache_apply = false;
-    bool segmented_extend_add = false;
-    bool signed_batch_panels = false;
-    bool signed_batch_skip_diagonal_cache = false;
-    bool signed_batch_simd_rectangle = false;
-    bool signed_batch_register_blocking = false;
-    bool signed_batch_simd_columns = false;
-    int signed_batch_width = 16;
+    bool pivot_major_cache_refresh = defaults.pivot_major_cache_refresh;
+    bool simd_cache_apply = defaults.simd_cache_apply;
+    bool segmented_extend_add = defaults.segmented_extend_add;
+    bool signed_batch_panels = defaults.signed_batch_panels;
+    bool signed_batch_skip_diagonal_cache = defaults.signed_batch_skip_diagonal_cache;
+    bool signed_batch_simd_rectangle = defaults.signed_batch_simd_rectangle;
+    bool signed_batch_register_blocking = defaults.signed_batch_register_blocking;
+    bool signed_batch_simd_columns = defaults.signed_batch_simd_columns;
+    int signed_batch_width = defaults.signed_batch_width;
     bool indexed_schur = true;
     bool fast_contribution_copy = true;
     bool fast_front_prepare = true;
@@ -80,6 +81,14 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--ldlt-signed-batch-simd-rectangle") { signed_batch_simd_rectangle = true; }
         else if (option == "--ldlt-signed-batch-register-blocking") { signed_batch_register_blocking = true; }
         else if (option == "--ldlt-signed-batch-simd-columns") { signed_batch_simd_columns = true; }
+        else if (option == "--ldlt-no-pivot-major-cache-refresh") { pivot_major_cache_refresh = false; }
+        else if (option == "--ldlt-no-simd-cache-apply") { simd_cache_apply = false; }
+        else if (option == "--ldlt-no-segmented-extend-add") { segmented_extend_add = false; }
+        else if (option == "--ldlt-no-signed-batch-panels") { signed_batch_panels = false; }
+        else if (option == "--ldlt-no-signed-batch-skip-diagonal-cache") { signed_batch_skip_diagonal_cache = false; }
+        else if (option == "--ldlt-no-signed-batch-simd-rectangle") { signed_batch_simd_rectangle = false; }
+        else if (option == "--ldlt-no-signed-batch-register-blocking") { signed_batch_register_blocking = false; }
+        else if (option == "--ldlt-no-signed-batch-simd-columns") { signed_batch_simd_columns = false; }
         else if (option == "--ldlt-signed-batch-width" && i + 1 < argc) { signed_batch_width = std::stoi(argv[++i]); }
         else if (option == "--ldlt-no-relaxed-supernodes") { relaxed_supernodes = false; }
         else if (option == "--analyze-only") { analyze_only = true; }

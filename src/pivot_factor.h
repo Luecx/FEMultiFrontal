@@ -40,6 +40,8 @@ struct PivotBlock {
  *
  * The multipliers for a pivot occupy [lower_begin,lower_begin+lower_count)
  * in packed_lower_rows and the corresponding values start at value_begin.
+ * Dense columns in one panel can reference overlapping suffixes of a single
+ * row list, while their multiplier values occupy separate ranges.
  * Scalar pivots store one coefficient per row; 2x2 pivots store two.
  * This avoids per-pivot heap allocations in the blocked LDLT path.
  */
@@ -74,8 +76,8 @@ struct PivotFactor {
     double pivot_tolerance = 0.1;
     int    threads         = 1;
     // 1 selects the original scalar LDLT; >=2 enables blocked multifrontal LDLT.
-    int    block_size      = 32; // Default numerical Schur-panel rank.
-    int    supernode_size  = 64; // Default max supernode width; 0 follows block_size (legacy).
+    int    block_size      = 64; // Default numerical Schur-panel rank.
+    int    supernode_size  = 96; // Default max supernode width; 0 follows block_size (legacy).
     // Independent performance switches permit exact A/B comparisons.
     // The general LU and scalar LDLT paths are unaffected.
     bool fast_pivoting = true;
@@ -84,15 +86,15 @@ struct PivotFactor {
     bool fast_contribution_copy = true; // Optimized packed outgoing triangle; false runs exact original.
     bool fast_front_prepare = true; // Merge sorted frontal row patterns; false uses original sort/unique.
     bool cached_pivot_rows = true; // Incrementally updated lookahead rows and diagonals.
-    bool pivot_major_cache_refresh = false; // Experimental rank-major SIMD rebuild of lookahead cache.
-    bool simd_cache_apply = false; // Experimental AVX2 contiguous-run updates for retained candidate rows.
-    bool segmented_extend_add = false; // Experimental contiguous-run child-to-parent packed assembly.
-    bool signed_batch_panels = false; // Experimental stable signed 1x1 LDLT batch with exact threshold checks.
-    bool signed_batch_skip_diagonal_cache = false; // Skip batch diagonal maintenance if a flush is mandatory.
-    bool signed_batch_simd_rectangle = false; // AVX2/FMA rectangular batch workspace updates.
-    bool signed_batch_register_blocking = false; // Four-row AVX2 rectangle kernel, requires SIMD rectangle.
-    bool signed_batch_simd_columns = false; // Packed pivot column threshold and multiplier SIMD.
-    int signed_batch_width = 16; // Max speculative pivots per dense working panel (up to block_size-1).
+    bool pivot_major_cache_refresh = true; // Rank-major SIMD rebuild of the lookahead cache.
+    bool simd_cache_apply = true; // AVX2 contiguous-run updates for retained candidate rows.
+    bool segmented_extend_add = true; // Contiguous-run child-to-parent packed assembly.
+    bool signed_batch_panels = true; // Stable signed 1x1 LDLT batch with exact threshold checks.
+    bool signed_batch_skip_diagonal_cache = true; // Skip batch diagonal maintenance if a flush is mandatory.
+    bool signed_batch_simd_rectangle = true; // AVX2/FMA rectangular batch workspace updates.
+    bool signed_batch_register_blocking = true; // Four-row AVX2 rectangle kernel, requires SIMD rectangle.
+    bool signed_batch_simd_columns = true; // Packed pivot column threshold and multiplier SIMD.
+    int signed_batch_width = 63; // Max speculative pivots per dense working panel (up to block_size-1).
     bool relaxed_supernodes = true;
 
     // Legacy per-pivot representation for scalar LDLT and general LU.

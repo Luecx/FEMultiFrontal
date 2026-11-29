@@ -1,7 +1,7 @@
-# Experimental signed LDLT batch panels
+# Signed LDLT batch panels
 
-This experiment adds a **strictly opt-in** multi-pivot front-local fast path for
-symmetric pivoted LDLT. The pre-existing 1x1/2x2 threshold-pivoted path,
+This is a multi-pivot front-local fast path for symmetric pivoted LDLT.
+The 1x1/2x2 threshold-pivoted path,
 inertia/rank estimation and packed Schur update remain the fallback. It is
 **not** an SPD/Cholesky conversion and it never regularizes a pivot.
 
@@ -35,30 +35,31 @@ updates may cost more than the cache they replace.
 
 ## Controls
 
-- `--ldlt-signed-batch-panels`: enable experiment; **off by default**.
-- `--ldlt-signed-batch-width N`: width of the trial panel (4..256; default 16).
+- `--ldlt-no-signed-batch-panels` disables batch panels.
+- `--ldlt-signed-batch-width N` sets the maximum trial width (4..256, default 63).
+  The actual width is also limited by the number of eligible pivots and the numerical panel rank minus one.
+- The diagonal-cache, rectangular SIMD, register-blocking and SIMD-column optimizations are enabled
+  by default. Each has a corresponding `--ldlt-no-...` switch for ablations.
 - `signed_batch_attempts` / `signed_batch_pivots`: diagnostics in the
   standard solver summary.
 
-The experiment applies only to blocked symmetric LDLT with fast pivoting
+Batch panels apply only to blocked symmetric LDLT with fast pivoting
 enabled and `block_size >= 5`. Scalar LDLT and LU are unchanged.
 
 ## Warp9 paired benchmark
 
 ```bash
-git fetch origin
-git switch perf/ldlt-signed-batch-panels && git pull --ff-only
 make -B -j8 WITH_OPENMP=0 all check \
   CXXFLAGS="-O3 -march=native -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic"
 
 taskset -c 90 python3 benchmarks/compare_ldlt_fastpath.py \
   benchmark/indefinite/haken.mtx.zst --binary build/native/mfsolve \
-  --threads 1 --ordering nd --cpu 90 --rounds 8 --warmups 2 \
+  --threads 1 --ordering nd --cpu 90 --rounds 8 --warmups 2 --block-size 32 --supernode-size 64 \
   --signed-batch-ablation --signed-batch-width 16
 
 taskset -c 90 python3 benchmarks/compare_ldlt_fastpath.py \
   benchmark/indefinite/connector_2_quad.mtx.zst --binary build/native/mfsolve \
-  --threads 1 --ordering nd --cpu 90 --rounds 8 --warmups 2 \
+  --threads 1 --ordering nd --cpu 90 --rounds 8 --warmups 2 --block-size 32 --supernode-size 64 \
   --signed-batch-ablation --signed-batch-width 16
 ```
 
@@ -67,7 +68,3 @@ The paired harness enables both previously merged cache optimizations in
 equal numerical rank and inertia as well as independent original-system
 residuals. Try `--signed-batch-width 8`, `16`, `24` and `30` as separate
 controlled A/B experiments, not by changing supernode width simultaneously.
-
-**Do not merge** before numerical CI is green, both matrices are benchmarked,
-and a sustained end-to-end speedup is demonstrated. A larger fast-pivot count
-alone does not establish an optimization.

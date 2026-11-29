@@ -23,6 +23,16 @@ LEGACY = (
     "--ldlt-no-pivot-cache",
     "--ldlt-no-relaxed-supernodes",
 )
+TUNED_SWITCHES = (
+    "pivot-major-cache-refresh",
+    "simd-cache-apply",
+    "segmented-extend-add",
+    "signed-batch-panels",
+    "signed-batch-skip-diagonal-cache",
+    "signed-batch-simd-rectangle",
+    "signed-batch-register-blocking",
+    "signed-batch-simd-columns",
+)
 METRIC = re.compile(r"\b(\w+)=([^\s]+)")
 
 def main():
@@ -32,7 +42,8 @@ def main():
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--rounds", type=int, default=6)
     parser.add_argument("--warmups", type=int, default=1)
-    parser.add_argument("--block-size", type=int, default=32)
+    parser.add_argument("--block-size", type=int, default=64)
+    parser.add_argument("--supernode-size", type=int, help="Override the solver's default maximum supernode width")
     parser.add_argument("--ablations", action="store_true", help="Compare PR23 baseline with the pivot-cache-only candidate")
     parser.add_argument("--indexed-ablation", action="store_true",
                         help="Compare current production Schur kernel with new packed-indexed kernel")
@@ -50,7 +61,7 @@ def main():
                         help="Compare signed batches with and without redundant diagonal cache updates")
     parser.add_argument("--signed-batch-ablation", action="store_true",
                         help="Compare merged-main cache path with signed threshold batch panels")
-    parser.add_argument("--signed-batch-width", type=int, default=16)
+    parser.add_argument("--signed-batch-width", type=int, default=63)
     parser.add_argument("--segmented-extend-add-ablation", action="store_true",
                         help="Compare segmented vs scalar child-to-parent extend-add on top of both cache optimizations")
     parser.add_argument("--contribution-copy-ablation", action="store_true",
@@ -86,6 +97,8 @@ def main():
             "--pivot-tolerance", str(args.pivot_tolerance),
             "--rank-tolerance", str(args.rank_tolerance),
         ]
+        if args.supernode_size is not None:
+            command += ["--ldlt-supernode-size", str(args.supernode_size)]
         if args.cpu is not None:
             command = ["taskset", "-c", str(args.cpu)] + command
 
@@ -130,11 +143,25 @@ def main():
             {"legacy": LEGACY, "candidate": ()}
         )
         labels = list(variants)
+        # Explicitly reconstruct the predecessor for incremental ablations.
+        # The indexed kernel, copy and front-preparation ablations instead
+        # hold the production tuning fixed in both runs.
+        isolate_tuned_switches = any((
+            args.ablations, args.pivot_major_cache_ablation, args.simd_cache_apply_ablation,
+            args.segmented_extend_add_ablation, args.signed_batch_ablation,
+            args.signed_batch_skip_diagonal_ablation, args.signed_batch_simd_rectangle_ablation,
+            args.signed_batch_register_blocking_ablation, args.signed_batch_simd_columns_ablation,
+        ))
 
         batch_diagnostics = {}
 
         def measure(label):
             flags = variants[label]
+            if isolate_tuned_switches or label == "legacy":
+                flags += tuple(
+                    "--ldlt-no-" + switch for switch in TUNED_SWITCHES
+                    if "--ldlt-" + switch not in flags
+                )
             completed = subprocess.run(
                 command + list(flags), check=True, capture_output=True,
                 text=True, env=env,
