@@ -10,6 +10,7 @@
 
 #include "general_matrix.h"
 #include "symbolic.h"
+#include "memory.h"
 
 #include <array>
 #include <cstddef>
@@ -94,6 +95,10 @@ struct PivotFactor {
     bool signed_batch_simd_rectangle = true; // AVX2/FMA rectangular batch workspace updates.
     bool signed_batch_register_blocking = true; // Four-row AVX2 rectangle kernel, requires SIMD rectangle.
     bool signed_batch_simd_columns = true; // Packed pivot column threshold and multiplier SIMD.
+    bool prefer_huge_pages = false; // Best-effort THP on large packed factors/fronts.
+    bool reuse_front_memory = false; // Bounded serial pool for consumed frontal buffers.
+    std::size_t huge_page_hints_accepted = 0;
+    std::size_t front_pool_hits = 0, front_pool_reused_bytes = 0, front_pool_peak_bytes = 0;
     int signed_batch_subpanel = 8; // 1: incumbent rank-one updates; >1: deferred rectangular rank-k.
     int signed_batch_width = 63; // Max speculative pivots per dense working panel (up to block_size-1).
     bool relaxed_supernodes = true;
@@ -104,8 +109,8 @@ struct PivotFactor {
     // Blocked symmetric LDLT: contiguous metadata, row IDs, and multipliers.
     // The one/two values per row depend on PackedSymmetricPivot::size.
     std::vector<PackedSymmetricPivot> packed_blocks;
-    std::vector<int> packed_lower_rows;
-    std::vector<double> packed_lower_values;
+    memory::Indices packed_lower_rows;
+    memory::Values packed_lower_values;
     int rank                 = 0;
     int positive_directions  = 0;
     int negative_directions  = 0;
