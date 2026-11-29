@@ -61,3 +61,15 @@ FEMF_LDLT_TRACE_SCHUR=1 on a serial mfsolve run writes one SCHUR_TRACE row
 per nonempty flush to stderr: owner,width,origin,rank,active,first,last,runs,
 internal_holes,tile,wall_s. Trace I/O is outside the individual Schur timer,
 but the total factorization time is not comparable to an untraced run.
+
+## Compiler-isolation experiment
+
+The production tiled Schur implementation in src/ldlt_tiled_front.cpp is
+restored byte-for-byte to c5c6ad7. Tile transfers are compiled separately in
+src/ldlt_tile_transfer.cpp. The six experimental hole kernels are moved to
+benchmarks/ldlt_holes.cpp and linked only into ldlt_kernels, not mfsolve.
+No mathematical changes or dispatch changes are made. This isolates possible
+compiler inlining/register-allocation changes caused by adding unrelated
+instantiations. Compare clean builds with identical flags; link layout and
+runtime CPU effects are still possible confounders. The microbenchmark
+still times both production references and all six experimental variants.

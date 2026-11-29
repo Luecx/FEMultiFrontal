@@ -28,14 +28,14 @@ all: $(BUILD_DIR)/mfsolve
 
 microbench: $(BUILD_DIR)/ldlt_kernels
 
-$(BUILD_DIR)/ldlt_kernels: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/ldlt_kernels.o
+$(BUILD_DIR)/ldlt_kernels: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/ldlt_kernels.o $(BUILD_DIR)/benchmarks/ldlt_holes.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
 $(BUILD_DIR)/benchmarks/%.o: benchmarks/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
--include $(BUILD_DIR)/benchmarks/ldlt_kernels.d
+-include $(BUILD_DIR)/benchmarks/ldlt_kernels.d $(BUILD_DIR)/benchmarks/ldlt_holes.d
 
 $(BUILD_DIR)/mfsolve: $(LIB_OBJECTS) $(BUILD_DIR)/main.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
