@@ -89,6 +89,8 @@ int run_pivot_driver(int argc, char** argv) {
     bool signed_batch_simd_columns = defaults.signed_batch_simd_columns;
     int signed_batch_width = defaults.signed_batch_width;
     int signed_batch_subpanel = defaults.signed_batch_subpanel;
+    bool prefer_huge_pages = defaults.prefer_huge_pages;
+    bool reuse_front_memory = defaults.reuse_front_memory;
     bool indexed_schur = true;
     bool fast_contribution_copy = true;
     bool fast_front_prepare = true;
@@ -125,6 +127,8 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--ldlt-no-signed-batch-simd-rectangle") { signed_batch_simd_rectangle = false; }
         else if (option == "--ldlt-no-signed-batch-register-blocking") { signed_batch_register_blocking = false; }
         else if (option == "--ldlt-no-signed-batch-simd-columns") { signed_batch_simd_columns = false; }
+        else if (option == "--ldlt-huge-pages") { prefer_huge_pages = true; }
+        else if (option == "--ldlt-reuse-front-memory") { reuse_front_memory = true; }
         else if (option == "--ldlt-signed-batch-subpanel" && i + 1 < argc) { signed_batch_subpanel = std::stoi(argv[++i]); }
         else if (option == "--ldlt-signed-batch-width" && i + 1 < argc) { signed_batch_width = std::stoi(argv[++i]); }
         else if (option == "--ldlt-no-relaxed-supernodes") { relaxed_supernodes = false; }
@@ -206,6 +210,8 @@ int run_pivot_driver(int argc, char** argv) {
     factor.signed_batch_simd_columns = signed_batch_simd_columns;
     factor.signed_batch_width = signed_batch_width;
     factor.signed_batch_subpanel = signed_batch_subpanel;
+    factor.prefer_huge_pages = prefer_huge_pages;
+    factor.reuse_front_memory = reuse_front_memory;
     factor.relaxed_supernodes = relaxed_supernodes;
     std::vector<double> totals;
     for (int trial = 0; trial < repeat; ++trial) {
@@ -264,6 +270,13 @@ int run_pivot_driver(int argc, char** argv) {
                   << " simd_cache_apply=" << int(simd_cache_apply)
                   << " signed_batch_panels=" << int(signed_batch_panels)
                   << " signed_batch_width=" << signed_batch_width
+                  << " ldlt_huge_pages=" << int(prefer_huge_pages)
+                  << " huge_page_hints_accepted=" << factor.huge_page_hints_accepted
+                  << " anonymous_huge_pages_kib=" << (prefer_huge_pages ? memory::anonymous_huge_pages_kib() : -1)
+                  << " ldlt_reuse_front_memory=" << int(reuse_front_memory && threads==1)
+                  << " front_pool_hits=" << factor.front_pool_hits
+                  << " front_pool_reused_bytes=" << factor.front_pool_reused_bytes
+                  << " front_pool_peak_bytes=" << factor.front_pool_peak_bytes
                   << " signed_batch_subpanel=" << signed_batch_subpanel
                   << " signed_batch_blocked_entries=" << factor.signed_batch_blocked_entries
                   << " signed_batch_attempts=" << factor.signed_batch_attempts
