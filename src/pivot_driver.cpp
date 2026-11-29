@@ -89,6 +89,7 @@ int run_pivot_driver(int argc, char** argv) {
     bool signed_batch_simd_columns = defaults.signed_batch_simd_columns;
     int signed_batch_width = defaults.signed_batch_width;
     int signed_batch_subpanel = defaults.signed_batch_subpanel;
+    int front_tile_size=defaults.front_tile_size;
     bool indexed_schur = true;
     bool fast_contribution_copy = true;
     bool fast_front_prepare = true;
@@ -104,6 +105,7 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--ldlt-block-size" && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
         else if (option == "--ldlt-supernode-size" && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
         else if (option == "--ldlt-legacy-pivot-order") { fast_pivoting = false; }
+        else if (option == "--ldlt-front-tile-size" && i+1<argc) { front_tile_size=std::stoi(argv[++i]); }
         else if (option == "--ldlt-no-tiled-schur") { tiled_schur = false; }
         else if (option == "--ldlt-no-indexed-schur") { indexed_schur = false; }
         else if (option == "--ldlt-no-fast-contribution-copy") { fast_contribution_copy = false; }
@@ -191,6 +193,13 @@ int run_pivot_driver(int argc, char** argv) {
     factor.block_size = ldlt_block_size;
     factor.supernode_size = ldlt_supernode_size;
     factor.fast_pivoting = fast_pivoting;
+    if (front_tile_size!=0 && (front_tile_size!=16 && front_tile_size!=32 && front_tile_size!=64)) {
+        throw std::runtime_error("--ldlt-front-tile-size must be 0,16,32 or 64");
+    }
+    if (front_tile_size && (!symmetric || ldlt_block_size<2)) {
+        throw std::runtime_error("Tile storage requires blocked symmetric LDLT");
+    }
+    factor.front_tile_size=front_tile_size;
     factor.tiled_schur = tiled_schur;
     factor.indexed_schur = indexed_schur;
     factor.fast_contribution_copy = fast_contribution_copy;
@@ -264,6 +273,11 @@ int run_pivot_driver(int argc, char** argv) {
                   << " simd_cache_apply=" << int(simd_cache_apply)
                   << " signed_batch_panels=" << int(signed_batch_panels)
                   << " signed_batch_width=" << signed_batch_width
+                  << " front_tile_size=" << front_tile_size
+                  << " tile_storage_fronts=" << factor.tile_storage_fronts
+                  << " tile_storage_updates=" << factor.tile_storage_updates
+                  << " tile_storage_entries=" << factor.tile_storage_entries
+                  << " tile_storage_logical_entries=" << factor.tile_storage_logical_entries
                   << " signed_batch_subpanel=" << signed_batch_subpanel
                   << " signed_batch_blocked_entries=" << factor.signed_batch_blocked_entries
                   << " signed_batch_attempts=" << factor.signed_batch_attempts

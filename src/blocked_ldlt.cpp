@@ -14,6 +14,7 @@
 #include "ldlt_schur.h"
 #include "ldlt_indexed_schur.h"
 #include "ldlt_extend_add.h"
+#include "ldlt_tiled_front.h"
 
 #include <algorithm>
 #include <array>
@@ -49,6 +50,7 @@ struct BlockFront {
     memory::Values values;
     int origin = 0;
     int stride = 0;
+    int tile = 0; // 0: packed rows; otherwise packed lower triangle of square tiles.
 };
 
 // One writer per front: scalar pivot headers and all multiplier entries are
@@ -362,6 +364,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         !std::isfinite(factor.pivot_tolerance) || factor.threads < 1 ||
         factor.block_size < 2 || factor.block_size > 256 ||
         factor.signed_batch_subpanel < 1 || factor.signed_batch_subpanel > 256 ||
+        (factor.front_tile_size!=0 && factor.front_tile_size!=16 && factor.front_tile_size!=32 && factor.front_tile_size!=64) ||
         symbolic.parent.size() != static_cast<std::size_t>(input.n)) {
         throw std::runtime_error("Invalid blocked LDLT settings");
     }
@@ -392,6 +395,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     factor.signed_batch_register_block_entries = 0;
     factor.signed_batch_simd_column_entries = 0;
     factor.signed_batch_blocked_entries = 0;
+    factor.tile_storage_fronts=0;
+    factor.tile_storage_updates=0;
+    factor.tile_storage_entries=0;
+    factor.tile_storage_logical_entries=0;
     factor.minimum_pivot = std::numeric_limits<double>::infinity();
 
     // Validate exactly mirrored symmetric entries and derive lower CSC starts.
@@ -465,6 +472,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         factor.packed_lower_values.reserve(capacity);
     }
     std::vector<std::size_t> delays(n, 0), widths(n, 0), panels(n, 0), groups(n, 0);
+    std::vector<std::size_t> tiled_fronts(factor.front_tile_size?n:0,0), tiled_updates(factor.front_tile_size?n:0,0);
+    std::vector<std::size_t> tiled_entries(factor.front_tile_size?n:0,0), tiled_logical(factor.front_tile_size?n:0,0);
     std::vector<std::size_t> fast_pivots(n, 0), fallback_searches(n, 0), relaxed_groups(n, 0);
     std::vector<std::size_t> signed_attempts(n, 0), signed_accepted(n, 0);
     std::vector<std::size_t> signed_skipped_diagonal_updates(factor.signed_batch_skip_diagonal_cache ? n : 0, 0);
@@ -611,8 +620,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // columns and child contributions are subsequently added into it.
             const auto zero_started = profile ? Clock::now() : Clock::time_point{};
             const auto width = static_cast<std::size_t>(front.rows.size());
-            front.values.assign(width * (width + 1) / 2, 0.0);
             front.stride = static_cast<int>(width);
+            front.tile = width>=96 ? factor.front_tile_size : 0;
+            front.values.assign(dense::front_storage_entries(front.stride,front.tile),0.0);
             if (profile) {
                 front_zero_s[owner] += std::chrono::duration<double>(
                     Clock::now()-zero_started).count();
@@ -621,9 +631,14 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         const int width = static_cast<int>(front.rows.size());
         widths[owner] = width;
         double* const values = front.values.data();
+        if (front.tile) {
+            ++tiled_fronts[owner];
+            tiled_entries[owner]+=front.values.size();
+            tiled_logical[owner]+=dense::front_storage_entries(front.stride,0);
+        }
         auto at = [&](int r, int c) -> double& {
-            const auto physical = static_cast<std::size_t>(front.origin + std::max(r,c));
-            return values[physical * (physical + 1) / 2 + front.origin + std::min(r,c)];
+            return values[dense::front_lower_offset(front.origin+std::max(r,c),
+                front.origin+std::min(r,c),front.tile)];
         };
 
         // A worker's map is live only while assembling its current front;
@@ -682,6 +697,38 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 factor.segmented_extend_add
                     ? dense::plan_segmented_extend_add(child_map)
                     : dense::ExtendAddPlan{};
+            if (front.tile || source.tile) {
+                // A contiguous map may cross tile boundaries on either side.
+                // Split only at those boundaries and retain child addition order.
+                for (int r=0;r<static_cast<int>(child_map.size());++r) {
+                    const int sr=source.origin+r, tr=front.origin+child_map[r];
+                    if (segments.enabled) {
+                        for (const auto& run:segments.runs) {
+                            if (run.child_begin>r) { break; }
+                            int remaining=std::min(run.length,r-run.child_begin+1);
+                            int sc=source.origin+run.child_begin, tc=front.origin+run.parent_begin;
+                            while (remaining>0) {
+                                const int count=std::min(dense::front_row_run(sc,remaining,source.tile),dense::front_row_run(tc,remaining,front.tile));
+                                const double* from=source.values.data()+dense::front_lower_offset(sr,sc,source.tile);
+                                double* to=values+dense::front_lower_offset(tr,tc,front.tile);
+                                for (int j=0;j<count;++j) { to[j]+=from[j]; }
+                                sc+=count; tc+=count; remaining-=count;
+                            }
+                        }
+                    } else {
+                        for (int c=0;c<=r;++c) {
+                            values[dense::front_lower_offset(tr,front.origin+child_map[c],front.tile)]+=
+                                source.values[dense::front_lower_offset(sr,source.origin+c,source.tile)];
+                        }
+                    }
+                }
+                if (profile && segments.enabled) {
+                    ++segmented_extend_add_sources[owner];
+                    segmented_extend_add_rows[owner]+=child_map.size();
+                }
+                source=BlockFront{};
+                continue;
+            }
             if (profile && segments.enabled) {
                 ++segmented_extend_add_sources[owner];
                 segmented_extend_add_rows[owner] += child_map.size();
@@ -901,7 +948,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         auto flush = [&] {
             if (panel.rank == 0) { return; }
             const auto t = profile ? Clock::now() : Clock::time_point{};
-            if (factor.tiled_schur && active.size() >= 96 && panel.rank >= 8) {
+            if (front.tile) {
+                dense::rank_k_ldlt_tile_storage(front.tile,front.origin,width,active,panel.rank,
+                    panel.left.data(),panel.right.data(),values);
+                ++tiled_updates[owner];
+            } else if (factor.tiled_schur && active.size() >= 96 && panel.rank >= 8) {
                 if (factor.indexed_schur) {
                     dense::rank_k_ldlt_indexed_packed(
                         front.origin, width, active, panel.rank,
@@ -1532,6 +1583,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 const auto move_started = profile ? Clock::now() : Clock::time_point{};
                 output.origin = front.origin + active.front();
                 output.stride = front.stride;
+                output.tile = front.tile;
                 output.values = std::move(front.values);
                 if (profile) {
                     contribution_move_s[owner] += std::chrono::duration<double>(
@@ -1541,6 +1593,29 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             } else {
                 const auto copy_started = profile ? Clock::now() : Clock::time_point{};
                 output.stride = static_cast<int>(active.size());
+                output.tile=active.size()>=96 ? factor.front_tile_size : 0;
+                if (front.tile || output.tile) {
+                    output.values.resize(dense::front_storage_entries(output.stride,output.tile));
+                    const bool contiguous=!active.empty() &&
+                        static_cast<std::size_t>(active.back()-active.front()+1)==active.size();
+                    for (int r=0;r<output.stride;++r) {
+                        const int sr=front.origin+active[r];
+                        if (contiguous && factor.fast_contribution_copy) {
+                            for (int c=0;c<=r;) {
+                                const int sc=front.origin+active[c];
+                                const int count=std::min(dense::front_row_run(sc,r-c+1,front.tile),
+                                    dense::front_row_run(c,r-c+1,output.tile));
+                                std::copy_n(values+dense::front_lower_offset(sr,sc,front.tile),count,
+                                    output.values.data()+dense::front_lower_offset(r,c,output.tile));
+                                c+=count;
+                            }
+                        } else {
+                            for (int c=0;c<=r;++c) {
+                                output.values[dense::front_lower_offset(r,c,output.tile)]=at(active[r],active[c]);
+                            }
+                        }
+                    }
+                } else {
                 output.values.reserve(active.size() * (active.size()+1) / 2);
                 if (factor.fast_contribution_copy && !active.empty()) {
                     // Active indices are sorted. For each output row, the
@@ -1575,6 +1650,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             output.values.push_back(at(active[r],active[c]));
                         }
                     }
+                }
                 }
                 if (profile) {
                     contribution_copy_s[owner] += std::chrono::duration<double>(
@@ -1732,6 +1808,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             factor.packed_blocks.push_back(block);
         }
     }
+    factor.tile_storage_fronts=std::accumulate(tiled_fronts.begin(),tiled_fronts.end(),std::size_t{0});
+    factor.tile_storage_updates=std::accumulate(tiled_updates.begin(),tiled_updates.end(),std::size_t{0});
+    factor.tile_storage_entries=std::accumulate(tiled_entries.begin(),tiled_entries.end(),std::size_t{0});
+    factor.tile_storage_logical_entries=std::accumulate(tiled_logical.begin(),tiled_logical.end(),std::size_t{0});
     if (factor.rank == 0) { factor.minimum_pivot = 0.0; }
     if (profile) {
         const double factor_pack_s =

@@ -590,6 +590,38 @@ int main() {
                         }
                     }
                 }
+                if (symmetric && !incompatible && n>=96) {
+                    mf::PivotFactor reference;
+                    reference.kind=mf::PivotFactor::Kind::Symmetric;
+                    reference.threads=threads;
+                    if (name=="delayed_across_supernode") { reference.supernode_size=32; }
+                    reference.factorize(matrix,symbolic);
+                    for (int tile:{16,32,64}) {
+                        mf::PivotFactor candidate;
+                        candidate.kind=reference.kind;
+                        candidate.threads=threads;
+                        candidate.supernode_size=reference.supernode_size;
+                        candidate.front_tile_size=tile;
+                        candidate.factorize(matrix,symbolic);
+                        const auto ax=matrix.multiply(candidate.solve(rhs));
+                        long double r2=0,b2=0;
+                        for (int k=0;k<n;++k) {
+                            const long double d=static_cast<long double>(ax[k])-rhs[k];
+                            r2+=d*d;
+                            b2+=static_cast<long double>(rhs[k])*rhs[k];
+                        }
+                        const double res=std::sqrt(r2/std::max(b2,1e-300L));
+                        if (candidate.rank!=reference.rank ||
+                            candidate.positive_directions!=reference.positive_directions ||
+                            candidate.negative_directions!=reference.negative_directions ||
+                            !std::isfinite(res) || res>=1e-8 ||
+                            (name=="tile_storage_dense" && (!candidate.tile_storage_fronts || !candidate.tile_storage_updates))) {
+                            std::cerr << "Tile storage disagreement in " << name
+                                      << " tile=" << tile << " residual=" << res << '\n';
+                            pass=false;
+                        }
+                    }
+                }
                 // Both front row-union and contribution compaction must
                 // reconstruct the identical factor, not merely its residual:
                 // test them independently on delayed, indefinite and singular
@@ -843,6 +875,22 @@ int main() {
             }
         }
         check("ill_conditioned96_spd",n,dense,true,n);
+    }
+
+    // Cross multiple tile and supernode boundaries, including a forced
+    // delayed 2x2 pivot and signed scalar pivots in a large dense front.
+    {
+        constexpr int n=193;
+        std::vector<double> dense(n*n);
+        for (int r=0;r<n;++r) {
+            for (int c=0;c<n;++c) {
+                dense[r*n+c]=r==c ? (r%3==0 ? -4.0 : 4.0) :
+                    0.0001*std::cos(0.1*(r+c));
+            }
+        }
+        dense[95*n+95]=dense[96*n+96]=0;
+        dense[95*n+96]=dense[96*n+95]=1;
+        check("tile_storage_dense",n,dense,true,n);
     }
 
     // Six axial bars of a free tetrahedron have six rigid-body null directions

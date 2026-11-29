@@ -81,6 +81,9 @@ struct PivotFactor {
     // Independent performance switches permit exact A/B comparisons.
     // The general LU and scalar LDLT paths are unaffected.
     bool fast_pivoting = true;
+    int front_tile_size = 0; // 0: packed rows; 16/32/64: tile storage for fronts >=96.
+    std::size_t tile_storage_fronts=0, tile_storage_updates=0;
+    std::size_t tile_storage_entries=0, tile_storage_logical_entries=0;
     bool tiled_schur = true;
     bool indexed_schur = true; // Experimental packed 4x8 SIMD kernel; disable for A/B.
     bool fast_contribution_copy = true; // Optimized packed outgoing triangle; false runs exact original.

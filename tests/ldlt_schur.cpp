@@ -7,6 +7,8 @@
  */
 #include "ldlt_schur.h"
 #include "ldlt_indexed_schur.h"
+#include "ldlt_tiled_front.h"
+#include "memory.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -52,15 +54,22 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
     // Exercise both the incumbent and the new index-aware packed panel
     // implementation, including the threaded taskloop for sufficiently large
     // matrix/rank combinations. All inactive and guard positions must remain.
-    for (int variant=0; variant<2; ++variant) {
+    for (int variant=0; variant<5; ++variant) {
         std::vector<double> actual(expected.size(),1.25);
+        const int tile=variant>=2 ? 16<<(variant-2) : 0;
+        mf::memory::Values tiled(tile ? mf::dense::front_storage_entries(allocated,tile) : 0,1.25);
+        if (tile && reinterpret_cast<std::uintptr_t>(tiled.data())%64) {
+            throw std::runtime_error("Unaligned frontal tiles");
+        }
         auto update = [&] {
             if (variant==0) {
                 mf::dense::rank_k_ldlt_tiled(
                     origin,dim,active,rank,left.data(),right.data(),actual.data());
-            } else {
+            } else if (variant==1) {
                 mf::dense::rank_k_ldlt_indexed_packed(
                     origin,dim,active,rank,left.data(),right.data(),actual.data());
+            } else {
+                mf::dense::rank_k_ldlt_tile_storage(tile,origin,dim,active,rank,left.data(),right.data(),tiled.data());
             }
         };
 #ifdef _OPENMP
@@ -71,12 +80,29 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
         } else
 #endif
         { update(); }
+        if (tile) {
+            // Recover only the lower physical triangle. Also verify the
+            // unused diagonal upper triangle and edge padding stayed intact.
+            const int nt=(allocated+tile-1)/tile;
+            for (int tr=0;tr<nt;++tr) for (int tc=0;tc<=tr;++tc) {
+                const auto base=mf::dense::front_lower_offset(tr*tile,tc*tile,tile);
+                for (int r=0;r<tile;++r) for (int c=0;c<tile;++c) {
+                    const int pr=tr*tile+r, pc=tc*tile+c;
+                    const double v=tiled[base+r*tile+c];
+                    if (pr>=allocated || pc>=allocated || pc>pr) {
+                        if (v!=1.25) { throw std::runtime_error("Tiled guard entry modified"); }
+                    } else {
+                        actual[mf::dense::front_lower_offset(pr,pc,0)]=v;
+                    }
+                }
+            }
+        }
         for (std::size_t i=0; i<expected.size(); ++i) {
             const double diff=std::abs(actual[i]-expected[i]);
             if (!std::isfinite(actual[i]) ||
                 diff>2e-12*std::max(1.0,std::abs(expected[i]))) {
                 throw std::runtime_error(
-                    std::string(variant==0?"Tiled":"Indexed packed")+
+                    std::string(variant==0?"Tiled kernel":variant==1?"Indexed packed":"Tile storage")+
                     " LDLT Schur update differs from scalar reference at entry "+
                     std::to_string(i));
             }
@@ -101,7 +127,7 @@ int main() {
         // active set and a high enough rank, then exercise irregular holes.
         check(1025,64,19,0,true);
         check(1025,64,19,1,true);
-        std::cout << "PASS: " << cases+2 << " tiled and indexed packed LDLT Schur cases\n";
+        std::cout << "PASS: " << cases+2 << " packed and tile-storage LDLT Schur cases\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
