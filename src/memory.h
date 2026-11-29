@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <new>
+#include <memory>
 #include <type_traits>
 #include <utility>
 #include <vector>
@@ -28,11 +29,40 @@ bool advise_huge_pages(void* pointer, std::size_t bytes) noexcept;
 // Process-wide resident anonymous huge pages in KiB; -1 means unavailable
 std::int64_t anonymous_huge_pages_kib();
 
+// Dedicated numerical regions. Large allocations are aligned to 2 MiB,
+// medium allocations are subdivided into aligned size-class slabs.
+// The arena owns its mappings; freeing a block never allocates metadata.
+enum class PagePolicy { Automatic, Huge, Small };
+
+struct ArenaStats {
+    std::size_t allocations=0, reuse_hits=0, reused_bytes=0;
+    std::size_t mapped_bytes=0, peak_mapped_bytes=0, live_bytes=0;
+    std::size_t page_hints_accepted=0;
+};
+
+class Arena {
+public:
+    static constexpr std::size_t page_bytes=2*1024*1024;
+    static constexpr std::size_t threshold=64*1024;
+    explicit Arena(PagePolicy policy=PagePolicy::Automatic);
+    ~Arena();
+    Arena(const Arena&)=delete;
+    Arena& operator=(const Arena&)=delete;
+    void* allocate(std::size_t bytes);
+    void release(void* ptr,std::size_t bytes) noexcept;
+    void trim();
+    ArenaStats stats() const;
+    PagePolicy policy() const noexcept;
+private:
+    struct Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
 /**
- * @brief Stateless standard allocator for cache-line-aligned numerical vectors.
+ * @brief Standard allocator with optional shared numerical arena for cache-line-aligned numerical vectors.
  *
- * All allocations use 64-byte alignment and are interchangeable across equal
- * allocator instances. This keeps vector move/swap ownership inexpensive for
+ * All allocations use 64-byte alignment. Equal allocators own the same
+ * arena (or both use the system allocator). This keeps vector move/swap ownership inexpensive for
  * frontal contributions. SIMD kernels must still respect row offsets: an
  * aligned base does not align every row in triangular packed storage.
  * Page-size policy is applied separately, without changing deallocation rules.
@@ -42,19 +72,29 @@ std::int64_t anonymous_huge_pages_kib();
 template<class T>
 struct AlignedAllocator {
     using value_type      = T;
-    using is_always_equal = std::true_type;
+    using is_always_equal = std::false_type;
+    using propagate_on_container_move_assignment = std::true_type;
+    using propagate_on_container_swap = std::true_type;
+    using propagate_on_container_copy_assignment = std::true_type;
+    std::shared_ptr<Arena> arena;
 
     static_assert(alignof(T) <= 64);
 
     AlignedAllocator() noexcept = default;
-    template<class U> AlignedAllocator(const AlignedAllocator<U>&) noexcept {}
+    explicit AlignedAllocator(std::shared_ptr<Arena> resource) noexcept : arena(std::move(resource)) {}
+    template<class U> AlignedAllocator(const AlignedAllocator<U>& other) noexcept : arena(other.arena) {}
 
-    // Forward ownership to the common allocation implementation
-    T* allocate(std::size_t count) { return static_cast<T*>(memory::allocate(count, sizeof(T))); }
-    void deallocate(T* pointer, std::size_t) noexcept { memory::release(pointer); }
+    T* allocate(std::size_t count) {
+        if (count > static_cast<std::size_t>(-1)/sizeof(T)) { throw std::bad_array_new_length(); }
+        return static_cast<T*>(arena ? arena->allocate(count*sizeof(T)) : memory::allocate(count,sizeof(T)));
+    }
+    void deallocate(T* pointer, std::size_t count) noexcept {
+        if (arena) { arena->release(pointer,count*sizeof(T)); }
+        else { memory::release(pointer); }
+    }
 
-    template<class U> bool operator==(const AlignedAllocator<U>&) const noexcept { return true; }
-    template<class U> bool operator!=(const AlignedAllocator<U>&) const noexcept { return false; }
+    template<class U> bool operator==(const AlignedAllocator<U>& other) const noexcept { return arena==other.arena; }
+    template<class U> bool operator!=(const AlignedAllocator<U>& other) const noexcept { return !(*this==other); }
 };
 
 using Values  = std::vector<double, AlignedAllocator<double>>;
@@ -75,7 +115,8 @@ struct UninitializedAllocator : AlignedAllocator<T> {
     static_assert(std::is_trivial_v<T>);
 
     UninitializedAllocator() noexcept = default;
-    template<class U> UninitializedAllocator(const UninitializedAllocator<U>&) noexcept {}
+    explicit UninitializedAllocator(std::shared_ptr<Arena> resource) noexcept : AlignedAllocator<T>(std::move(resource)) {}
+    template<class U> UninitializedAllocator(const UninitializedAllocator<U>& other) noexcept : AlignedAllocator<T>(other) {}
 
     // Preserve explicit values while avoiding implicit scalar zero initialization
     template<class U, class... Args>
@@ -87,8 +128,8 @@ struct UninitializedAllocator : AlignedAllocator<T> {
         }
     }
 
-    template<class U> bool operator==(const UninitializedAllocator<U>&) const noexcept { return true; }
-    template<class U> bool operator!=(const UninitializedAllocator<U>&) const noexcept { return false; }
+    template<class U> bool operator==(const UninitializedAllocator<U>& other) const noexcept { return this->arena==other.arena; }
+    template<class U> bool operator!=(const UninitializedAllocator<U>& other) const noexcept { return !(*this==other); }
 };
 
 using UninitializedValues  = std::vector<double, UninitializedAllocator<double>>;
