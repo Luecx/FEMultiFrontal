@@ -47,6 +47,7 @@ int main() {
     reference_settings.signed_batch_register_blocking = false;
     reference_settings.signed_batch_simd_columns = false;
     reference_settings.signed_batch_width = 16;
+    reference_settings.signed_batch_subpanel = 1;
     std::vector<int> thread_counts{1};
 #ifdef _OPENMP
     thread_counts.push_back(4);
@@ -556,6 +557,7 @@ int main() {
                 if (symmetric && !incompatible) {
                     mf::PivotFactor incumbent;
                     incumbent.kind = mf::PivotFactor::Kind::Symmetric;
+                    incumbent.signed_batch_subpanel = 1;
                     incumbent.threads = threads;
                     if (name == "delayed_across_supernode") { incumbent.supernode_size=32; }
                     incumbent.factorize(matrix,symbolic);
