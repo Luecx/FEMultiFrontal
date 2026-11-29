@@ -31,9 +31,11 @@ namespace mf::dense {
 
 void rank_k_ldlt_indexed_packed(
     int origin, int dim, const std::vector<int>& active, int rank,
-    const double* left, const double* right, double* packed) {
+    const double* left, const double* right, double* packed,
+    const std::shared_ptr<memory::Arena>& arena) {
     if (rank <= 0 || active.empty()) { return; }
 #if !defined(__AVX2__) || !defined(__FMA__)
+    (void)arena;
     rank_k_ldlt_tiled(origin, dim, active, rank, left, right, packed);
 #else
     // Packing is not profitable for very small updates; the tested original
@@ -52,7 +54,7 @@ void rank_k_ldlt_indexed_packed(
     const std::size_t b_len = static_cast<std::size_t>(col_tiles)*rank*NR;
     // Full microtiles are overwritten before reading; incomplete tiles
     // use the scalar path. Both packed panels start on a cache-line boundary.
-    memory::UninitializedValues scratch(a_len+b_len);
+    memory::UninitializedValues scratch(a_len+b_len,memory::UninitializedAllocator<double>(arena));
     double* b_data = scratch.data();
     double* a_data = b_data+b_len;
 
