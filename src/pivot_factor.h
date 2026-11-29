@@ -82,6 +82,7 @@ struct PivotFactor {
     // The general LU and scalar LDLT paths are unaffected.
     bool fast_pivoting = true;
     bool tiled_schur = true;
+    bool reuse_workspace = true; // Reuse temporary buffers across serial LDLT fronts.
     bool indexed_schur = true; // Experimental packed 4x8 SIMD kernel; disable for A/B.
     bool fast_contribution_copy = true; // Optimized packed outgoing triangle; false runs exact original.
     bool fast_front_prepare = true; // Merge sorted frontal row patterns; false uses original sort/unique.
