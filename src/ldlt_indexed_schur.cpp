@@ -10,6 +10,7 @@
  */
 #include "ldlt_indexed_schur.h"
 #include "ldlt_schur.h"
+#include "memory.h"
 
 #include <algorithm>
 #include <atomic>
@@ -49,9 +50,10 @@ void rank_k_ldlt_indexed_packed(
     const int col_tiles = (count+NR-1)/NR;
     const std::size_t a_len = static_cast<std::size_t>(row_tiles)*rank*MR;
     const std::size_t b_len = static_cast<std::size_t>(col_tiles)*rank*NR;
-    std::vector<double> scratch(a_len+b_len+8);
-    const auto addr = reinterpret_cast<std::uintptr_t>(scratch.data());
-    double* b_data = scratch.data()+(((64-(addr&63))&63)/sizeof(double));
+    // Full microtiles are overwritten before reading; incomplete tiles
+    // use the scalar path. Both packed panels start on a cache-line boundary.
+    memory::UninitializedValues scratch(a_len+b_len);
+    double* b_data = scratch.data();
     double* a_data = b_data+b_len;
 
     // Pack only L and R. The physical Schur triangle is never repacked.
@@ -113,8 +115,8 @@ void rank_k_ldlt_indexed_packed(
                 }
                 const double* b_panel=b_data+static_cast<std::size_t>(j/NR)*rank*NR;
                 for (int p=0;p<rank;++p) {
-                    const __m256d u0=_mm256_loadu_pd(b_panel+static_cast<std::size_t>(p)*NR);
-                    const __m256d u1=_mm256_loadu_pd(b_panel+static_cast<std::size_t>(p)*NR+4);
+                    const __m256d u0=_mm256_load_pd(b_panel+static_cast<std::size_t>(p)*NR);
+                    const __m256d u1=_mm256_load_pd(b_panel+static_cast<std::size_t>(p)*NR+4);
                     for (int i=0;i<MR;++i) {
                         const __m256d scale=_mm256_set1_pd(a_panel[static_cast<std::size_t>(p)*MR+i]);
                         c0[i]=_mm256_fnmadd_pd(scale,u0,c0[i]);
