@@ -2,7 +2,7 @@
  * @file memory.h
  * @brief Owns cache-line-aligned numerical storage and optional Linux page hints.
  *
- * Standard vector semantics are retained through a stateless allocator. Large
+ * Standard vector semantics are retained through an optional shared allocator. Large
  * allocations may receive a best-effort Transparent Huge Page hint; ordinary
  * storage remains valid if the platform declines it. Successful advice is not
  * evidence that the kernel has allocated huge pages.
