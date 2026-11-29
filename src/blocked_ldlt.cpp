@@ -84,6 +84,116 @@ struct PivotPanel {
     }
 };
 
+// Apply deferred corrections to the rectangular suffix (rows >= k) of
+// the signed batch trial. Candidate triangular rows are always kept current
+// by the incumbent scalar path. All columns of the next subpanel become
+// current before its first pivot is inspected; no pivot test is speculative.
+// Accepted rank indices coincide with trial pivot indices (batch starts empty).
+void update_signed_batch_suffix(std::vector<double>& trial, int m, int k,
+                                int begin, int end, const std::vector<int>& active,
+                                const PivotPanel& panel, bool simd) {
+    if (end>=k || m<=k || begin>=end) { return; }
+    const int width=panel.dim;
+    // The eliminated pivot rows have unused upper storage. Pack R there
+    // once, avoiding indirect active indices in the inner update loop.
+    for (int p=begin;p<end;++p) {
+        double* const right=trial.data()+static_cast<std::size_t>(p)*k;
+        const double* const source=panel.right.data()+static_cast<std::size_t>(p)*width;
+        for (int c=end;c<k;++c) { right[c]=source[active[c]]; }
+    }
+    int r=k;
+    auto scalar_row=[&](int row,int first_col) {
+        double* const out=trial.data()+static_cast<std::size_t>(row)*k;
+        for (int c=first_col;c<k;++c) {
+            double value=out[c];
+            for (int p=begin;p<end;++p) {
+                value-=panel.left[static_cast<std::size_t>(p)*width+active[row]]*
+                       trial[static_cast<std::size_t>(p)*k+c];
+            }
+            if (!std::isfinite(value)) {
+                throw std::runtime_error("Nonfinite blocked signed LDLT batch update");
+            }
+            out[c]=value;
+        }
+    };
+#if defined(__AVX2__) && defined(__FMA__)
+    if (simd && k-end>=4) {
+        const __m256d sign=_mm256_set1_pd(-0.0);
+        const __m256d limit=_mm256_set1_pd(std::numeric_limits<double>::max());
+        auto checked_store=[&](double* dst,__m256d value) {
+            const __m256d finite=_mm256_cmp_pd(_mm256_andnot_pd(sign,value),limit,_CMP_LE_OQ);
+            if (_mm256_movemask_pd(finite)!=15) {
+                throw std::runtime_error("Nonfinite blocked signed LDLT batch update");
+            }
+            _mm256_storeu_pd(dst,value);
+        };
+        // Rank-major local L panel for four rows. Each 4x8 tile holds
+        // eight independent output accumulators across the entire rank.
+        alignas(32) double left[256*4];
+        for (;r+4<=m;r+=4) {
+            for (int p=begin;p<end;++p) {
+                const double* const src=panel.left.data()+static_cast<std::size_t>(p)*width;
+                for (int i=0;i<4;++i) { left[(p-begin)*4+i]=src[active[r+i]]; }
+            }
+            double* out[4];
+            for (int i=0;i<4;++i) { out[i]=trial.data()+static_cast<std::size_t>(r+i)*k; }
+            int c=end;
+            for (;c+8<=k;c+=8) {
+                __m256d x[4],y[4];
+                for (int i=0;i<4;++i) {
+                    x[i]=_mm256_loadu_pd(out[i]+c);
+                    y[i]=_mm256_loadu_pd(out[i]+c+4);
+                }
+                for (int p=begin;p<end;++p) {
+                    const double* const right=trial.data()+static_cast<std::size_t>(p)*k+c;
+                    const __m256d a=_mm256_loadu_pd(right);
+                    const __m256d b=_mm256_loadu_pd(right+4);
+                    for (int i=0;i<4;++i) {
+                        const __m256d l=_mm256_set1_pd(left[(p-begin)*4+i]);
+                        x[i]=_mm256_fnmadd_pd(l,a,x[i]);
+                        y[i]=_mm256_fnmadd_pd(l,b,y[i]);
+                    }
+                }
+                for (int i=0;i<4;++i) {
+                    checked_store(out[i]+c,x[i]);
+                    checked_store(out[i]+c+4,y[i]);
+                }
+            }
+            for (;c+4<=k;c+=4) {
+                __m256d x[4];
+                for (int i=0;i<4;++i) { x[i]=_mm256_loadu_pd(out[i]+c); }
+                for (int p=begin;p<end;++p) {
+                    const __m256d a=_mm256_loadu_pd(trial.data()+static_cast<std::size_t>(p)*k+c);
+                    for (int i=0;i<4;++i) {
+                        x[i]=_mm256_fnmadd_pd(_mm256_set1_pd(left[(p-begin)*4+i]),a,x[i]);
+                    }
+                }
+                for (int i=0;i<4;++i) { checked_store(out[i]+c,x[i]); }
+            }
+            for (int i=0;i<4;++i) { scalar_row(r+i,c); }
+        }
+        // Last 1-3 rectangular rows: keep four columns in registers.
+        for (;r<m;++r) {
+            double* const out=trial.data()+static_cast<std::size_t>(r)*k;
+            int c=end;
+            for (;c+4<=k;c+=4) {
+                __m256d x=_mm256_loadu_pd(out+c);
+                for (int p=begin;p<end;++p) {
+                    const __m256d l=_mm256_set1_pd(panel.left[static_cast<std::size_t>(p)*width+active[r]]);
+                    const __m256d a=_mm256_loadu_pd(trial.data()+static_cast<std::size_t>(p)*k+c);
+                    x=_mm256_fnmadd_pd(l,a,x);
+                }
+                checked_store(out+c,x);
+            }
+            scalar_row(r,c);
+        }
+    }
+#else
+    (void)simd;
+#endif
+    for (;r<m;++r) { scalar_row(r,end); }
+}
+
 // Consume an entire accepted pivot panel while streaming each lower-triangle
 // output tile only once. Holes from noncontiguous pivoting remain supported.
 // The scalar path preserves the pivot acceptance order for all corrections.
@@ -251,6 +361,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         factor.pivot_tolerance <= 0.0 || factor.pivot_tolerance > 0.5 ||
         !std::isfinite(factor.pivot_tolerance) || factor.threads < 1 ||
         factor.block_size < 2 || factor.block_size > 256 ||
+        factor.signed_batch_subpanel < 1 || factor.signed_batch_subpanel > 256 ||
         symbolic.parent.size() != static_cast<std::size_t>(input.n)) {
         throw std::runtime_error("Invalid blocked LDLT settings");
     }
@@ -280,6 +391,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     factor.signed_batch_simd_entries = 0;
     factor.signed_batch_register_block_entries = 0;
     factor.signed_batch_simd_column_entries = 0;
+    factor.signed_batch_blocked_entries = 0;
     factor.minimum_pivot = std::numeric_limits<double>::infinity();
 
     // Validate exactly mirrored symmetric entries and derive lower CSC starts.
@@ -359,6 +471,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> signed_simd_entries(factor.signed_batch_simd_rectangle ? n : 0, 0);
     std::vector<std::size_t> signed_register_entries(factor.signed_batch_register_blocking ? n : 0, 0);
     std::vector<std::size_t> signed_column_entries(factor.signed_batch_simd_columns ? n : 0, 0);
+    const int subpanel = factor.signed_batch_subpanel;
+    std::vector<std::size_t> signed_blocked_entries(subpanel>1 ? n : 0, 0);
     using Clock = std::chrono::steady_clock;
     const bool profile = std::getenv("FEMF_LDLT_PROFILE") != nullptr;
     std::vector<double> assembly_s(n,0.0), search_s(n,0.0), schur_s(n,0.0), front_s(n,0.0);
@@ -1029,15 +1143,19 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         // For every (r,c), c<=r, apply the accepted D
                         // correction exactly once. The full Schur matrix
                         // is deliberately not modified here.
+                        // The candidate triangle stays eagerly updated. Only
+                        // rectangular columns outside this subpanel are deferred.
+                        const int update_end = subpanel>1
+                            ? std::min(k, (j/subpanel+1)*subpanel) : k;
                         int scalar_end = m;
 #if defined(__AVX2__) && defined(__FMA__)
-                        if (factor.signed_batch_simd_rectangle && m > k && k-j-1 >= 4) {
+                        if (factor.signed_batch_simd_rectangle && m > k && update_end-j-1 >= 4) {
                             // The upper part of the eliminated trial row is
                             // unused by the triangular factorization. Pack
                             // the current R coefficients there once; this
                             // also works when active contains index holes.
                             double* const pivot=trial.data()+static_cast<std::size_t>(j)*k;
-                            for (int c=j+1;c<k;++c) {
+                            for (int c=j+1;c<update_end;++c) {
                                 pivot[c]=panel.right[base+active[c]];
                             }
 
@@ -1045,7 +1163,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             // needs varying bounds. All suffix rows have
                             // exactly the same contiguous column range.
                             scalar_end=k;
-                            const int vector_end=j+1+((k-j-1)/4)*4;
+                            const int vector_end=j+1+((update_end-j-1)/4)*4;
                             const __m256d sign_mask=_mm256_set1_pd(-0.0);
                             const __m256d limit=_mm256_set1_pd(
                                 std::numeric_limits<double>::max());
@@ -1087,7 +1205,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                         _mm256_storeu_pd(row2+c,x2);
                                         _mm256_storeu_pd(row3+c,x3);
                                     }
-                                    for (;c<k;++c) {
+                                    for (;c<update_end;++c) {
                                         const double p=pivot[c];
                                         row0[c]-=a0*p;
                                         row1[c]-=a1*p;
@@ -1119,7 +1237,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                     }
                                     _mm256_storeu_pd(row+c,next);
                                 }
-                                for (;c<k;++c) {
+                                for (;c<update_end;++c) {
                                     row[c]-=multiplier*pivot[c];
                                     if (!std::isfinite(row[c])) {
                                         throw std::runtime_error("Nonfinite signed LDLT batch update");
@@ -1136,13 +1254,21 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         for (int r=j+1;r<scalar_end;++r) {
                             double* const row=trial.data()+static_cast<std::size_t>(r)*k;
                             const double multiplier=panel.left[base+active[r]];
-                            for (int c=j+1;c<k && c<=r;++c) {
+                            const int last_col = r<k ? k : update_end;
+                            for (int c=j+1;c<last_col && c<=r;++c) {
                                 row[c]-=multiplier*
                                     panel.right[base+active[c]];
                                 if (!std::isfinite(row[c])) {
                                     throw std::runtime_error("Nonfinite signed LDLT batch update");
                                 }
                             }
+                        }
+                        if (subpanel>1 && j+1==update_end && update_end<k && m>k) {
+                            const int begin = (j/subpanel)*subpanel;
+                            update_signed_batch_suffix(trial,m,k,begin,update_end,active,panel,
+                                                       factor.signed_batch_simd_rectangle);
+                            signed_blocked_entries[owner]+=
+                                static_cast<std::size_t>(m-k)*(k-update_end)*(update_end-begin);
                         }
                     }
                     if (accepted != 0) {
@@ -1556,6 +1682,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         if (factor.signed_batch_simd_columns) {
             factor.signed_batch_simd_column_entries += signed_column_entries[owner];
         }
+        if (subpanel>1) { factor.signed_batch_blocked_entries += signed_blocked_entries[owner]; }
         if (factor.signed_batch_skip_diagonal_cache) {
             factor.signed_batch_skipped_diagonal_updates += signed_skipped_diagonal_updates[owner];
         }
