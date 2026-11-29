@@ -484,6 +484,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> signed_blocked_entries(subpanel>1 ? n : 0, 0);
     using Clock = std::chrono::steady_clock;
     const bool profile = std::getenv("FEMF_LDLT_PROFILE") != nullptr;
+    const bool trace_schur = factor.threads==1 && std::getenv("FEMF_LDLT_TRACE_SCHUR") != nullptr;
     std::vector<double> assembly_s(n,0.0), search_s(n,0.0), schur_s(n,0.0), front_s(n,0.0);
     // Fine-grained bins are disjoint from each other and from the coarse
     // assembly/search/Schur bins. One writer per front avoids atomics.
@@ -958,7 +959,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         bool batch_diagonal_stale = false;
         auto flush = [&] {
             if (panel.rank == 0) { return; }
-            const auto t = profile ? Clock::now() : Clock::time_point{};
+            const auto t = (profile || trace_schur) ? Clock::now() : Clock::time_point{};
             if (front.tile) {
                 dense::rank_k_ldlt_tile_storage(front.tile,front.origin,width,active,panel.rank,
                     panel.left.data(),panel.right.data(),values);
@@ -976,8 +977,19 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             } else {
                 rank_k_update(front.origin, width, active, panel, values);
             }
-            if (profile) {
-                schur_s[owner] += std::chrono::duration<double>(Clock::now()-t).count();
+            const double elapsed=(profile || trace_schur) ?
+                std::chrono::duration<double>(Clock::now()-t).count():0.0;
+            if (profile) { schur_s[owner]+=elapsed; }
+            if (trace_schur) {
+                int runs=active.empty()?0:1;
+                for (std::size_t i=1;i<active.size();++i) {
+                    if (active[i]!=active[i-1]+1) { ++runs; }
+                }
+                const int first=active.empty()?-1:active.front();
+                const int last=active.empty()?-1:active.back();
+                const int holes=active.empty()?0:last-first+1-static_cast<int>(active.size());
+                std::fprintf(stderr,"SCHUR_TRACE,%d,%d,%d,%d,%zu,%d,%d,%d,%d,%d,%.9g\n",
+                    owner,width,front.origin,panel.rank,active.size(),first,last,runs,holes,front.tile,elapsed);
             }
             ++panels[owner];
             panel.clear();

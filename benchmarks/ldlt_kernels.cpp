@@ -57,6 +57,7 @@ std::vector<int> active_ids(const Options& o) {
     std::vector<int> ids;
     for (int i=0;i<o.dim;++i) {
         if (o.layout=="holes" && i%37==3) { continue; }
+        if (o.layout=="tail" && (i<o.dim/8 || (i<o.dim/4 && i%11==3))) { continue; }
         if (o.layout=="fragmented" && i%3==1) { continue; }
         ids.push_back(i);
     }
@@ -283,11 +284,19 @@ void run_schur(const Options& o) {
     add(v,"tile-production",tiled,[&](double* x){
         mf::dense::rank_k_ldlt_tile_storage(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
     });
+    const std::array<const char*,6> hole_names={"mask-4x4","mask-4x8","blend-4x8","dense-scratch","compact-scratch","adaptive-75"};
+    for (int mode=0;mode<static_cast<int>(hole_names.size());++mode) {
+        add(v,hole_names[mode],tiled,[&,mode](double* x) {
+            mf::dense::rank_k_ldlt_tile_holes(mode,o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
+        });
+    }
+    if (o.op!="schur-holes") {
     register_schur<2,8>(v,tiled,o,ids,l,r);
     register_schur<4,4>(v,tiled,o,ids,l,r);
     register_schur<4,8>(v,tiled,o,ids,l,r);
     register_schur<6,8>(v,tiled,o,ids,l,r);
     register_schur<4,12>(v,tiled,o,ids,l,r);
+    }
     benchmark(o,"schur",v,static_cast<double>(ids.size())*(ids.size()+1)*o.rank,"GFLOP/s",false);
 }
 
@@ -558,8 +567,8 @@ int main(int argc,char** argv) {
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--help") {
-                std::cout<<"ldlt_kernels --op all|schur|copy|extend-add|panel-gather|cache-update|batch-update "
-                    "--dim N --rank K --tile 16|32|64 --origin N --layout contiguous|holes|fragmented "
+                std::cout<<"ldlt_kernels --op all|schur|schur-holes|copy|extend-add|panel-gather|cache-update|batch-update "
+                    "--dim N --rank K --tile 16|32|64 --origin N --layout contiguous|holes|tail|fragmented "
                     "--rounds N --warmups N\n"; return 0;
             }
             if (i+1>=argc) { throw std::runtime_error("missing option value: "+arg); }
@@ -576,15 +585,15 @@ int main(int argc,char** argv) {
         }
         if (o.dim<1 || o.dim>8192 || o.rank<1 || o.rank>256 || o.origin<0 || o.origin>1024 ||
             o.rounds<1 || o.warmups<0 || (o.tile!=16 && o.tile!=32 && o.tile!=64) ||
-            (o.layout!="contiguous" && o.layout!="holes" && o.layout!="fragmented")) {
+            (o.layout!="contiguous" && o.layout!="holes" && o.layout!="tail" && o.layout!="fragmented")) {
             throw std::runtime_error("invalid benchmark parameters");
         }
-        const std::vector<std::string> ops={"schur","copy","extend-add","panel-gather","cache-update","batch-update"};
+        const std::vector<std::string> ops={"schur","schur-holes","copy","extend-add","panel-gather","cache-update","batch-update"};
         if (o.op!="all" && std::find(ops.begin(),ops.end(),o.op)==ops.end()) {
             throw std::runtime_error("unknown operation");
         }
         std::cout<<"operation,dim,requested_rank,tile,origin,layout,position,variant,median_cpu_s,mad_s,speedup_vs_reference,throughput,unit\n";
-        if (o.op=="all" || o.op=="schur") { run_schur(o); }
+        if (o.op=="all" || o.op=="schur" || o.op=="schur-holes") { run_schur(o); }
         if (o.op=="all" || o.op=="copy") { run_transfer<false>(o); }
         if (o.op=="all" || o.op=="extend-add") { run_transfer<true>(o); }
         if (o.op=="all" || o.op=="panel-gather") { run_gather(o); }

@@ -44,3 +44,20 @@ a smaller sweep before measuring the full Cartesian product. The synthetic
 rectangular tests do not model holes. Allocation, front zeroing, original
 sparse assembly, pivot acceptance, and the complete solver remain covered by
 end-to-end profiling; no artificial 20-way variants of those are included.
+
+## Hole-tolerant Schur sweep
+
+Use --op schur-holes to compare the packed and tiled production references
+with six new kernels only: mask-4x4, mask-4x8, blend-4x8, dense-scratch,
+compact-scratch, adaptive-75. Masked variants zero-fill missing input
+coefficients and preserve inactive output entries through masked stores or
+blends. Scratch variants either compute the whole physical tile or compact
+the active indices. The adaptive variant chooses compact scratch below 75%
+occupancy in either tile (packing overhead is included). The new tail layout
+models a long eliminated prefix and some holes near the pivot region.
+These experiments are not wired into the production solver.
+
+FEMF_LDLT_TRACE_SCHUR=1 on a serial mfsolve run writes one SCHUR_TRACE row
+per nonempty flush to stderr: owner,width,origin,rank,active,first,last,runs,
+internal_holes,tile,wall_s. Trace I/O is outside the individual Schur timer,
+but the total factorization time is not comparable to an untraced run.

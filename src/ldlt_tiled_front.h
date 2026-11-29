@@ -63,4 +63,11 @@ void rank_k_ldlt_tile_storage(int tile,int origin,int dim,
     const std::vector<int>& active,int rank,const double* left,
     const double* right,double* storage);
 
+// Experimental hole-tolerant kernels, used only by the synthetic lab.
+// Modes: 0=masked 4x4, 1=masked 4x8, 2=blend 4x8,
+// 3=dense scratch, 4=compact scratch, 5=adaptive mask/compact.
+void rank_k_ldlt_tile_holes(int mode,int tile,int origin,int dim,
+    const std::vector<int>& active,int rank,const double* left,
+    const double* right,double* storage);
+
 } // namespace mf::dense
