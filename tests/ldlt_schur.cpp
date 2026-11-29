@@ -52,7 +52,8 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
     // Exercise both the incumbent and the new index-aware packed panel
     // implementation, including the threaded taskloop for sufficiently large
     // matrix/rank combinations. All inactive and guard positions must remain.
-    for (int variant=0; variant<2; ++variant) {
+    std::vector<double> incumbent;
+    for (int variant=0; variant<3; ++variant) {
         std::vector<double> actual(expected.size(),1.25);
         auto update = [&] {
             if (variant==0) {
@@ -60,7 +61,7 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
                     origin,dim,active,rank,left.data(),right.data(),actual.data());
             } else {
                 mf::dense::rank_k_ldlt_indexed_packed(
-                    origin,dim,active,rank,left.data(),right.data(),actual.data());
+                    origin,dim,active,rank,left.data(),right.data(),actual.data(),variant==2);
             }
         };
 #ifdef _OPENMP
@@ -71,6 +72,10 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
         } else
 #endif
         { update(); }
+        if (variant==1) { incumbent=actual; }
+        if (variant==2 && actual!=incumbent) {
+            throw std::runtime_error("Macroblocked Schur differs from incumbent indexed traversal");
+        }
         for (std::size_t i=0; i<expected.size(); ++i) {
             const double diff=std::abs(actual[i]-expected[i]);
             if (!std::isfinite(actual[i]) ||
@@ -87,7 +92,7 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
 int main() {
     try {
         int cases = 0;
-        for (int dim : {0,1,2,3,4,7,8,9,15,16,31,32,33,65,127,257}) {
+        for (int dim : {0,1,2,3,4,7,8,9,15,16,31,32,33,65,127,128,129,255,256,257}) {
             for (int rank : {1,2,8,32}) {
                 for (int origin : {0,19}) {
                     for (int layout = 0; layout < 4; ++layout) {
@@ -101,7 +106,9 @@ int main() {
         // active set and a high enough rank, then exercise irregular holes.
         check(1025,64,19,0,true);
         check(1025,64,19,1,true);
-        std::cout << "PASS: " << cases+2 << " tiled and indexed packed LDLT Schur cases\n";
+        check(389,63,19,2,false);
+        check(513,63,31,3,false);
+        std::cout << "PASS: " << cases+4 << " tiled and indexed packed LDLT Schur cases\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';

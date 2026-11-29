@@ -791,7 +791,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 if (factor.indexed_schur) {
                     dense::rank_k_ldlt_indexed_packed(
                         front.origin, width, active, panel.rank,
-                        panel.left.data(), panel.right.data(), values);
+                        panel.left.data(), panel.right.data(), values,
+                        factor.schur_macroblocking);
                 } else {
                     dense::rank_k_ldlt_tiled(
                         front.origin, width, active, panel.rank,

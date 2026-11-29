@@ -30,9 +30,10 @@ namespace mf::dense {
 
 void rank_k_ldlt_indexed_packed(
     int origin, int dim, const std::vector<int>& active, int rank,
-    const double* left, const double* right, double* packed) {
+    const double* left, const double* right, double* packed, bool macroblocking) {
     if (rank <= 0 || active.empty()) { return; }
 #if !defined(__AVX2__) || !defined(__FMA__)
+    (void)macroblocking;
     rank_k_ldlt_tiled(origin, dim, active, rank, left, right, packed);
 #else
     // Packing is not profitable for very small updates; the tested original
@@ -79,21 +80,24 @@ void rank_k_ldlt_indexed_packed(
     std::atomic<bool> nonfinite{false};
     const __m256d sign = _mm256_set1_pd(-0.0);
     const __m256d maxval = _mm256_set1_pd(std::numeric_limits<double>::max());
-    auto update_rows = [&](int tile) {
+    // Column bounds are in active-index space and begin on an NR boundary.
+    // Keeping the existing microtile partition preserves arithmetic per entry.
+    auto update_rows = [&](int tile, int col_begin, int col_end) {
         const int first=tile*MR;
         const int nr=std::min(MR,count-first);
+        if (col_begin>=first+nr) { return; }
         double* target[MR]={};
         for (int i=0; i<nr; ++i) {
             const std::size_t physical=static_cast<std::size_t>(origin+active[first+i]);
             target[i]=packed+physical*(physical+1)/2+origin;
         }
         const double* a_panel=a_data+static_cast<std::size_t>(tile)*rank*MR;
-        int j=0;
+        int j=col_begin;
 
         // Complete strictly subdiagonal 4x8 rectangles are independent.
         // Packed B is contiguous even when active output columns are not.
         if (nr==MR) {
-            for (;j+NR<=first;j+=NR) {
+            for (;j+NR<=first && j+NR<=col_end;j+=NR) {
                 const int base=active[j];
                 const bool contiguous=active[j+NR-1]==base+NR-1;
                 __m256d c0[MR],c1[MR];
@@ -146,7 +150,7 @@ void rank_k_ldlt_indexed_packed(
         // row, rank-1/2 panels and arbitrary inherited origins.
         for (int i=0;i<nr;++i) {
             const int row=active[first+i];
-            for (int q=j;q<=first+i;++q) {
+            for (int q=j;q<=first+i && q<col_end;++q) {
                 const int col=active[q];
                 double value=target[i][col];
                 for (int p=0;p<rank;++p) {
@@ -162,20 +166,46 @@ void rank_k_ldlt_indexed_packed(
         }
     };
 
+    // Keep an A/B path that visits exactly the incumbent row strips.
+    // 128x128 at rank 64: two 64 KiB packed panels and 128 KiB of C.
+    // Logical column boundaries are multiples of NR even with physical holes.
+    constexpr int MC = 128;
+    constexpr int NC = 128;
+    static_assert(MC%MR==0 && NC%NR==0);
+    auto update_range = [&](int first_tile, int last_tile) {
+        if (!macroblocking || count<=NC) {
+            for (int tile=first_tile;tile<last_tile;++tile) {
+                update_rows(tile,0,count);
+            }
+            return;
+        }
+        for (int ib=first_tile;ib<last_tile;ib+=MC/MR) {
+            const int ie=std::min(last_tile,ib+MC/MR);
+            const int col_limit=std::min(count,ie*MR);
+            for (int jb=0;jb<col_limit;jb+=NC) {
+                const int je=std::min(col_limit,jb+NC);
+                // Entirely above-diagonal microtiles need no work.
+                for (int tile=std::max(ib,jb/MR);tile<ie;++tile) {
+                    update_rows(tile,jb,je);
+                }
+            }
+        }
+    };
+
 #ifdef _OPENMP
     if (omp_in_parallel() && omp_get_num_threads()>1 &&
         static_cast<double>(count)*count*rank>=5e7 && row_tiles>=8) {
         const int jobs=std::min(row_tiles,4*omp_get_num_threads());
-#pragma omp taskloop grainsize(1) shared(update_rows)
+#pragma omp taskloop grainsize(1) shared(update_range)
         for (int job=0;job<jobs;++job) {
             const int first=static_cast<int>(row_tiles*std::sqrt(static_cast<double>(job)/jobs));
             const int last=static_cast<int>(row_tiles*std::sqrt(static_cast<double>(job+1)/jobs));
-            for (int tile=first;tile<last;++tile) { update_rows(tile); }
+            update_range(first,last);
         }
     } else
 #endif
     {
-        for (int tile=0;tile<row_tiles;++tile) { update_rows(tile); }
+        update_range(0,row_tiles);
     }
     if (nonfinite.load(std::memory_order_relaxed)) {
         throw std::runtime_error("Nonfinite indexed LDLT Schur update");
