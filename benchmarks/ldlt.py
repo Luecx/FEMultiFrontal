@@ -66,6 +66,8 @@ def main():
                         help="Compare signed batches with and without redundant diagonal cache updates")
     parser.add_argument("--signed-batch-ablation", action="store_true",
                         help="Compare merged-main cache path with signed threshold batch panels")
+    parser.add_argument("--memory-ablation", choices=("huge", "pool", "both"),
+                        help="Measure THP hints, front-buffer pool, or both against aligned baseline")
     parser.add_argument("--blocked-batch-ablation", type=int, choices=(4, 8, 16, 32),
                         help="Compare rank-one batch against the selected subpanel width")
     parser.add_argument("--signed-batch-width", type=int, default=63)
@@ -110,13 +112,17 @@ def main():
         if args.cpu is not None:
             command = ["taskset", "-c", str(args.cpu)] + command
 
-        if sum((bool(args.blocked_batch_ablation), args.ablations, args.indexed_ablation, args.contribution_copy_ablation,
+        if sum((bool(args.memory_ablation), bool(args.blocked_batch_ablation), args.ablations, args.indexed_ablation, args.contribution_copy_ablation,
                 args.front_prepare_ablation, args.pivot_major_cache_ablation,
                 args.simd_cache_apply_ablation,
                 args.segmented_extend_add_ablation, args.signed_batch_ablation,
                 args.signed_batch_skip_diagonal_ablation, args.signed_batch_simd_rectangle_ablation, args.signed_batch_register_blocking_ablation, args.signed_batch_simd_columns_ablation)) > 1:
             parser.error("Ablation switches are mutually exclusive")
         variants = (
+            {"previous": (), "candidate": tuple(flag for mode, flag in
+                (("huge", "--ldlt-huge-pages"), ("pool", "--ldlt-reuse-front-memory"))
+                if args.memory_ablation in (mode, "both"))}
+            if args.memory_ablation else
             {"previous": ("--ldlt-signed-batch-subpanel", "1"),
              "candidate": ("--ldlt-signed-batch-subpanel", str(args.blocked_batch_ablation))}
             if args.blocked_batch_ablation else
@@ -184,12 +190,14 @@ def main():
             if trial is None:
                 raise RuntimeError("Missing trial metrics: "+completed.stdout[-2000:])
             data = dict(METRIC.findall(trial))
-            if (args.blocked_batch_ablation or args.signed_batch_skip_diagonal_ablation or args.signed_batch_simd_rectangle_ablation
+            if (args.memory_ablation or args.blocked_batch_ablation or args.signed_batch_skip_diagonal_ablation or args.signed_batch_simd_rectangle_ablation
                     or args.signed_batch_register_blocking_ablation or args.signed_batch_simd_columns_ablation):
                 summary = next((line for line in completed.stdout.splitlines()
                                 if "signed_batch_skipped_diagonal_updates=" in line), "")
                 metrics = dict(METRIC.findall(summary))
                 diagnostics = {key: metrics[key] for key in (
+                    "ldlt_huge_pages", "huge_page_hints_accepted", "anonymous_huge_pages_kib",
+                    "ldlt_reuse_front_memory", "front_pool_hits", "front_pool_reused_bytes", "front_pool_peak_bytes",
                     "signed_batch_attempts", "signed_batch_pivots", "signed_batch_subpanel", "signed_batch_blocked_entries",
                     "signed_batch_skipped_diagonal_updates", "signed_batch_simd_entries",
                     "signed_batch_register_block_entries", "signed_batch_simd_column_entries") if key in metrics}
@@ -243,7 +251,7 @@ def main():
             print(f"{label}_median_s={median:.9f} {label}_MAD_s={mad:.9f} "
                   f"{label}_wall_median_s={statistics.median(wall_observations[label]):.9f} "
                   f"{label}_cpu_median_s={statistics.median(cpu_observations[label]):.9f}")
-        baseline = "previous" if any((args.blocked_batch_ablation, args.ablations, args.indexed_ablation,
+        baseline = "previous" if any((args.memory_ablation, args.blocked_batch_ablation, args.ablations, args.indexed_ablation,
                                      args.contribution_copy_ablation,
                                      args.front_prepare_ablation,
                                      args.pivot_major_cache_ablation,
