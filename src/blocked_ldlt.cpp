@@ -68,7 +68,9 @@ struct PivotPanel {
     std::vector<double> left;
     std::vector<double> right;
 
-    explicit PivotPanel(int width, int capacity) : dim(width) {
+    void reset(int width, int capacity) {
+        clear();
+        dim = width;
         left.reserve(static_cast<std::size_t>(width) * capacity);
         right.reserve(static_cast<std::size_t>(width) * capacity);
     }
@@ -82,6 +84,15 @@ struct PivotPanel {
         left.clear();
         right.clear();
     }
+};
+
+// Only temporary buffers: no factor or contribution owns a view into these.
+// Reuse across fronts is restricted to serial traversal; parallel tasks keep
+// their own front-local workspace, including across nested Schur taskloops.
+struct LDLTWorkspace {
+    PivotPanel panel;
+    std::vector<int> members, merged, child_map, active, cache_slot;
+    std::vector<double> diagonal, cached_values, trial, packed_column, schur_scratch;
 };
 
 // Consume an entire accepted pivot panel while streaming each lower-triangle
@@ -394,10 +405,15 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::atomic<bool> failed{false};
     std::exception_ptr failure;
 
+    const bool reuse_workspace = serial && factor.reuse_workspace;
+    LDLTWorkspace serial_workspace;
     auto process = [&](int owner) {
         if (group_width[owner] == 0) { return; }
+        LDLTWorkspace local_workspace;
+        auto& workspace = reuse_workspace ? serial_workspace : local_workspace;
         const int bottom = group_first[owner];
-        std::vector<int> members;
+        auto& members = workspace.members;
+        members.clear();
         members.reserve(group_width[owner]);
         for (int node = bottom;; node = symbolic.parent[node]) {
             members.push_back(node);
@@ -434,7 +450,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // list rather than concatenate duplicates and re-sort the entire
             // potentially large frontal row pattern.
             front.rows.assign(first, last);
-            std::vector<int> merged;
+            auto& merged = workspace.merged;
             auto add_sorted = [&](auto begin, auto end) {
                 if (begin==end) { return; }
                 if (std::includes(front.rows.begin(),front.rows.end(),begin,end)) {
@@ -561,7 +577,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
              child = symbolic.next_child[child]) {
             if (inherited && child == reusable) { continue; }
             auto& source = contributions[child];
-            std::vector<int> child_map;
+            std::vector<int> local_child_map;
+            auto& child_map = reuse_workspace ? workspace.child_map : local_child_map;
+            child_map.clear();
             child_map.reserve(source.rows.size());
             for (int id : source.rows) { child_map.push_back(locate(id)); }
             const dense::ExtendAddPlan segments =
@@ -595,18 +613,20 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             assembly_s[owner] += std::chrono::duration<double>(Clock::now()-started).count();
         }
         const auto setup_started = profile ? Clock::now() : Clock::time_point{};
-        std::vector<int> active(width);
+        auto& active = workspace.active;
+        active.resize(width);
         std::iota(active.begin(), active.end(), 0);
-        PivotPanel panel(width, factor.block_size);
+        auto& panel = workspace.panel;
+        panel.reset(width, factor.block_size);
 
         // Incrementally maintain fully summed candidate diagonals. Keep up
         // to eight complete candidate rows as a tiny pivot workspace so the
         // threshold test does not re-evaluate rank-length dot products for
         // the same row on every accepted pivot.
         constexpr int cache_capacity = 8;
-        std::vector<double> diagonal;
-        std::vector<double> cached_values;
-        std::vector<int> cache_slot;
+        auto& diagonal = workspace.diagonal;
+        auto& cached_values = workspace.cached_values;
+        auto& cache_slot = workspace.cache_slot;
         std::array<int,cache_capacity> cached_ids{};
         cached_ids.fill(-1);
         if (factor.cached_pivot_rows) {
@@ -791,7 +811,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 if (factor.indexed_schur) {
                     dense::rank_k_ldlt_indexed_packed(
                         front.origin, width, active, panel.rank,
-                        panel.left.data(), panel.right.data(), values);
+                        panel.left.data(), panel.right.data(), values,
+                        reuse_workspace ? &workspace.schur_scratch : nullptr);
                 } else {
                     dense::rank_k_ldlt_tiled(
                         front.origin, width, active, panel.rank,
@@ -862,11 +883,19 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     const int m = static_cast<int>(active.size());
                     // Work is m-by-k, with row-major contiguous candidate
                     // columns. Only C[r,j] for r>=j is needed.
-                    std::vector<double> trial(static_cast<std::size_t>(m)*k, 0.0);
+                    std::vector<double> local_trial;
+                    auto& trial = reuse_workspace ? workspace.trial : local_trial;
+                    const auto trial_size = static_cast<std::size_t>(m)*k;
+                    // Every lower/trapezoidal entry is overwritten below;
+                    // upper pivot-row entries are written before SIMD use.
+                    // Do not clear the retained buffer between trials.
+                    if (reuse_workspace) { trial.resize(trial_size); }
+                    else { trial.assign(trial_size, 0.0); }
 #if defined(__AVX2__) && defined(__FMA__)
                     // Reused for all candidate columns in this trial. No
                     // change to the row-major rectangular update layout.
-                    std::vector<double> packed_column;
+                    std::vector<double> local_packed_column;
+                    auto& packed_column = reuse_workspace ? workspace.packed_column : local_packed_column;
                     if (factor.signed_batch_simd_columns) { packed_column.resize(m); }
 #endif
                     for (int r=0;r<m;++r) {
