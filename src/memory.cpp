@@ -14,6 +14,11 @@
 #include <limits>
 #include <new>
 #include <string>
+#include <algorithm>
+#include <cstring>
+#include <map>
+#include <mutex>
+#include <exception>
 
 #ifdef __linux__
 #include <sys/mman.h>
@@ -93,6 +98,167 @@ std::int64_t anonymous_huge_pages_kib() {
         std::getline(input, rest);
     }
     return -1;
+}
+
+namespace {
+constexpr std::size_t cache_limit=128*1024*1024;
+constexpr std::size_t huge_size=Arena::page_bytes;
+
+void* map_region(std::size_t bytes) {
+#ifdef __linux__
+    if (bytes>std::numeric_limits<std::size_t>::max()-huge_size) { throw std::bad_array_new_length(); }
+    const std::size_t total=bytes+huge_size;
+    void* raw=mmap(nullptr,total,PROT_READ|PROT_WRITE,MAP_PRIVATE|MAP_ANONYMOUS,-1,0);
+    if (raw==MAP_FAILED) { throw std::bad_alloc(); }
+    const auto address=reinterpret_cast<std::uintptr_t>(raw);
+    const auto aligned=(address+huge_size-1)&~(static_cast<std::uintptr_t>(huge_size)-1);
+    const std::size_t prefix=aligned-address;
+    const std::size_t suffix=total-prefix-bytes;
+    if (prefix) { munmap(raw,prefix); }
+    if (suffix) { munmap(reinterpret_cast<void*>(aligned+bytes),suffix); }
+    return reinterpret_cast<void*>(aligned);
+#else
+    void* raw=nullptr;
+    if (posix_memalign(&raw,huge_size,bytes)!=0) { throw std::bad_alloc(); }
+    return raw;
+#endif
+}
+void unmap_region(void* ptr,std::size_t bytes) noexcept {
+#ifdef __linux__
+    munmap(ptr,bytes);
+#else
+    (void)bytes;
+    std::free(ptr);
+#endif
+}
+std::size_t size_class(std::size_t bytes) {
+    if (bytes<=huge_size/2) {
+        std::size_t size=Arena::threshold;
+        while (size<bytes) { size*=2; }
+        return size;
+    }
+    if (bytes>std::numeric_limits<std::size_t>::max()-(huge_size-1)) { throw std::bad_array_new_length(); }
+    return (bytes+huge_size-1)/huge_size*huge_size;
+}
+}
+
+struct Arena::Impl {
+    struct Region {
+        std::size_t bytes=0, slot=0, next=0, live=0;
+        void* free_head=nullptr;
+    };
+    explicit Impl(PagePolicy p): policy(p) {}
+    const PagePolicy policy;
+    mutable std::mutex mutex;
+    std::map<std::uintptr_t,Region> regions;
+    ArenaStats stats;
+    void erase(std::map<std::uintptr_t,Region>::iterator it) noexcept {
+        unmap_region(reinterpret_cast<void*>(it->first),it->second.bytes);
+        stats.mapped_bytes-=it->second.bytes;
+        regions.erase(it);
+    }
+    void trim(std::size_t retain) noexcept {
+        std::size_t free_bytes=0;
+        for (const auto& entry:regions) {
+            if (!entry.second.live) { free_bytes+=entry.second.bytes; }
+        }
+        for (auto it=regions.begin();it!=regions.end() && free_bytes>retain;) {
+            if (it->second.live) { ++it; continue; }
+            free_bytes-=it->second.bytes;
+            auto current=it++;
+            erase(current);
+        }
+    }
+};
+
+Arena::Arena(PagePolicy policy):impl_(std::make_unique<Impl>(policy)) {}
+Arena::~Arena() {
+    for (const auto& entry:impl_->regions) {
+        unmap_region(reinterpret_cast<void*>(entry.first),entry.second.bytes);
+    }
+}
+PagePolicy Arena::policy() const noexcept { return impl_->policy; }
+
+void* Arena::allocate(std::size_t bytes) {
+    if (bytes<threshold) { return memory::allocate(bytes,1); }
+    const auto slot=size_class(bytes);
+    const auto region_bytes=std::max(slot,page_bytes);
+    auto& a=*impl_;
+    std::lock_guard<std::mutex> lock(a.mutex);
+    auto found=a.regions.end();
+    // Exact slab classes; dedicated extents may reuse up to twice their size.
+    for (auto it=a.regions.begin();it!=a.regions.end();++it) {
+        auto& r=it->second;
+        if (slot<page_bytes) {
+            if (r.slot==slot && (r.free_head || r.next<r.bytes)) { found=it; break; }
+        } else if (r.slot==r.bytes && r.live==0 && r.bytes>=slot && r.bytes/2<=slot &&
+                   (found==a.regions.end() || r.bytes<found->second.bytes)) {
+            found=it;
+        }
+    }
+    if (found==a.regions.end()) {
+        void* ptr=map_region(region_bytes);
+        try {
+            found=a.regions.emplace(reinterpret_cast<std::uintptr_t>(ptr),
+                                    Impl::Region{region_bytes,slot,0,0,nullptr}).first;
+        } catch (...) {
+            unmap_region(ptr,region_bytes);
+            throw;
+        }
+        a.stats.mapped_bytes+=region_bytes;
+        a.stats.peak_mapped_bytes=std::max(a.stats.peak_mapped_bytes,a.stats.mapped_bytes);
+#ifdef __linux__
+        if (a.policy!=PagePolicy::Automatic) {
+            const int advice=a.policy==PagePolicy::Huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE;
+            if (madvise(ptr,region_bytes,advice)==0) { ++a.stats.page_hints_accepted; }
+        }
+#endif
+    }
+    auto& r=found->second;
+    void* ptr;
+    bool reused=false;
+    if (r.free_head) {
+        ptr=r.free_head;
+        std::memcpy(&r.free_head,ptr,sizeof(void*));
+        reused=true;
+    } else {
+        ptr=reinterpret_cast<void*>(found->first+r.next);
+        r.next+=r.slot;
+    }
+    ++r.live;
+    ++a.stats.allocations;
+    a.stats.live_bytes+=bytes;
+    if (reused) { ++a.stats.reuse_hits; a.stats.reused_bytes+=bytes; }
+    return ptr;
+}
+
+void Arena::release(void* ptr,std::size_t bytes) noexcept {
+    if (!ptr) { return; }
+    if (bytes<threshold) { memory::release(ptr); return; }
+    auto& a=*impl_;
+    std::lock_guard<std::mutex> lock(a.mutex);
+    const auto address=reinterpret_cast<std::uintptr_t>(ptr);
+    auto it=a.regions.upper_bound(address);
+    if (it==a.regions.begin()) { std::terminate(); }
+    --it;
+    auto& r=it->second;
+    if (address-it->first>=r.bytes || (address-it->first)%r.slot!=0 || !r.live) { std::terminate(); }
+    std::memcpy(ptr,&r.free_head,sizeof(void*));
+    r.free_head=ptr;
+    --r.live;
+    a.stats.live_bytes-=bytes;
+    // Keep a bounded cache of entirely free regions; no per-free scan
+    // while other slots in this slab are still live.
+    if (!r.live) { a.trim(cache_limit); }
+}
+
+void Arena::trim() {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    impl_->trim(0);
+}
+ArenaStats Arena::stats() const {
+    std::lock_guard<std::mutex> lock(impl_->mutex);
+    return impl_->stats;
 }
 
 } // namespace mf::memory
