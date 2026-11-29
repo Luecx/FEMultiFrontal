@@ -590,6 +590,25 @@ int main() {
                         }
                     }
                 }
+                if (symmetric && !incompatible && n>=96) {
+                    mf::PivotFactor fresh, pooled;
+                    fresh.kind=pooled.kind=mf::PivotFactor::Kind::Symmetric;
+                    fresh.threads=pooled.threads=threads;
+                    pooled.reuse_front_memory=true;
+                    pooled.prefer_huge_pages=true;
+                    fresh.factorize(matrix,symbolic);
+                    pooled.factorize(matrix,symbolic);
+                    if (fresh.rank!=pooled.rank ||
+                        fresh.positive_directions!=pooled.positive_directions ||
+                        fresh.negative_directions!=pooled.negative_directions ||
+                        fresh.packed_lower_rows!=pooled.packed_lower_rows ||
+                        fresh.packed_lower_values!=pooled.packed_lower_values ||
+                        fresh.solve(rhs)!=pooled.solve(rhs) ||
+                        (threads!=1 && pooled.front_pool_hits!=0)) {
+                        std::cerr << "Front memory policy disagreement in " << name << '\n';
+                        pass=false;
+                    }
+                }
                 // Both front row-union and contribution compaction must
                 // reconstruct the identical factor, not merely its residual:
                 // test them independently on delayed, indefinite and singular
