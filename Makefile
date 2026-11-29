@@ -23,8 +23,19 @@ LIB_OBJECTS := $(LIB_SOURCES:src/%.cpp=$(BUILD_DIR)/%.o)
 TEST_OBJECTS := $(BUILD_DIR)/tests/check.o $(BUILD_DIR)/tests/robustness.o $(BUILD_DIR)/tests/pivot_update.o $(BUILD_DIR)/tests/ldlt_schur.o $(BUILD_DIR)/tests/ldlt_extend_add.o
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/main.o $(TEST_OBJECTS)
 
-.PHONY: all check test clean
+.PHONY: all check test clean microbench
 all: $(BUILD_DIR)/mfsolve
+
+microbench: $(BUILD_DIR)/ldlt_kernels
+
+$(BUILD_DIR)/ldlt_kernels: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/ldlt_kernels.o
+	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+$(BUILD_DIR)/benchmarks/%.o: benchmarks/%.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(BUILD_DIR)/benchmarks/ldlt_kernels.d
 
 $(BUILD_DIR)/mfsolve: $(LIB_OBJECTS) $(BUILD_DIR)/main.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@

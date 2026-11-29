@@ -1,0 +1,46 @@
+# Synthetic LDLT kernel lab
+
+Branch-only experiment. No input matrix, ordering, factorization, or memory
+arena is required. The executable verifies every candidate before timing;
+Schur and rectangular updates use a scalar numerical tolerance and all
+transfers/gathers require exact equality, including untouched guards.
+
+```sh
+make -j8 WITH_OPENMP=0 microbench \
+  CXXFLAGS="-O3 -march=native -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic"
+taskset -c 0 build/native/ldlt_kernels --op all --dim 512 --rank 32 --tile 32
+```
+
+20 experimental configurations per operation, plus reference paths:
+
+- schur: five AVX2 register shapes (2x8, 4x4, 4x8, 6x8, 4x12), direct
+  or packed input panels, tile row/column order; production packed and
+  tiled Schur kernels are timed directly.
+- copy and extend-add: five maximum logical group widths (4,8,16,32,64),
+  row/column group ordering, scalar or contiguous-run transfer. Production
+  tile transfer is timed directly. Packed reference models the actual
+  packed bulk-copy or segmented extend-add path.
+- panel-gather: five blocking sizes, row/column traversal, precomputed or
+  direct offsets; packed/tiled reference loops model signed-batch import.
+- cache-update and batch-update: five register shapes, row/column traversal
+  and direct vs row-block-packed A. These are isolated rectangular update
+  models, not the complete production cache or signed-batch routines.
+  Cache has 8 rows; batch has up to 63 columns. Rank capped at 64 or 16
+  respectively, regardless of requested rank.
+
+The benchmark uses randomized interleaved candidate order, CPU time,
+median/MAD, and warm destination buffers (reset outside timed region).
+Packing and transfer planning inside the candidate are timed. Allocation
+and whole-buffer reset for the destination are outside timing. Reported
+logical GB/s counts read/write payload rather than physical memory traffic.
+CSV output ranks each operation separately and reports speedup vs its first
+reference. Do not compare speedups between different operations. All
+experimental implementations live in this executable; nothing switches
+the solver to a winner automatically.
+
+Suggested first sweep: 128/512/1536 dimensions; tiles 16/32/64; ranks 8/32/63;
+contiguous and holes layouts, inherited origin 19 plus origin 0. Start with
+a smaller sweep before measuring the full Cartesian product. The synthetic
+rectangular tests do not model holes. Allocation, front zeroing, original
+sparse assembly, pivot acceptance, and the complete solver remain covered by
+end-to-end profiling; no artificial 20-way variants of those are included.
