@@ -550,6 +550,44 @@ int main() {
                         }
                     }
                 }
+                // Production settings, with only the deferred rectangular
+                // subpanel width changed. Cover singular, signed, delayed
+                // and 2x2 cases; compare independent original-system residuals.
+                if (symmetric && !incompatible) {
+                    mf::PivotFactor incumbent;
+                    incumbent.kind = mf::PivotFactor::Kind::Symmetric;
+                    incumbent.threads = threads;
+                    if (name == "delayed_across_supernode") { incumbent.supernode_size=32; }
+                    incumbent.factorize(matrix,symbolic);
+                    for (int subpanel : {4,8,16}) {
+                        mf::PivotFactor candidate;
+                        candidate.kind=incumbent.kind;
+                        candidate.threads=threads;
+                        candidate.supernode_size=incumbent.supernode_size;
+                        candidate.signed_batch_subpanel=subpanel;
+                        candidate.factorize(matrix,symbolic);
+                        const auto ax=matrix.multiply(candidate.solve(rhs));
+                        long double r2=0.0L,b2=0.0L;
+                        for (int i=0;i<n;++i) {
+                            const long double d=static_cast<long double>(ax[i])-rhs[i];
+                            r2+=d*d;
+                            b2+=static_cast<long double>(rhs[i])*rhs[i];
+                        }
+                        const double res=std::sqrt(r2/std::max(b2,1e-300L));
+                        if (candidate.rank!=incumbent.rank ||
+                            candidate.rank!=expected_rank ||
+                            candidate.positive_directions!=incumbent.positive_directions ||
+                            candidate.negative_directions!=incumbent.negative_directions ||
+                            !std::isfinite(res) || res>=1e-8 ||
+                            (name=="signed_batch_dense" && candidate.signed_batch_blocked_entries==0)) {
+                            std::cerr << "Blocked signed batch disagreement in " << name
+                                      << " subpanel=" << subpanel
+                                      << " updates=" << candidate.signed_batch_blocked_entries
+                                      << " residual=" << res << '\n';
+                            pass=false;
+                        }
+                    }
+                }
                 // Both front row-union and contribution compaction must
                 // reconstruct the identical factor, not merely its residual:
                 // test them independently on delayed, indefinite and singular
