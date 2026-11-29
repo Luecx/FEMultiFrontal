@@ -51,12 +51,53 @@ struct BlockFront {
     int stride = 0;
 };
 
+// A bounded serial free list for the dominant O(width^2) allocations.
+// Buffers are returned only after their last numerical consumer. Live child
+// contributions never enter the pool. Reused storage has size zero; callers
+// must initialize the entire live range before accumulating into it.
+class FrontBufferPool {
+    static constexpr std::size_t min_entries=64*1024/sizeof(double);
+    static constexpr std::size_t budget=128*1024*1024/sizeof(double);
+    std::array<memory::Values,8> slots_;
+    std::size_t retained_=0;
+public:
+    std::size_t hits=0, reused_bytes=0, peak_bytes=0;
+    bool acquire(memory::Values& out,std::size_t count) {
+        if (count<min_entries) { return false; }
+        std::size_t best=slots_.size();
+        for (std::size_t i=0;i<slots_.size();++i) {
+            const auto cap=slots_[i].capacity();
+            if (cap>=count && cap/2<=count &&
+                (best==slots_.size() || cap<slots_[best].capacity())) { best=i; }
+        }
+        if (best==slots_.size()) { return false; }
+        retained_-=slots_[best].capacity();
+        out.swap(slots_[best]);
+        ++hits;
+        reused_bytes+=count*sizeof(double);
+        return true;
+    }
+    void recycle(memory::Values& in) {
+        const auto cap=in.capacity();
+        if (cap<min_entries || cap>budget) { return; }
+        std::size_t slot=slots_.size();
+        for (std::size_t i=0;i<slots_.size();++i) {
+            if (slots_[i].capacity()==0) { slot=i; break; }
+        }
+        if (slot==slots_.size() || cap>budget-retained_) { return; }
+        in.clear();
+        slots_[slot].swap(in);
+        retained_+=cap;
+        peak_bytes=std::max(peak_bytes,retained_*sizeof(double));
+    }
+};
+
 // One writer per front: scalar pivot headers and all multiplier entries are
 // appended into shared front-local arrays, with no allocations per pivot.
 struct FrontPivotRecords {
     std::vector<PackedSymmetricPivot> blocks;
-    std::vector<int> lower_rows;
-    std::vector<double> lower_values;
+    memory::Indices lower_rows;
+    memory::Values lower_values;
 };
 
 // Each accepted scalar column of a 1x1/2x2 pivot is stored independently.
@@ -65,8 +106,8 @@ struct FrontPivotRecords {
 struct PivotPanel {
     int dim = 0;
     int rank = 0;
-    std::vector<double> left;
-    std::vector<double> right;
+    memory::Values left;
+    memory::Values right;
 
     explicit PivotPanel(int width, int capacity) : dim(width) {
         left.reserve(static_cast<std::size_t>(width) * capacity);
@@ -89,7 +130,7 @@ struct PivotPanel {
 // by the incumbent scalar path. All columns of the next subpanel become
 // current before its first pivot is inspected; no pivot test is speculative.
 // Accepted rank indices coincide with trial pivot indices (batch starts empty).
-void update_signed_batch_suffix(std::vector<double>& trial, int m, int k,
+void update_signed_batch_suffix(memory::UninitializedValues& trial, int m, int k,
                                 int begin, int end, const std::vector<int>& active,
                                 const PivotPanel& panel, bool simd) {
     if (end>=k || m<=k || begin>=end) { return; }
@@ -457,12 +498,28 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<BlockFront> contributions(n);
     std::vector<FrontPivotRecords> records(n);
     const bool serial = factor.threads == 1;
+    const bool recycle_fronts = serial && factor.reuse_front_memory;
+    FrontBufferPool front_pool;
+    std::atomic<std::size_t> huge_hints{0};
+    auto advise = [&](auto& buffer) {
+        if (factor.prefer_huge_pages &&
+            memory::advise_huge_pages(buffer.data(),buffer.capacity()*sizeof(typename std::remove_reference_t<decltype(buffer)>::value_type))) {
+            huge_hints.fetch_add(1,std::memory_order_relaxed);
+        }
+    };
+    auto reserve_front = [&](memory::Values& buffer,std::size_t count) {
+        if (recycle_fronts && front_pool.acquire(buffer,count)) { return; }
+        buffer.reserve(count);
+        advise(buffer);
+    };
     if (serial) {
         // Serial fronts emit multipliers in symbolic postorder. Reserve from
         // the structural pattern, with room for modest fill from delayed pivots.
         const auto capacity = symbolic.row.size() + static_cast<std::size_t>(n);
         factor.packed_lower_rows.reserve(capacity);
         factor.packed_lower_values.reserve(capacity);
+        advise(factor.packed_lower_rows);
+        advise(factor.packed_lower_values);
     }
     std::vector<std::size_t> delays(n, 0), widths(n, 0), panels(n, 0), groups(n, 0);
     std::vector<std::size_t> fast_pivots(n, 0), fallback_searches(n, 0), relaxed_groups(n, 0);
@@ -611,7 +668,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // columns and child contributions are subsequently added into it.
             const auto zero_started = profile ? Clock::now() : Clock::time_point{};
             const auto width = static_cast<std::size_t>(front.rows.size());
-            front.values.assign(width * (width + 1) / 2, 0.0);
+            const auto entries=width*(width+1)/2;
+            if (recycle_fronts || factor.prefer_huge_pages) { reserve_front(front.values,entries); }
+            front.values.assign(entries,0.0);
             front.stride = static_cast<int>(width);
             if (profile) {
                 front_zero_s[owner] += std::chrono::duration<double>(
@@ -700,6 +759,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     }
                 }
             }
+            if (recycle_fronts) { front_pool.recycle(source.values); }
             source = BlockFront{};
         }
 
@@ -718,8 +778,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         // threshold test does not re-evaluate rank-length dot products for
         // the same row on every accepted pivot.
         constexpr int cache_capacity = 8;
-        std::vector<double> diagonal;
-        std::vector<double> cached_values;
+        memory::UninitializedValues diagonal;
+        memory::UninitializedValues cached_values;
         std::vector<int> cache_slot;
         std::array<int,cache_capacity> cached_ids{};
         cached_ids.fill(-1);
@@ -976,11 +1036,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     const int m = static_cast<int>(active.size());
                     // Work is m-by-k, with row-major contiguous candidate
                     // columns. Only C[r,j] for r>=j is needed.
-                    std::vector<double> trial(static_cast<std::size_t>(m)*k, 0.0);
+                    // Every lower/trapezoidal entry is overwritten on import;
+                    // upper entries are used only after explicit coefficient packing.
+                    memory::UninitializedValues trial(static_cast<std::size_t>(m)*k);
 #if defined(__AVX2__) && defined(__FMA__)
                     // Reused for all candidate columns in this trial. No
                     // change to the row-major rectangular update layout.
-                    std::vector<double> packed_column;
+                    memory::UninitializedValues packed_column;
                     if (factor.signed_batch_simd_columns) { packed_column.resize(m); }
 #endif
                     for (int r=0;r<m;++r) {
@@ -1541,7 +1603,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             } else {
                 const auto copy_started = profile ? Clock::now() : Clock::time_point{};
                 output.stride = static_cast<int>(active.size());
-                output.values.reserve(active.size() * (active.size()+1) / 2);
+                reserve_front(output.values,active.size() * (active.size()+1) / 2);
                 if (factor.fast_contribution_copy && !active.empty()) {
                     // Active indices are sorted. For each output row, the
                     // source lies entirely below the physical diagonal.
@@ -1583,6 +1645,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 }
             }
         }
+        if (recycle_fronts) { front_pool.recycle(front.values); }
         if (profile) {
             contribution_s[owner] +=
                 std::chrono::duration<double>(Clock::now()-contribution_started).count();
@@ -1668,6 +1731,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     if (!serial) {
         factor.packed_lower_rows.reserve(row_total);
         factor.packed_lower_values.reserve(value_total);
+        advise(factor.packed_lower_rows);
+        advise(factor.packed_lower_values);
     }
     for (int owner : symbolic.postorder) {
         factor.fast_path_pivots += fast_pivots[owner];
@@ -1732,6 +1797,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             factor.packed_blocks.push_back(block);
         }
     }
+    factor.front_pool_hits=front_pool.hits;
+    factor.front_pool_reused_bytes=front_pool.reused_bytes;
+    factor.front_pool_peak_bytes=front_pool.peak_bytes;
+    factor.huge_page_hints_accepted=huge_hints.load(std::memory_order_relaxed);
     if (factor.rank == 0) { factor.minimum_pivot = 0.0; }
     if (profile) {
         const double factor_pack_s =
