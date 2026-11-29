@@ -50,6 +50,8 @@ def main():
     parser.add_argument("--block-size", type=int, default=64)
     parser.add_argument("--supernode-size", type=int, help="Override the solver's default maximum supernode width")
     parser.add_argument("--ablations", action="store_true", help="Compare PR23 baseline with the pivot-cache-only candidate")
+    parser.add_argument("--workspace-ablation", action="store_true",
+                        help="Compare fresh allocations with persistent serial LDLT workspace")
     parser.add_argument("--indexed-ablation", action="store_true",
                         help="Compare current production Schur kernel with new packed-indexed kernel")
     parser.add_argument("--pivot-major-cache-ablation", action="store_true",
@@ -108,7 +110,7 @@ def main():
         if args.cpu is not None:
             command = ["taskset", "-c", str(args.cpu)] + command
 
-        if sum((args.ablations, args.indexed_ablation, args.contribution_copy_ablation,
+        if sum((args.ablations, args.indexed_ablation, args.workspace_ablation, args.contribution_copy_ablation,
                 args.front_prepare_ablation, args.pivot_major_cache_ablation,
                 args.simd_cache_apply_ablation,
                 args.segmented_extend_add_ablation, args.signed_batch_ablation,
@@ -142,6 +144,8 @@ def main():
             if args.front_prepare_ablation else
             {"previous": ("--ldlt-no-fast-contribution-copy",), "candidate": ()}
             if args.contribution_copy_ablation else
+            {"previous": ("--ldlt-no-reuse-workspace",), "candidate": ()}
+            if args.workspace_ablation else
             {"previous": ("--ldlt-no-indexed-schur",), "candidate": ()}
             if args.indexed_ablation else
             {"previous": ("--ldlt-no-pivot-cache",), "candidate": ()}
@@ -232,7 +236,7 @@ def main():
             print(f"{label}_median_s={median:.9f} {label}_MAD_s={mad:.9f} "
                   f"{label}_wall_median_s={statistics.median(wall_observations[label]):.9f} "
                   f"{label}_cpu_median_s={statistics.median(cpu_observations[label]):.9f}")
-        baseline = "previous" if any((args.ablations, args.indexed_ablation,
+        baseline = "previous" if any((args.ablations, args.indexed_ablation, args.workspace_ablation,
                                      args.contribution_copy_ablation,
                                      args.front_prepare_ablation,
                                      args.pivot_major_cache_ablation,

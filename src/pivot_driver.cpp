@@ -88,6 +88,7 @@ int run_pivot_driver(int argc, char** argv) {
     bool signed_batch_register_blocking = defaults.signed_batch_register_blocking;
     bool signed_batch_simd_columns = defaults.signed_batch_simd_columns;
     int signed_batch_width = defaults.signed_batch_width;
+    bool reuse_workspace = defaults.reuse_workspace;
     bool indexed_schur = true;
     bool fast_contribution_copy = true;
     bool fast_front_prepare = true;
@@ -105,6 +106,7 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--ldlt-legacy-pivot-order") { fast_pivoting = false; }
         else if (option == "--ldlt-no-tiled-schur") { tiled_schur = false; }
         else if (option == "--ldlt-no-indexed-schur") { indexed_schur = false; }
+        else if (option == "--ldlt-no-reuse-workspace") { reuse_workspace = false; }
         else if (option == "--ldlt-no-fast-contribution-copy") { fast_contribution_copy = false; }
         else if (option == "--ldlt-no-fast-front-prepare") { fast_front_prepare = false; }
         else if (option == "--ldlt-no-pivot-cache") { cached_pivot_rows = false; }
@@ -187,6 +189,7 @@ int run_pivot_driver(int argc, char** argv) {
     factor.supernode_size = ldlt_supernode_size;
     factor.fast_pivoting = fast_pivoting;
     factor.tiled_schur = tiled_schur;
+    factor.reuse_workspace = reuse_workspace;
     factor.indexed_schur = indexed_schur;
     factor.fast_contribution_copy = fast_contribution_copy;
     factor.fast_front_prepare = fast_front_prepare;

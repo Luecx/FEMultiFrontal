@@ -52,7 +52,9 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
     // Exercise both the incumbent and the new index-aware packed panel
     // implementation, including the threaded taskloop for sufficiently large
     // matrix/rank combinations. All inactive and guard positions must remain.
-    for (int variant=0; variant<2; ++variant) {
+    std::vector<double> scratch(13, -123.0);
+    std::vector<double> incumbent;
+    for (int variant=0; variant<3; ++variant) {
         std::vector<double> actual(expected.size(),1.25);
         auto update = [&] {
             if (variant==0) {
@@ -60,7 +62,8 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
                     origin,dim,active,rank,left.data(),right.data(),actual.data());
             } else {
                 mf::dense::rank_k_ldlt_indexed_packed(
-                    origin,dim,active,rank,left.data(),right.data(),actual.data());
+                    origin,dim,active,rank,left.data(),right.data(),actual.data(),
+                    variant==2 ? &scratch : nullptr);
             }
         };
 #ifdef _OPENMP
@@ -71,6 +74,10 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
         } else
 #endif
         { update(); }
+        if (variant==1) { incumbent=actual; scratch.assign(scratch.capacity()+expected.size()/4, -123.0); }
+        if (variant==2 && actual!=incumbent) {
+            throw std::runtime_error("Reused Schur scratch changed indexed result");
+        }
         for (std::size_t i=0; i<expected.size(); ++i) {
             const double diff=std::abs(actual[i]-expected[i]);
             if (!std::isfinite(actual[i]) ||

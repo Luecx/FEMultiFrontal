@@ -15,6 +15,7 @@ namespace mf::dense {
 // No caller-owned persistent factor, matrix, or pivot state is modified.
 void rank_k_ldlt_indexed_packed(
     int origin, int dim, const std::vector<int>& active, int rank,
-    const double* left, const double* right, double* packed);
+    const double* left, const double* right, double* packed,
+    std::vector<double>* retained_scratch = nullptr);
 
 } // namespace mf::dense
