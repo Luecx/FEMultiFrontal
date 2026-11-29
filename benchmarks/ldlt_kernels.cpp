@@ -1,6 +1,7 @@
 // Standalone synthetic LDLT kernel experiments. Nothing in this executable
 // changes production solver dispatch. All candidates run against an oracle.
 #include "ldlt_tiled_front.h"
+#include "ldlt_full_tile.h"
 #include "ldlt_indexed_schur.h"
 #include "ldlt_schur.h"
 #include "ldlt_extend_add.h"
@@ -303,6 +304,28 @@ void run_schur(const Options& o) {
     add(v,"tile-production",tiled,[&](double* x){
         mf::dense::rank_k_ldlt_tile_storage(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
     });
+    if (o.op=="schur-full") {
+        add(v,"full-4x8",tiled,[&](double* x) {
+            mf::dense::full_4x8(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
+        });
+        add(v,"full-4x8-u2",tiled,[&](double* x) {
+            mf::dense::full_4x8_u2(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
+        });
+        add(v,"full-4x8-u4",tiled,[&](double* x) {
+            mf::dense::full_4x8_u4(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
+        });
+        add(v,"full-4x8-fixed",tiled,[&](double* x) {
+            mf::dense::full_4x8_fixed(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
+        });
+        add(v,"full-8x4",tiled,[&](double* x) {
+            mf::dense::full_8x4(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
+        });
+        add(v,"full-2x16",tiled,[&](double* x) {
+            mf::dense::full_2x16(o.tile,o.origin,o.dim,ids,o.rank,l.data(),r.data(),x);
+        });
+        benchmark(o,"schur",v,static_cast<double>(ids.size())*(ids.size()+1)*o.rank,"GFLOP/s",false);
+        return;
+    }
     const std::array<const char*,6> hole_names={"mask-4x4","mask-4x8","blend-4x8","dense-scratch","compact-scratch","adaptive-75"};
     for (int mode=0;mode<static_cast<int>(hole_names.size());++mode) {
         if (o.op=="schur-replay" && mode!=0 && mode!=2) { continue; }
@@ -587,7 +610,7 @@ int main(int argc,char** argv) {
         for (int i=1;i<argc;++i) {
             const std::string arg=argv[i];
             if (arg=="--help") {
-                std::cout<<"ldlt_kernels --op all|schur|schur-holes|schur-replay|copy|extend-add|panel-gather|cache-update|batch-update "
+                std::cout<<"ldlt_kernels --op all|schur|schur-holes|schur-replay|schur-full|copy|extend-add|panel-gather|cache-update|batch-update "
                     "--dim N --rank K --tile 16|32|64 --origin N --layout contiguous|holes|tail|fragmented "
                     "--rounds N --warmups N --allocated N --active-runs FIRST:LAST[;FIRST:LAST...]\n"; return 0;
             }
@@ -612,18 +635,19 @@ int main(int argc,char** argv) {
             throw std::runtime_error("invalid benchmark parameters");
         }
         if ((!o.active_runs.empty() || o.allocated) &&
-            o.op!="schur" && o.op!="schur-holes" && o.op!="schur-replay") {
+            o.op!="schur" && o.op!="schur-holes" && o.op!="schur-replay" && o.op!="schur-full") {
             throw std::runtime_error("explicit front patterns require Schur operation");
         }
         if (o.op=="schur-replay" && (o.active_runs.empty() || !o.allocated)) {
             throw std::runtime_error("schur-replay requires active runs and allocated extent");
         }
-        const std::vector<std::string> ops={"schur","schur-holes","schur-replay","copy","extend-add","panel-gather","cache-update","batch-update"};
+        if (o.op=="schur-full" && o.tile!=16) { throw std::runtime_error("schur-full requires tile 16"); }
+        const std::vector<std::string> ops={"schur","schur-holes","schur-replay","schur-full","copy","extend-add","panel-gather","cache-update","batch-update"};
         if (o.op!="all" && std::find(ops.begin(),ops.end(),o.op)==ops.end()) {
             throw std::runtime_error("unknown operation");
         }
         std::cout<<"operation,dim,requested_rank,tile,origin,layout,position,variant,median_cpu_s,mad_s,speedup_vs_reference,throughput,unit\n";
-        if (o.op=="all" || o.op=="schur" || o.op=="schur-holes" || o.op=="schur-replay") { run_schur(o); }
+        if (o.op=="all" || o.op=="schur" || o.op=="schur-holes" || o.op=="schur-replay" || o.op=="schur-full") { run_schur(o); }
         if (o.op=="all" || o.op=="copy") { run_transfer<false>(o); }
         if (o.op=="all" || o.op=="extend-add") { run_transfer<true>(o); }
         if (o.op=="all" || o.op=="panel-gather") { run_gather(o); }

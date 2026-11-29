@@ -28,14 +28,16 @@ all: $(BUILD_DIR)/mfsolve
 
 microbench: $(BUILD_DIR)/ldlt_kernels
 
-$(BUILD_DIR)/ldlt_kernels: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/ldlt_kernels.o $(BUILD_DIR)/benchmarks/ldlt_holes.o
+FULL_TILE_OBJECTS := $(BUILD_DIR)/benchmarks/full_4x8.o $(BUILD_DIR)/benchmarks/full_4x8_u2.o $(BUILD_DIR)/benchmarks/full_4x8_u4.o $(BUILD_DIR)/benchmarks/full_4x8_fixed.o $(BUILD_DIR)/benchmarks/full_8x4.o $(BUILD_DIR)/benchmarks/full_2x16.o
+
+$(BUILD_DIR)/ldlt_kernels: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/ldlt_kernels.o $(BUILD_DIR)/benchmarks/ldlt_holes.o $(FULL_TILE_OBJECTS)
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
 $(BUILD_DIR)/benchmarks/%.o: benchmarks/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
--include $(BUILD_DIR)/benchmarks/ldlt_kernels.d $(BUILD_DIR)/benchmarks/ldlt_holes.d
+-include $(BUILD_DIR)/benchmarks/ldlt_kernels.d $(BUILD_DIR)/benchmarks/ldlt_holes.d $(FULL_TILE_OBJECTS:.o=.d)
 
 $(BUILD_DIR)/mfsolve: $(LIB_OBJECTS) $(BUILD_DIR)/main.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@

@@ -88,3 +88,18 @@ captured numerical coefficients or full solver cache state. Replay times
 four variants (packed, tiled, mask-4x4, blend-4x8), all validated. Selection
 is deliberately biased toward expensive calls, not a weighted sample.
 Neither production Schur source file nor solver dispatch is modified.
+
+## Full off-diagonal tile experiment
+
+Use `python3 benchmarks/schur_replay.py schur_patterns.csv --family full --tiles 16`.
+Six isolated variants specialize complete off-diagonal 16x16 tiles using
+explicit AVX2 accumulators: 4x8, 4x8 unroll 2/4, 4x8 fixed rank 63/48,
+8x4 and 2x16. Each variant is a separate translation unit with a shared
+benchmark-only copy of the original production algorithm as its fallback.
+Incomplete and diagonal tiles retain the original indexed kernel. The
+full path keeps original rank order and checks all output lanes for
+nonfinite results. The fixed-rank variant falls back to runtime rank for
+other ranks. GCC unroll pragmas are conditional. The original solver
+and production kernel object are unchanged. Compare against both production
+references, with packing and plan overhead included. The benchmark uses
+synthetic coefficients and warm destinations, not full factorization timing.

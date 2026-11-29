@@ -12,10 +12,13 @@ def main():
     p.add_argument("--binary", default="build/native/ldlt_kernels")
     p.add_argument("--cpu", type=int, default=0)
     p.add_argument("--tiles", type=int, nargs="+", default=[32])
+    p.add_argument("--family", choices=["holes", "full"], default="holes")
     p.add_argument("--per-bin", type=int, default=3)
     p.add_argument("--rounds", type=int, default=7)
     p.add_argument("--warmups", type=int, default=2)
     a = p.parse_args()
+    if a.family == "full" and a.tiles != [16]:
+        p.error("--family full requires --tiles 16")
     if a.per_bin < 1:
         p.error("--per-bin must be positive")
     bins = collections.defaultdict(list)
@@ -61,15 +64,16 @@ def main():
             case = f"{i+1}"
             for tile in a.tiles:
                 cmd = ["taskset", "-c", str(a.cpu), a.binary,
-                       "--op", "schur-replay", "--dim", str(width), "--rank", str(rank),
+                       "--op", "schur-full" if a.family == "full" else "schur-replay", "--dim", str(width), "--rank", str(rank),
                        "--origin", str(origin), "--allocated", str(allocated),
                        "--active-runs", runs, "--tile", str(tile),
                        "--rounds", str(a.rounds), "--warmups", str(a.warmups)]
                 print(f"case={case} bin={key} active={active} rank={rank} tile={tile}", file=sys.stderr, flush=True)
                 result = subprocess.run(cmd, check=True, stdout=subprocess.PIPE, text=True)
                 rows = list(csv.reader(result.stdout.splitlines()))
-                if len(rows) != 5:
-                    raise RuntimeError(f"Expected four validated variants: {rows}")
+                expected = 9 if a.family == "full" else 5
+                if len(rows) != expected:
+                    raise RuntimeError(f"Expected {expected-1} validated variants: {rows}")
                 if header is None:
                     header = rows[0]
                     out.writerow(["case", "owner", "active", "allocated", "holes", "trace_wall_s", "size_bin", "index_bin"]+header)
