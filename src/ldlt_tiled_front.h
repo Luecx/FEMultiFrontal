@@ -18,17 +18,32 @@ inline std::size_t front_storage_entries(int dim,int tile) {
     return blocks*(blocks+1)/2*tile*tile;
 }
 
-inline std::size_t front_lower_offset(int r,int c,int tile) {
+template<int T>
+inline std::size_t tiled_lower_offset(int r,int c) {
     const auto row=static_cast<std::size_t>(r);
-    if (!tile) { return row*(row+1)/2+c; }
-    const auto tr=row/tile;
-    const auto tc=static_cast<std::size_t>(c)/tile;
-    return (tr*(tr+1)/2+tc)*tile*tile+(row%tile)*tile+c%tile;
+    const auto col=static_cast<std::size_t>(c);
+    const auto tr=row/T;
+    const auto tc=col/T;
+    return (tr*(tr+1)/2+tc)*T*T+(row%T)*T+col%T;
+}
+
+inline std::size_t front_lower_offset(int r,int c,int tile) {
+    // All supported tile sizes are powers of two. Specialize the addressing
+    // so the hot scalar pivot/assembly accesses never use integer division.
+    switch (tile) {
+    case 16: return tiled_lower_offset<16>(r,c);
+    case 32: return tiled_lower_offset<32>(r,c);
+    case 64: return tiled_lower_offset<64>(r,c);
+    default: {
+        const auto row=static_cast<std::size_t>(r);
+        return row*(row+1)/2+c;
+    }
+    }
 }
 
 // Number of consecutive columns within one physical row segment.
 inline int front_row_run(int c,int count,int tile) {
-    return tile ? std::min(count,tile-c%tile) : count;
+    return tile ? std::min(count,tile-(c&(tile-1))) : count;
 }
 
 // Apply an accepted signed panel to the active lower triangle. Every stored

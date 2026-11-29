@@ -123,6 +123,20 @@ int main() {
                 }
             }
         }
+        // Explicit nonfinite rejection on SIMD and scalar paths. Both active
+        // layouts include a lower off-diagonal tile; the overflow is deliberate.
+        for (int tile : {16,32,64}) {
+            const int dim=2*tile;
+            std::vector<int> active(dim);
+            for (int i=0;i<dim;++i) { active[i]=i; }
+            std::vector<double> l(dim,1e308), r(dim,1e308);
+            mf::memory::Values front(mf::dense::front_storage_entries(dim,tile),0.0);
+            bool rejected=false;
+            try {
+                mf::dense::rank_k_ldlt_tile_storage(tile,0,dim,active,1,l.data(),r.data(),front.data());
+            } catch (const std::runtime_error&) { rejected=true; }
+            if (!rejected) { throw std::runtime_error("Tile storage accepted nonfinite Schur update"); }
+        }
         // Cross the intra-front parallel-work threshold with a contiguous
         // active set and a high enough rank, then exercise irregular holes.
         check(1025,64,19,0,true);
