@@ -614,14 +614,17 @@ int main() {
                     reference.kind=candidate.kind=mf::PivotFactor::Kind::Symmetric;
                     candidate.use_memory_arena=true;
                     reference.factorize(matrix,symbolic);
-                    for (int repeat=0;repeat<2;++repeat) {
+                    for (int repeat=0;repeat<3;++repeat) {
+                        candidate.use_memory_arena=repeat<2;
                         candidate.factorize(matrix,symbolic);
                         if (candidate.rank!=reference.rank ||
                             candidate.positive_directions!=reference.positive_directions ||
                             candidate.negative_directions!=reference.negative_directions ||
                             candidate.packed_lower_rows!=reference.packed_lower_rows ||
                             candidate.packed_lower_values!=reference.packed_lower_values ||
-                            candidate.solve(rhs)!=reference.solve(rhs)) {
+                            candidate.solve(rhs)!=reference.solve(rhs) ||
+                            (name=="arena_dense" && repeat==0 && candidate.arena_stats.allocations==0) ||
+                            bool(candidate.packed_lower_values.get_allocator().arena)!=(repeat<2)) {
                             std::cerr << "Arena factorization disagreement in " << name << '\n';
                             pass=false;
                         }
@@ -880,6 +883,19 @@ int main() {
             }
         }
         check("ill_conditioned96_spd",n,dense,true,n);
+    }
+
+    // Large enough to exceed the arena threshold in front and factor storage.
+    {
+        constexpr int n=192;
+        std::vector<double> dense(n*n);
+        for (int r=0;r<n;++r) {
+            for (int c=0;c<n;++c) {
+                dense[r*n+c]=r==c ? (r%3==0 ? -4.0 : 4.0) :
+                    0.0001*std::cos(0.1*(r+c));
+            }
+        }
+        check("arena_dense",n,dense,true,n,false,true);
     }
 
     // Six axial bars of a free tetrahedron have six rigid-body null directions
