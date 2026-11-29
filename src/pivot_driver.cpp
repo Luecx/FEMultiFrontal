@@ -297,7 +297,7 @@ int run_pivot_driver(int argc, char** argv) {
                   << " arena_page_hints_accepted=" << factor.arena_stats.page_hints_accepted
                   << " ldlt_huge_pages=" << int(prefer_huge_pages)
                   << " huge_page_hints_accepted=" << factor.huge_page_hints_accepted
-                  << " anonymous_huge_pages_kib=" << ((prefer_huge_pages || use_memory_arena) ? memory::anonymous_huge_pages_kib() : -1)
+                  << " anonymous_huge_pages_kib=" << memory::anonymous_huge_pages_kib()
                   << " ldlt_reuse_front_memory=" << int(reuse_front_memory && threads==1)
                   << " front_pool_hits=" << factor.front_pool_hits
                   << " front_pool_reused_bytes=" << factor.front_pool_reused_bytes
