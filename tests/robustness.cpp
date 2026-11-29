@@ -115,6 +115,43 @@ int main() {
                 const double backward = rinf / std::max(anorm * xinf + binf, 1e-300L);
                 bool pass = !incompatible && factor.rank == expected_rank &&
                                   std::isfinite(residual) && residual < 1e-8 && backward < 1e-8;
+                // Exercise both workspace policies with production defaults.
+                // Reuse is arithmetic-neutral, so demand exact factor and
+                // solution equality (including the independent row offsets).
+                if (symmetric && !incompatible && threads == 1) {
+                    mf::PivotFactor fresh, reused;
+                    fresh.reuse_workspace = false;
+                    reused.reuse_workspace = true;
+                    fresh.kind = reused.kind = mf::PivotFactor::Kind::Symmetric;
+                    if (name == "delayed_across_supernode") {
+                        fresh.supernode_size = reused.supernode_size = 32;
+                    }
+                    fresh.factorize(matrix, symbolic);
+                    reused.factorize(matrix, symbolic);
+                    bool equal = fresh.rank == reused.rank &&
+                        fresh.positive_directions == reused.positive_directions &&
+                        fresh.negative_directions == reused.negative_directions &&
+                        fresh.packed_lower_rows == reused.packed_lower_rows &&
+                        fresh.packed_lower_values == reused.packed_lower_values &&
+                        fresh.packed_blocks.size() == reused.packed_blocks.size() &&
+                        fresh.solve(rhs) == reused.solve(rhs);
+                    if (equal) {
+                        for (std::size_t p=0; p<fresh.packed_blocks.size(); ++p) {
+                            const auto& a=fresh.packed_blocks[p];
+                            const auto& b=reused.packed_blocks[p];
+                            if (a.size!=b.size || a.rows!=b.rows ||
+                                a.diagonal!=b.diagonal || a.lower_begin!=b.lower_begin ||
+                                a.value_begin!=b.value_begin || a.lower_count!=b.lower_count) {
+                                equal=false;
+                                break;
+                            }
+                        }
+                    }
+                    if (!equal) {
+                        std::cerr << "Workspace reuse differs in " << name << '\n';
+                        pass=false;
+                    }
+                }
                 // Paired numerical regression on identical symbolic input:
                 // check rank/inertia and independent system residual for all
                 // symmetric cases, including 2x2, delays and FE-like grids.
