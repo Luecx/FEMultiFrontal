@@ -66,8 +66,8 @@ def main():
                         help="Compare signed batches with and without redundant diagonal cache updates")
     parser.add_argument("--signed-batch-ablation", action="store_true",
                         help="Compare merged-main cache path with signed threshold batch panels")
-    parser.add_argument("--memory-ablation", choices=("huge", "pool", "both"),
-                        help="Measure THP hints, front-buffer pool, or both against aligned baseline")
+    parser.add_argument("--memory-ablation", choices=("huge", "pool", "both", "arena", "arena-huge", "arena-small", "arena-pages"),
+                        help="Measure memory policies; arena-pages compares 4 KiB advice against 2 MiB advice within the arena")
     parser.add_argument("--blocked-batch-ablation", type=int, choices=(4, 8, 16, 32),
                         help="Compare rank-one batch against the selected subpanel width")
     parser.add_argument("--signed-batch-width", type=int, default=63)
@@ -119,6 +119,10 @@ def main():
                 args.signed_batch_skip_diagonal_ablation, args.signed_batch_simd_rectangle_ablation, args.signed_batch_register_blocking_ablation, args.signed_batch_simd_columns_ablation)) > 1:
             parser.error("Ablation switches are mutually exclusive")
         variants = (
+            {"previous": ("--ldlt-memory-arena", "small"), "candidate": ("--ldlt-memory-arena", "huge")}
+            if args.memory_ablation == "arena-pages" else
+            {"previous": (), "candidate": ("--ldlt-memory-arena", {"arena": "auto", "arena-huge": "huge", "arena-small": "small"}[args.memory_ablation])}
+            if args.memory_ablation in ("arena", "arena-huge", "arena-small") else
             {"previous": (), "candidate": tuple(flag for mode, flag in
                 (("huge", "--ldlt-huge-pages"), ("pool", "--ldlt-reuse-front-memory"))
                 if args.memory_ablation in (mode, "both"))}
@@ -196,6 +200,9 @@ def main():
                                 if "signed_batch_skipped_diagonal_updates=" in line), "")
                 metrics = dict(METRIC.findall(summary))
                 diagnostics = {key: metrics[key] for key in (
+                    "ldlt_memory_arena", "arena_page_mode", "arena_allocations", "arena_reuse_hits",
+                    "arena_reused_bytes", "arena_mapped_bytes", "arena_peak_mapped_bytes", "arena_live_bytes",
+                    "arena_page_hints_accepted",
                     "ldlt_huge_pages", "huge_page_hints_accepted", "anonymous_huge_pages_kib",
                     "ldlt_reuse_front_memory", "front_pool_hits", "front_pool_reused_bytes", "front_pool_peak_bytes",
                     "signed_batch_attempts", "signed_batch_pivots", "signed_batch_subpanel", "signed_batch_blocked_entries",
