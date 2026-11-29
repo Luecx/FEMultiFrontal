@@ -152,19 +152,16 @@ struct Arena::Impl {
     mutable std::mutex mutex;
     std::map<std::uintptr_t,Region> regions;
     ArenaStats stats;
+    std::size_t free_region_bytes=0;
     void erase(std::map<std::uintptr_t,Region>::iterator it) noexcept {
         unmap_region(reinterpret_cast<void*>(it->first),it->second.bytes);
         stats.mapped_bytes-=it->second.bytes;
         regions.erase(it);
     }
     void trim(std::size_t retain) noexcept {
-        std::size_t free_bytes=0;
-        for (const auto& entry:regions) {
-            if (!entry.second.live) { free_bytes+=entry.second.bytes; }
-        }
-        for (auto it=regions.begin();it!=regions.end() && free_bytes>retain;) {
+        for (auto it=regions.begin();it!=regions.end() && free_region_bytes>retain;) {
             if (it->second.live) { ++it; continue; }
-            free_bytes-=it->second.bytes;
+            free_region_bytes-=it->second.bytes;
             auto current=it++;
             erase(current);
         }
@@ -205,6 +202,7 @@ void* Arena::allocate(std::size_t bytes) {
             unmap_region(ptr,region_bytes);
             throw;
         }
+        a.free_region_bytes+=region_bytes;
         a.stats.mapped_bytes+=region_bytes;
         a.stats.peak_mapped_bytes=std::max(a.stats.peak_mapped_bytes,a.stats.mapped_bytes);
 #ifdef __linux__
@@ -225,6 +223,7 @@ void* Arena::allocate(std::size_t bytes) {
         ptr=reinterpret_cast<void*>(found->first+r.next);
         r.next+=r.slot;
     }
+    if (!r.live) { a.free_region_bytes-=r.bytes; }
     ++r.live;
     ++a.stats.allocations;
     a.stats.live_bytes+=bytes;
@@ -249,7 +248,10 @@ void Arena::release(void* ptr,std::size_t bytes) noexcept {
     a.stats.live_bytes-=bytes;
     // Keep a bounded cache of entirely free regions; no per-free scan
     // while other slots in this slab are still live.
-    if (!r.live) { a.trim(cache_limit); }
+    if (!r.live) {
+        a.free_region_bytes+=r.bytes;
+        if (a.free_region_bytes>cache_limit) { a.trim(cache_limit); }
+    }
 }
 
 void Arena::trim() {
