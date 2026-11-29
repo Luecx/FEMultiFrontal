@@ -73,3 +73,18 @@ compiler inlining/register-allocation changes caused by adding unrelated
 instantiations. Compare clean builds with identical flags; link layout and
 runtime CPU effects are still possible confounders. The microbenchmark
 still times both production references and all six experimental variants.
+
+## Real shape replay
+
+FEMF_LDLT_TRACE_PATTERN=1 adds SCHUR_PATTERN records for each serial nonempty
+flush: owner,width,origin,allocated_stride,rank,active_count,wall_s, and
+semicolon-separated inclusive active-index runs. The existing summary
+records remain unchanged. benchmarks/schur_replay.py selects the three
+most expensive distinct eligible shapes in each of six strata (active
+size <=1024, <=2048, >2048, crossed with internal holes or contiguous).
+It reproduces physical origin, allocated extent, panel pitch, rank and
+exact active IDs. The values of C/L/R are synthetic, buffers warm, not
+captured numerical coefficients or full solver cache state. Replay times
+four variants (packed, tiled, mask-4x4, blend-4x8), all validated. Selection
+is deliberately biased toward expensive calls, not a weighted sample.
+Neither production Schur source file nor solver dispatch is modified.

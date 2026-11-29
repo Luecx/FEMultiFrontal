@@ -484,7 +484,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> signed_blocked_entries(subpanel>1 ? n : 0, 0);
     using Clock = std::chrono::steady_clock;
     const bool profile = std::getenv("FEMF_LDLT_PROFILE") != nullptr;
-    const bool trace_schur = factor.threads==1 && std::getenv("FEMF_LDLT_TRACE_SCHUR") != nullptr;
+    const bool trace_pattern = factor.threads==1 && std::getenv("FEMF_LDLT_TRACE_PATTERN") != nullptr;
+    const bool trace_schur = factor.threads==1 &&
+        (trace_pattern || std::getenv("FEMF_LDLT_TRACE_SCHUR") != nullptr);
     std::vector<double> assembly_s(n,0.0), search_s(n,0.0), schur_s(n,0.0), front_s(n,0.0);
     // Fine-grained bins are disjoint from each other and from the coarse
     // assembly/search/Schur bins. One writer per front avoids atomics.
@@ -990,6 +992,17 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 const int holes=active.empty()?0:last-first+1-static_cast<int>(active.size());
                 std::fprintf(stderr,"SCHUR_TRACE,%d,%d,%d,%d,%zu,%d,%d,%d,%d,%d,%.9g\n",
                     owner,width,front.origin,panel.rank,active.size(),first,last,runs,holes,front.tile,elapsed);
+                if (trace_pattern && !active.empty()) {
+                    std::fprintf(stderr,"SCHUR_PATTERN,%d,%d,%d,%d,%d,%zu,%.9g,",
+                        owner,width,front.origin,front.stride,panel.rank,active.size(),elapsed);
+                    for (std::size_t i=0;i<active.size();) {
+                        std::size_t end=i+1;
+                        while (end<active.size() && active[end]==active[end-1]+1) { ++end; }
+                        std::fprintf(stderr,"%s%d:%d",i?";":"",active[i],active[end-1]);
+                        i=end;
+                    }
+                    std::fputc('\n',stderr);
+                }
             }
             ++panels[owner];
             panel.clear();
