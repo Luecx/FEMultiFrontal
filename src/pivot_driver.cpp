@@ -88,6 +88,7 @@ int run_pivot_driver(int argc, char** argv) {
     bool signed_batch_register_blocking = defaults.signed_batch_register_blocking;
     bool signed_batch_simd_columns = defaults.signed_batch_simd_columns;
     int signed_batch_width = defaults.signed_batch_width;
+    int signed_batch_subpanel = defaults.signed_batch_subpanel;
     bool indexed_schur = true;
     bool fast_contribution_copy = true;
     bool fast_front_prepare = true;
@@ -124,10 +125,14 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--ldlt-no-signed-batch-simd-rectangle") { signed_batch_simd_rectangle = false; }
         else if (option == "--ldlt-no-signed-batch-register-blocking") { signed_batch_register_blocking = false; }
         else if (option == "--ldlt-no-signed-batch-simd-columns") { signed_batch_simd_columns = false; }
+        else if (option == "--ldlt-signed-batch-subpanel" && i + 1 < argc) { signed_batch_subpanel = std::stoi(argv[++i]); }
         else if (option == "--ldlt-signed-batch-width" && i + 1 < argc) { signed_batch_width = std::stoi(argv[++i]); }
         else if (option == "--ldlt-no-relaxed-supernodes") { relaxed_supernodes = false; }
         else if (option == "--analyze-only") { analyze_only = true; }
         else { throw std::runtime_error("Unsupported or incomplete pivoted-mode option: " + option); }
+    }
+    if (signed_batch_subpanel < 1 || signed_batch_subpanel > 256) {
+        throw std::runtime_error("--ldlt-signed-batch-subpanel must be in [1,256]");
     }
     if (signed_batch_width < 4 || signed_batch_width > 256) {
         throw std::runtime_error("--ldlt-signed-batch-width must be in [4,256]");
@@ -200,6 +205,7 @@ int run_pivot_driver(int argc, char** argv) {
     factor.signed_batch_register_blocking = signed_batch_register_blocking;
     factor.signed_batch_simd_columns = signed_batch_simd_columns;
     factor.signed_batch_width = signed_batch_width;
+    factor.signed_batch_subpanel = signed_batch_subpanel;
     factor.relaxed_supernodes = relaxed_supernodes;
     std::vector<double> totals;
     for (int trial = 0; trial < repeat; ++trial) {
@@ -258,6 +264,8 @@ int run_pivot_driver(int argc, char** argv) {
                   << " simd_cache_apply=" << int(simd_cache_apply)
                   << " signed_batch_panels=" << int(signed_batch_panels)
                   << " signed_batch_width=" << signed_batch_width
+                  << " signed_batch_subpanel=" << signed_batch_subpanel
+                  << " signed_batch_blocked_entries=" << factor.signed_batch_blocked_entries
                   << " signed_batch_attempts=" << factor.signed_batch_attempts
                   << " signed_batch_skip_diagonal_cache=" << int(signed_batch_skip_diagonal_cache)
                   << " signed_batch_skipped_diagonal_updates=" << factor.signed_batch_skipped_diagonal_updates
