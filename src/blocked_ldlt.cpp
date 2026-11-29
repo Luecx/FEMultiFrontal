@@ -109,7 +109,8 @@ struct PivotPanel {
     memory::Values left;
     memory::Values right;
 
-    explicit PivotPanel(int width, int capacity) : dim(width) {
+    explicit PivotPanel(int width, int capacity, const std::shared_ptr<memory::Arena>& arena)
+        : dim(width), left(memory::AlignedAllocator<double>(arena)), right(memory::AlignedAllocator<double>(arena)) {
         left.reserve(static_cast<std::size_t>(width) * capacity);
         right.reserve(static_cast<std::size_t>(width) * capacity);
     }
@@ -422,6 +423,19 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     factor.packed_blocks.clear();
     factor.packed_lower_rows.clear();
     factor.packed_lower_values.clear();
+    // Retain the resource with the packed factors across solve and refactors.
+    // Parallel fronts retain their original allocation path for now.
+    const bool use_arena=factor.use_memory_arena && factor.threads==1;
+    auto arena=factor.packed_lower_values.get_allocator().arena;
+    if (!use_arena) { arena.reset(); }
+    else if (!arena || arena->policy()!=factor.arena_page_policy) {
+        arena=std::make_shared<memory::Arena>(factor.arena_page_policy);
+    }
+    if (factor.packed_lower_values.get_allocator().arena!=arena) {
+        factor.packed_lower_values=memory::Values(memory::AlignedAllocator<double>(arena));
+        factor.packed_lower_rows=memory::Indices(memory::AlignedAllocator<int>(arena));
+    }
+    const auto arena_start=arena ? arena->stats() : memory::ArenaStats{};
     factor.rank = factor.positive_directions = factor.negative_directions =
         factor.two_by_two_pivots = 0;
     factor.delayed_candidates = factor.maximum_front = 0;
@@ -498,17 +512,20 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<BlockFront> contributions(n);
     std::vector<FrontPivotRecords> records(n);
     const bool serial = factor.threads == 1;
-    const bool recycle_fronts = serial && factor.reuse_front_memory;
+    const bool recycle_fronts = serial && factor.reuse_front_memory && !arena;
     FrontBufferPool front_pool;
     std::atomic<std::size_t> huge_hints{0};
     auto advise = [&](auto& buffer) {
-        if (factor.prefer_huge_pages &&
+        if (!arena && factor.prefer_huge_pages &&
             memory::advise_huge_pages(buffer.data(),buffer.capacity()*sizeof(typename std::remove_reference_t<decltype(buffer)>::value_type))) {
             huge_hints.fetch_add(1,std::memory_order_relaxed);
         }
     };
     auto reserve_front = [&](memory::Values& buffer,std::size_t count) {
         if (recycle_fronts && front_pool.acquire(buffer,count)) { return; }
+        if (arena && buffer.get_allocator().arena!=arena) {
+            buffer=memory::Values(memory::AlignedAllocator<double>(arena));
+        }
         buffer.reserve(count);
         advise(buffer);
     };
@@ -669,7 +686,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             const auto zero_started = profile ? Clock::now() : Clock::time_point{};
             const auto width = static_cast<std::size_t>(front.rows.size());
             const auto entries=width*(width+1)/2;
-            if (recycle_fronts || factor.prefer_huge_pages) { reserve_front(front.values,entries); }
+            if (arena || recycle_fronts || factor.prefer_huge_pages) { reserve_front(front.values,entries); }
             front.values.assign(entries,0.0);
             front.stride = static_cast<int>(width);
             if (profile) {
@@ -771,15 +788,15 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         const auto setup_started = profile ? Clock::now() : Clock::time_point{};
         std::vector<int> active(width);
         std::iota(active.begin(), active.end(), 0);
-        PivotPanel panel(width, factor.block_size);
+        PivotPanel panel(width, factor.block_size, arena);
 
         // Incrementally maintain fully summed candidate diagonals. Keep up
         // to eight complete candidate rows as a tiny pivot workspace so the
         // threshold test does not re-evaluate rank-length dot products for
         // the same row on every accepted pivot.
         constexpr int cache_capacity = 8;
-        memory::UninitializedValues diagonal;
-        memory::UninitializedValues cached_values;
+        memory::UninitializedValues diagonal{memory::UninitializedAllocator<double>(arena)};
+        memory::UninitializedValues cached_values{memory::UninitializedAllocator<double>(arena)};
         std::vector<int> cache_slot;
         std::array<int,cache_capacity> cached_ids{};
         cached_ids.fill(-1);
@@ -965,7 +982,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 if (factor.indexed_schur) {
                     dense::rank_k_ldlt_indexed_packed(
                         front.origin, width, active, panel.rank,
-                        panel.left.data(), panel.right.data(), values);
+                        panel.left.data(), panel.right.data(), values, arena);
                 } else {
                     dense::rank_k_ldlt_tiled(
                         front.origin, width, active, panel.rank,
@@ -1038,11 +1055,12 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     // columns. Only C[r,j] for r>=j is needed.
                     // Every lower/trapezoidal entry is overwritten on import;
                     // upper entries are used only after explicit coefficient packing.
-                    memory::UninitializedValues trial(static_cast<std::size_t>(m)*k);
+                    memory::UninitializedValues trial(static_cast<std::size_t>(m)*k,
+                        memory::UninitializedAllocator<double>(arena));
 #if defined(__AVX2__) && defined(__FMA__)
                     // Reused for all candidate columns in this trial. No
                     // change to the row-major rectangular update layout.
-                    memory::UninitializedValues packed_column;
+                    memory::UninitializedValues packed_column{memory::UninitializedAllocator<double>(arena)};
                     if (factor.signed_batch_simd_columns) { packed_column.resize(m); }
 #endif
                     for (int r=0;r<m;++r) {
@@ -1801,6 +1819,15 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     factor.front_pool_reused_bytes=front_pool.reused_bytes;
     factor.front_pool_peak_bytes=front_pool.peak_bytes;
     factor.huge_page_hints_accepted=huge_hints.load(std::memory_order_relaxed);
+    factor.arena_stats={};
+    if (arena) {
+        arena->trim(); // drop fully free regions before returning the factor
+        factor.arena_stats=arena->stats();
+        factor.arena_stats.allocations-=arena_start.allocations;
+        factor.arena_stats.reuse_hits-=arena_start.reuse_hits;
+        factor.arena_stats.reused_bytes-=arena_start.reused_bytes;
+        factor.arena_stats.page_hints_accepted-=arena_start.page_hints_accepted;
+    }
     if (factor.rank == 0) { factor.minimum_pivot = 0.0; }
     if (profile) {
         const double factor_pack_s =
