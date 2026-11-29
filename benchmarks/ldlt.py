@@ -168,6 +168,8 @@ def main():
 
         def measure(label):
             flags = variants[label]
+            if isolate_tuned_switches:
+                flags += ("--ldlt-signed-batch-subpanel", "1")
             if isolate_tuned_switches or label == "legacy":
                 flags += tuple(
                     "--ldlt-no-" + switch for switch in TUNED_SWITCHES
