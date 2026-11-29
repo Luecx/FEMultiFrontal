@@ -208,6 +208,11 @@ def main():
                     "signed_batch_attempts", "signed_batch_pivots", "signed_batch_subpanel", "signed_batch_blocked_entries",
                     "signed_batch_skipped_diagonal_updates", "signed_batch_simd_entries",
                     "signed_batch_register_block_entries", "signed_batch_simd_column_entries") if key in metrics}
+                if args.memory_ablation and args.memory_ablation.startswith("arena"):
+                    mode = args.memory_ablation
+                    expected = ("small" if label == "previous" else "huge") if mode == "arena-pages" else (None if label == "previous" else {"arena":"auto", "arena-huge":"huge", "arena-small":"small"}[mode])
+                    if int(metrics.get("ldlt_memory_arena", "-1")) != int(expected is not None) or (expected is not None and metrics.get("arena_page_mode") != expected):
+                        raise RuntimeError("Wrong arena policy: " + summary)
                 if args.blocked_batch_ablation:
                     expected_width = 1 if label == "previous" else args.blocked_batch_ablation
                     if int(metrics.get("signed_batch_subpanel", "0")) != expected_width:
