@@ -81,6 +81,7 @@ struct PivotFactor {
     // Independent performance switches permit exact A/B comparisons.
     // The general LU and scalar LDLT paths are unaffected.
     bool fast_pivoting = true;
+    bool tile_major_transfer = true; // Preplanned tile-to-tile assembly/copy.
     int front_tile_size = 0; // 0: packed rows; 16/32/64: tile storage for fronts >=96.
     std::size_t tile_storage_fronts=0, tile_storage_updates=0;
     std::size_t tile_storage_entries=0, tile_storage_logical_entries=0;

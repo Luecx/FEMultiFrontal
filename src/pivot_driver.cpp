@@ -90,6 +90,7 @@ int run_pivot_driver(int argc, char** argv) {
     int signed_batch_width = defaults.signed_batch_width;
     int signed_batch_subpanel = defaults.signed_batch_subpanel;
     int front_tile_size=defaults.front_tile_size;
+    bool tile_major_transfer=defaults.tile_major_transfer;
     bool indexed_schur = true;
     bool fast_contribution_copy = true;
     bool fast_front_prepare = true;
@@ -105,6 +106,7 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--ldlt-block-size" && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
         else if (option == "--ldlt-supernode-size" && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
         else if (option == "--ldlt-legacy-pivot-order") { fast_pivoting = false; }
+        else if (option == "--ldlt-legacy-tile-transfer") { tile_major_transfer=false; }
         else if (option == "--ldlt-front-tile-size" && i+1<argc) { front_tile_size=std::stoi(argv[++i]); }
         else if (option == "--ldlt-no-tiled-schur") { tiled_schur = false; }
         else if (option == "--ldlt-no-indexed-schur") { indexed_schur = false; }
@@ -200,6 +202,7 @@ int run_pivot_driver(int argc, char** argv) {
         throw std::runtime_error("Tile storage requires blocked symmetric LDLT");
     }
     factor.front_tile_size=front_tile_size;
+    factor.tile_major_transfer=tile_major_transfer;
     factor.tiled_schur = tiled_schur;
     factor.indexed_schur = indexed_schur;
     factor.fast_contribution_copy = fast_contribution_copy;
@@ -273,6 +276,7 @@ int run_pivot_driver(int argc, char** argv) {
                   << " simd_cache_apply=" << int(simd_cache_apply)
                   << " signed_batch_panels=" << int(signed_batch_panels)
                   << " signed_batch_width=" << signed_batch_width
+                  << " tile_major_transfer=" << int(tile_major_transfer)
                   << " front_tile_size=" << front_tile_size
                   << " tile_storage_fronts=" << factor.tile_storage_fronts
                   << " tile_storage_updates=" << factor.tile_storage_updates

@@ -697,6 +697,17 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 factor.segmented_extend_add
                     ? dense::plan_segmented_extend_add(child_map)
                     : dense::ExtendAddPlan{};
+            if ((front.tile || source.tile) && factor.tile_major_transfer) {
+                dense::transfer_tiled_lower(static_cast<int>(child_map.size()),
+                    source.tile,source.origin,nullptr,source.values.data(),
+                    front.tile,front.origin,child_map.data(),values,true);
+                if (profile && segments.enabled) {
+                    ++segmented_extend_add_sources[owner];
+                    segmented_extend_add_rows[owner]+=child_map.size();
+                }
+                source=BlockFront{};
+                continue;
+            }
             if (front.tile || source.tile) {
                 // A contiguous map may cross tile boundaries on either side.
                 // Split only at those boundaries and retain child addition order.
@@ -1596,6 +1607,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 output.tile=active.size()>=96 ? factor.front_tile_size : 0;
                 if (front.tile || output.tile) {
                     output.values.resize(dense::front_storage_entries(output.stride,output.tile));
+                    if (factor.tile_major_transfer) {
+                        dense::transfer_tiled_lower(output.stride,front.tile,front.origin,
+                            active.data(),values,output.tile,0,nullptr,output.values.data(),false);
+                    } else {
                     const bool contiguous=!active.empty() &&
                         static_cast<std::size_t>(active.back()-active.front()+1)==active.size();
                     for (int r=0;r<output.stride;++r) {
@@ -1614,6 +1629,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                 output.values[dense::front_lower_offset(r,c,output.tile)]=at(active[r],active[c]);
                             }
                         }
+                    }
                     }
                 } else {
                     output.values.reserve(active.size() * (active.size()+1) / 2);

@@ -7,6 +7,8 @@
  * entries against the original scalar scatter-add operation.
  */
 #include "ldlt_extend_add.h"
+#include "ldlt_tiled_front.h"
+#include "memory.h"
 
 #include <cmath>
 #include <cstddef>
@@ -69,6 +71,39 @@ static void check(const std::string& label,
     }
 }
 
+// Check both independently indexed layouts, including packed/tile mixes,
+// all padding and untouched entries. Two additions retain child-order bits.
+static void check_tiles(int st,int dt,int so,int to,int n,int layout,bool add) {
+    std::vector<int> si(n),di(n);
+    for (int i=0;i<n;++i) {
+        si[i]=layout==1?i+i/7:layout==2?2*i+1:i;
+        di[i]=layout==1?i+i/11:layout==2?3*i+5:i;
+    }
+    const int sn=so+(n?si.back()+1:0)+9, dn=to+(n?di.back()+1:0)+11;
+    mf::memory::Values src(mf::dense::front_storage_entries(sn,st),-7.5);
+    mf::memory::Values dst(mf::dense::front_storage_entries(dn,dt),1.25);
+    auto expected=dst;
+    for (int r=0;r<n;++r) {
+        for (int c=0;c<=r;++c) {
+            src[mf::dense::front_lower_offset(so+si[r],so+si[c],st)]=
+                std::sin(.117*r+.23*c)*((r+c)%2?-.29:.43);
+        }
+    }
+    for (int repeat=0;repeat<2;++repeat) {
+        mf::dense::transfer_tiled_lower(n,st,so,layout?si.data():nullptr,src.data(),
+            dt,to,layout?di.data():nullptr,dst.data(),add);
+        for (int r=0;r<n;++r) for (int c=0;c<=r;++c) {
+            const auto v=src[mf::dense::front_lower_offset(so+si[r],so+si[c],st)];
+            auto& out=expected[mf::dense::front_lower_offset(to+di[r],to+di[c],dt)];
+            if (add) { out+=v; } else { out=v; }
+        }
+        if (dst!=expected) {
+            throw std::runtime_error("Tile transfer mismatch: "+std::to_string(st)+"/"+
+                std::to_string(dt)+" size="+std::to_string(n)+" layout="+std::to_string(layout));
+        }
+    }
+}
+
 int main() {
     try {
         for(int parent_origin : {0,7,29}) {
@@ -92,7 +127,18 @@ int main() {
                 check("simd-tail",tail,child_origin,parent_origin,true);
             }
         }
-        std::cout << "PASS: 42 packed child-to-parent extend-add regressions\n";
+        int tiled_cases=0;
+        for (int st:{0,16,32,64}) for (int dt:{0,16,32,64}) {
+            if (!st && !dt) { continue; }
+            for (int n:{0,1,15,16,17,32,63,64,65,129}) {
+                for (int layout:{0,1,2}) for (bool add:{false,true}) {
+                    check_tiles(st,dt,0,0,n,layout,add);
+                    check_tiles(st,dt,11,29,n,layout,add);
+                    tiled_cases+=2;
+                }
+            }
+        }
+        std::cout << "PASS: 42 packed and " << tiled_cases << " tiled copy/extend-add regressions\n";
         return 0;
     } catch(const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';

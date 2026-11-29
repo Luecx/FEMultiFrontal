@@ -46,6 +46,16 @@ inline int front_row_run(int c,int count,int tile) {
     return tile ? std::min(count,tile-(c&(tile-1))) : count;
 }
 
+// Transfer a lower triangle through two independently sorted index maps.
+// A null index map denotes identity. Origins are physical offsets. If add
+// is false the destination entries are assigned, otherwise accumulated.
+// Traverse tile pairs, split at both physical tile boundaries, and never
+// touch inactive entries or padding. Source and destination must not alias.
+void transfer_tiled_lower(int count,int source_tile,int source_origin,
+    const int* source_indices,const double* source,
+    int target_tile,int target_origin,const int* target_indices,double* target,
+    bool add);
+
 // Apply an accepted signed panel to the active lower triangle. Every stored
 // entry receives corrections in original pivot order; inactive entries,
 // padding and diagonal upper triangles remain untouched.

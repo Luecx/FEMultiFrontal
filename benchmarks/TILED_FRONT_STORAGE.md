@@ -29,3 +29,13 @@ for size in 16 32 64; do
     --metric cpu --tiled-front-ablation "$size"
 done
 ```
+
+## Tile-major transfers (second experiment)
+
+Both extend-add and contribution copy now share a transfer plan built in O(n)
+from two sorted index maps. Group pairs are split at both physical tile
+boundaries. Row and column offsets are precomputed, contiguous runs use
+vector add or bulk copy, and aligned complete off-diagonal tiles are handled
+as a single span. Diagonal groups preserve the lower triangle. The original
+row traversal remains selectable with `--ldlt-legacy-tile-transfer`, with
+all other settings held fixed.
