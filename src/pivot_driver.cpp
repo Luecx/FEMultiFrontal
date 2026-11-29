@@ -89,6 +89,9 @@ int run_pivot_driver(int argc, char** argv) {
     bool signed_batch_simd_columns = defaults.signed_batch_simd_columns;
     int signed_batch_width = defaults.signed_batch_width;
     int signed_batch_subpanel = defaults.signed_batch_subpanel;
+    bool use_memory_arena = defaults.use_memory_arena;
+    memory::PagePolicy arena_page_policy=defaults.arena_page_policy;
+    std::string arena_page_mode="auto";
     bool prefer_huge_pages = defaults.prefer_huge_pages;
     bool reuse_front_memory = defaults.reuse_front_memory;
     bool indexed_schur = true;
@@ -127,6 +130,14 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--ldlt-no-signed-batch-simd-rectangle") { signed_batch_simd_rectangle = false; }
         else if (option == "--ldlt-no-signed-batch-register-blocking") { signed_batch_register_blocking = false; }
         else if (option == "--ldlt-no-signed-batch-simd-columns") { signed_batch_simd_columns = false; }
+        else if (option == "--ldlt-memory-arena" && i+1<argc) {
+            use_memory_arena=true;
+            arena_page_mode=argv[++i];
+            if (arena_page_mode=="auto") { arena_page_policy=memory::PagePolicy::Automatic; }
+            else if (arena_page_mode=="huge") { arena_page_policy=memory::PagePolicy::Huge; }
+            else if (arena_page_mode=="small") { arena_page_policy=memory::PagePolicy::Small; }
+            else { throw std::runtime_error("--ldlt-memory-arena expects auto, huge or small"); }
+        }
         else if (option == "--ldlt-huge-pages") { prefer_huge_pages = true; }
         else if (option == "--ldlt-reuse-front-memory") { reuse_front_memory = true; }
         else if (option == "--ldlt-signed-batch-subpanel" && i + 1 < argc) { signed_batch_subpanel = std::stoi(argv[++i]); }
@@ -210,6 +221,11 @@ int run_pivot_driver(int argc, char** argv) {
     factor.signed_batch_simd_columns = signed_batch_simd_columns;
     factor.signed_batch_width = signed_batch_width;
     factor.signed_batch_subpanel = signed_batch_subpanel;
+    if (use_memory_arena && (threads!=1 || reuse_front_memory || prefer_huge_pages || !symmetric || ldlt_block_size<2)) {
+        throw std::runtime_error("LDLT memory arena requires serial blocked symmetric mode without separate pool/page flags");
+    }
+    factor.use_memory_arena=use_memory_arena;
+    factor.arena_page_policy=arena_page_policy;
     factor.prefer_huge_pages = prefer_huge_pages;
     factor.reuse_front_memory = reuse_front_memory;
     factor.relaxed_supernodes = relaxed_supernodes;
@@ -270,9 +286,18 @@ int run_pivot_driver(int argc, char** argv) {
                   << " simd_cache_apply=" << int(simd_cache_apply)
                   << " signed_batch_panels=" << int(signed_batch_panels)
                   << " signed_batch_width=" << signed_batch_width
+                  << " ldlt_memory_arena=" << int(use_memory_arena)
+                  << " arena_page_mode=" << arena_page_mode
+                  << " arena_allocations=" << factor.arena_stats.allocations
+                  << " arena_reuse_hits=" << factor.arena_stats.reuse_hits
+                  << " arena_reused_bytes=" << factor.arena_stats.reused_bytes
+                  << " arena_mapped_bytes=" << factor.arena_stats.mapped_bytes
+                  << " arena_peak_mapped_bytes=" << factor.arena_stats.peak_mapped_bytes
+                  << " arena_live_bytes=" << factor.arena_stats.live_bytes
+                  << " arena_page_hints_accepted=" << factor.arena_stats.page_hints_accepted
                   << " ldlt_huge_pages=" << int(prefer_huge_pages)
                   << " huge_page_hints_accepted=" << factor.huge_page_hints_accepted
-                  << " anonymous_huge_pages_kib=" << (prefer_huge_pages ? memory::anonymous_huge_pages_kib() : -1)
+                  << " anonymous_huge_pages_kib=" << ((prefer_huge_pages || use_memory_arena) ? memory::anonymous_huge_pages_kib() : -1)
                   << " ldlt_reuse_front_memory=" << int(reuse_front_memory && threads==1)
                   << " front_pool_hits=" << factor.front_pool_hits
                   << " front_pool_reused_bytes=" << factor.front_pool_reused_bytes
