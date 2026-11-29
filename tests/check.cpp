@@ -47,6 +47,43 @@ int main(int, char** argv) {
             }
         }
 
+        // Arena lifetime, slab/extent alignment, reuse and independent live
+        // buffers, including vector moves across allocator instances.
+        for (auto policy : {mf::memory::PagePolicy::Automatic,
+                            mf::memory::PagePolicy::Huge,
+                            mf::memory::PagePolicy::Small}) {
+            auto arena=std::make_shared<mf::memory::Arena>(policy);
+            const auto alloc=mf::memory::AlignedAllocator<double>(arena);
+            mf::memory::Values a(8192,1.0,alloc), b(8192,2.0,alloc);
+            mf::memory::Values large(300000,3.0,alloc);
+            if (reinterpret_cast<std::uintptr_t>(a.data())%64 ||
+                reinterpret_cast<std::uintptr_t>(b.data())%64 ||
+                reinterpret_cast<std::uintptr_t>(large.data())%mf::memory::Arena::page_bytes ||
+                a.data()==b.data()) { throw std::runtime_error("Arena alignment/aliasing"); }
+            const auto address=a.data();
+            mf::memory::Values(alloc).swap(a);
+            mf::memory::Values c(8192,4.0,alloc);
+            if (c.data()!=address || arena->stats().reuse_hits==0 ||
+                b.front()!=2.0 || b.back()!=2.0 || large.back()!=3.0) {
+                throw std::runtime_error("Arena slab reuse");
+            }
+            mf::memory::Values moved;
+            moved=std::move(large);
+            if (moved.get_allocator().arena!=arena || moved.back()!=3.0) {
+                throw std::runtime_error("Arena allocator propagation");
+            }
+            mf::memory::Values(alloc).swap(moved);
+            arena->trim();
+            if (arena->stats().mapped_bytes!=mf::memory::Arena::page_bytes ||
+                c.back()!=4.0) { throw std::runtime_error("Arena trim with live slab"); }
+            mf::memory::Values(alloc).swap(b);
+            mf::memory::Values(alloc).swap(c);
+            arena->trim();
+            if (arena->stats().mapped_bytes || arena->stats().live_bytes) {
+                throw std::runtime_error("Arena storage leak");
+            }
+        }
+
         // Compare grouped substitution with independent scalar CSC traversal.
         // Cover every group width, vector tails, row gaps and untouched slots,
         // including the late RHS additions required by private subtree buffers.
