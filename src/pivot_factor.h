@@ -94,7 +94,7 @@ struct PivotFactor {
     bool signed_batch_simd_rectangle = true; // AVX2/FMA rectangular batch workspace updates.
     bool signed_batch_register_blocking = true; // Four-row AVX2 rectangle kernel, requires SIMD rectangle.
     bool signed_batch_simd_columns = true; // Packed pivot column threshold and multiplier SIMD.
-    int signed_batch_subpanel = 1; // 1: incumbent rank-one updates; >1: deferred rectangular rank-k.
+    int signed_batch_subpanel = 8; // 1: incumbent rank-one updates; >1: deferred rectangular rank-k.
     int signed_batch_width = 63; // Max speculative pivots per dense working panel (up to block_size-1).
     bool relaxed_supernodes = true;
 
