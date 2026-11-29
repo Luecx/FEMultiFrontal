@@ -14,6 +14,13 @@
 #include <algorithm>
 #include <chrono>
 #include <cmath>
+#include <ctime>
+#if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <fstream>
 #include <iomanip>
 #include <iostream>
@@ -23,6 +30,34 @@
 #include <string>
 
 namespace mf {
+namespace {
+// CPU time consumed by the process (user + kernel, across all threads).
+// Unlike steady_clock, this excludes time when the process is descheduled.
+double process_cpu_seconds() {
+#if defined(_WIN32)
+    FILETIME creation, exit, kernel, user;
+    if (!GetProcessTimes(GetCurrentProcess(), &creation, &exit, &kernel, &user)) {
+        throw std::runtime_error("GetProcessTimes failed");
+    }
+    const auto ticks = [](const FILETIME& t) {
+        return (static_cast<unsigned long long>(t.dwHighDateTime) << 32) | t.dwLowDateTime;
+    };
+    return (ticks(kernel) + ticks(user)) * 1e-7;
+#elif defined(CLOCK_PROCESS_CPUTIME_ID)
+    timespec t{};
+    if (clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t) != 0) {
+        throw std::runtime_error("CLOCK_PROCESS_CPUTIME_ID failed");
+    }
+    return static_cast<double>(t.tv_sec) + static_cast<double>(t.tv_nsec) * 1e-9;
+#else
+    const auto ticks = std::clock();
+    if (ticks == static_cast<std::clock_t>(-1)) {
+        throw std::runtime_error("Process CPU clock unavailable");
+    }
+    return static_cast<double>(ticks) / CLOCKS_PER_SEC;
+#endif
+}
+} // namespace
 
 /**
  * Execute explicit pivoted modes and report their declared numerical policy.
@@ -172,12 +207,16 @@ int run_pivot_driver(int argc, char** argv) {
     std::vector<double> totals;
     for (int trial = 0; trial < repeat; ++trial) {
         const auto begin = Clock::now();
+        const double cpu_begin = process_cpu_seconds();
         factor.factorize(permuted, symbolic);
+        const double cpu_factored = process_cpu_seconds();
         const auto factored = Clock::now();
         if (matrix_type == "psd" && factor.negative_directions != 0) {
             throw std::runtime_error("The declared PSD matrix has negative pivot directions");
         }
+        const double cpu_solve_begin = process_cpu_seconds();
         const auto solution = factor.solve(permuted_rhs);
+        const double cpu_solved = process_cpu_seconds();
         const auto solved = Clock::now();
         totals.push_back(elapsed(begin, solved));
 
@@ -195,6 +234,9 @@ int run_pivot_driver(int argc, char** argv) {
         const long double relative = norm > 0.0L ? std::sqrt(residual / norm) : std::sqrt(residual);
         std::cout << "trial=" << trial + 1 << " factor_s=" << elapsed(begin, factored)
                   << " solve_s=" << elapsed(factored, solved) << " numeric_total_s=" << totals.back()
+                  << " factor_cpu_s=" << cpu_factored-cpu_begin
+                  << " solve_cpu_s=" << cpu_solved-cpu_solve_begin
+                  << " numeric_cpu_s=" << (cpu_factored-cpu_begin)+(cpu_solved-cpu_solve_begin)
                   << " rank_estimate=" << factor.rank << " nullity_estimate=" << matrix.n - factor.rank
                   << " solution_unique=" << int(factor.rank == matrix.n) << " max_front=" << factor.maximum_front
                   << " delayed_candidates=" << factor.delayed_candidates << " pivots_2x2=" << factor.two_by_two_pivots

@@ -52,12 +52,12 @@ enabled and `block_size >= 5`. Scalar LDLT and LU are unchanged.
 make -B -j8 WITH_OPENMP=0 all check \
   CXXFLAGS="-O3 -march=native -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic"
 
-taskset -c 90 python3 benchmarks/compare_ldlt_fastpath.py \
+taskset -c 90 python3 benchmarks/ldlt.py \
   benchmark/indefinite/haken.mtx.zst --binary build/native/mfsolve \
   --threads 1 --ordering nd --cpu 90 --rounds 8 --warmups 2 --block-size 32 --supernode-size 64 \
   --signed-batch-ablation --signed-batch-width 16
 
-taskset -c 90 python3 benchmarks/compare_ldlt_fastpath.py \
+taskset -c 90 python3 benchmarks/ldlt.py \
   benchmark/indefinite/connector_2_quad.mtx.zst --binary build/native/mfsolve \
   --threads 1 --ordering nd --cpu 90 --rounds 8 --warmups 2 --block-size 32 --supernode-size 64 \
   --signed-batch-ablation --signed-batch-width 16
@@ -68,3 +68,7 @@ The paired harness enables both previously merged cache optimizations in
 equal numerical rank and inertia as well as independent original-system
 residuals. Try `--signed-batch-width 8`, `16`, `24` and `30` as separate
 controlled A/B experiments, not by changing supernode width simultaneously.
+
+### Timing metric
+
+The paired benchmark defaults to process CPU time for one thread and elapsed wall time for multiple threads. Both are printed. Select `--metric cpu` or `--metric wall` explicitly. CPU time measures factorization only, excluding loading, ordering, symbolic analysis and residual checks; it sums user and system time across solver threads. Rebuild the solver before using the CPU metric.
