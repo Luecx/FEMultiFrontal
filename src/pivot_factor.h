@@ -95,6 +95,9 @@ struct PivotFactor {
     bool signed_batch_simd_rectangle = true; // AVX2/FMA rectangular batch workspace updates.
     bool signed_batch_register_blocking = true; // Four-row AVX2 rectangle kernel, requires SIMD rectangle.
     bool signed_batch_simd_columns = true; // Packed pivot column threshold and multiplier SIMD.
+    bool use_memory_arena = false; // Serial numerical region/slab allocator.
+    memory::PagePolicy arena_page_policy = memory::PagePolicy::Automatic;
+    memory::ArenaStats arena_stats;
     bool prefer_huge_pages = false; // Best-effort THP on large packed factors/fronts.
     bool reuse_front_memory = false; // Bounded serial pool for consumed frontal buffers.
     std::size_t huge_page_hints_accepted = 0;
