@@ -471,7 +471,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> signed_attempts(n, 0), signed_accepted(n, 0);
     std::vector<std::size_t> normalized_attempts(n,0), normalized_accepted(n,0), normalized_pivots(n,0);
     std::vector<double> normalized_schur_flops(n,0.0);
-    const bool normalized_panels = std::getenv("FEMF_LDLT_DISABLE_NORMALIZED_PANELS") == nullptr;
+    const bool normalized_panels = factor.normalized_panels && std::getenv("FEMF_LDLT_DISABLE_NORMALIZED_PANELS") == nullptr;
+    factor.normalized_panel_pivots = 0;
     std::vector<std::size_t> signed_skipped_diagonal_updates(factor.signed_batch_skip_diagonal_cache ? n : 0, 0);
     std::vector<std::size_t> signed_simd_entries(factor.signed_batch_simd_rectangle ? n : 0, 0);
     std::vector<std::size_t> signed_register_entries(factor.signed_batch_register_blocking ? n : 0, 0);
@@ -1825,6 +1826,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     }
     for (int owner : symbolic.postorder) {
         factor.fast_path_pivots += fast_pivots[owner];
+        factor.normalized_panel_pivots += normalized_pivots[owner];
         factor.signed_batch_attempts += signed_attempts[owner];
         factor.signed_batch_pivots += signed_accepted[owner];
         if (factor.signed_batch_simd_rectangle) {
