@@ -14,6 +14,7 @@
 #include "dense.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
+#include "ldlt_extend_add.h"
 
 #include <algorithm>
 #include <atomic>
@@ -170,7 +171,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
         auto& position = worker_position[worker];
         if (position.empty()) { position.assign(n, -1); }
         memory::Indices child_map;
-        std::vector<int> child_run_ends;
+        dense::ExtendAddPlan child_segments;
         std::vector<double*> panel_columns;
         std::vector<const double*> update_columns;
         std::vector<double> schur_scratch;
@@ -259,7 +260,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
 
                 // Derive contiguous runs from the actual scalar mapping, never
                 // from physical DOF groups. Sparse/short mappings retain scatter.
-                child_run_ends.clear();
+                child_segments.runs.clear();
+                child_segments.enabled=false;
                 // Paired full-solver measurements show a reliable gain only
                 // without subtree tasks. Keep the established parallel path.
                 bool use_spans = !Parallel && child_size >= 64;
@@ -267,15 +269,26 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
                     const std::size_t max_runs = static_cast<std::size_t>(child_size - 1) / 8;
                     for (int j = 2; j < child_size; ++j) {
                         if (child_map[j] != child_map[j - 1] + 1) {
-                            child_run_ends.push_back(j);
-                            if (child_run_ends.size() >= max_runs) {
+                            child_segments.runs.push_back({j,0,0});
+                            if (child_segments.runs.size() >= max_runs) {
                                 use_spans = false;
                                 break;
                             }
                         }
                     }
                 }
-                if (use_spans) { child_run_ends.push_back(child_size); }
+                if (use_spans) {
+                    // Convert the existing LLT run boundaries to the common
+                    // packed row transfer plan; retain its measured heuristic.
+                    int start=1;
+                    for (auto& run:child_segments.runs) {
+                        const int end=run.child_begin;
+                        run={start,child_map[start]-1,end-start};
+                        start=end;
+                    }
+                    child_segments.runs.push_back({start,child_map[start]-1,child_size-start});
+                    child_segments.enabled=true;
+                }
                 const auto& source = contributions[child].values;
                 const int child_origin = contributions[child].origin;
                 // The child's first update index is this parent pivot. Split
@@ -289,26 +302,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
                         column[r] += source[offset];
                         if (i > 0) {
                             const std::size_t row_offset = static_cast<std::size_t>(r - 1) * r / 2;
-                            if (use_spans) {
-                                int first_entry = 1;
-                                for (std::size_t run = 0; first_entry <= i; ++run) {
-                                    const int end = std::min(child_run_ends[run], i + 1);
-                                    const int count = end - first_entry;
-                                    double* target = update.data() + row_offset + child_map[first_entry] - 1;
-                                    const double* input = source.data() + offset + first_entry;
-                                    // Source and destination buffers are disjoint;
-                                    // lanes write different entries of this row.
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                                    for (int j = 0; j < count; ++j) { target[j] += input[j]; }
-                                    first_entry = end;
-                                }
-                            } else {
-                                for (int j = 1; j <= i; ++j) {
-                                    update[row_offset + child_map[j] - 1] += source[offset + j];
-                                }
-                            }
+                            dense::extend_add_row(update.data()+row_offset,source.data()+offset,
+                                i,child_map.data(),child_segments,1,-1);
                         }
                         offset += static_cast<std::size_t>(child_origin + i) + 1;
                     }
