@@ -672,13 +672,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     sr * (sr + 1) / 2 + source.origin;
                 const std::size_t tr = static_cast<std::size_t>(front.origin + child_map[r]);
                 double* const to = values + tr * (tr + 1) / 2 + front.origin;
-                if (segments.enabled) {
-                    dense::extend_add_row_segmented(to,from,static_cast<int>(r),segments);
-                } else {
-                    for (std::size_t c = 0; c <= r; ++c) {
-                        to[child_map[c]] += from[c];
-                    }
-                }
+                dense::extend_add_row(to,from,static_cast<int>(r),child_map.data(),segments);
             }
             source = BlockFront{};
         }
