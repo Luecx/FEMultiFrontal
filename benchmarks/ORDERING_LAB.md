@@ -36,3 +36,20 @@ change numerical work. Ordering time includes graph construction in the
 pivot driver. Matrix is reloaded for each method, but loading is excluded from
 the reported graph ordering and symbolic times. The benchmark is serial and
 pinned. No change to production defaults is intended.
+
+## Leaf sweep and symbolic multifrontal model
+
+Run `python3 benchmarks/ordering_lab.py /tmp/haken.mtx --leaf-sweep --combine > ordering_sweep.csv`.
+The model mirrors current blocked LDLT supernode formation, walks symbolic postorder,
+merges row sets, simulates inherited buffers and contiguous-tail moves, and counts
+Schur FLOPs, panel work proxy, extend-add/copy/zero entries and factor entries.
+Assumes all pivots accepted in symbolic order, panels of block_size-1 except tails.
+No numerical matrices are allocated by the model. The numerical grouping code is
+unchanged; the duplicated grouping rule must stay synchronized. Model cost is
+reported separately from ordering/symbolic time. The score is a provisional
+weighted sum of normalized work ratios using the supplied haken baseline phase
+times, not a fitted model; front and factor entry weights are heuristic.
+Use --sort flops to retain original ranking. --numeric-top selects winners by
+chosen score, plus nd, and randomizes order of individual numeric runs per round.
+Full numerical work may differ through pivot delays, rank deficiency, panel
+flushes, and cache effects. No default changes.

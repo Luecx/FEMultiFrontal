@@ -84,8 +84,25 @@ OrderingOptions options_for(const std::string& name) {
     OrderingOptions o;
     if (name=="nd") {}
     else if (name=="nd-seed") { o.seed=0x9e3779b97f4a7c15ULL; }
-    else if (name=="nd-leaf48") { o.leaf=48; }
-    else if (name=="nd-leaf240") { o.leaf=240; }
+    else if (name.rfind("nd-leaf",0)==0) {
+        const auto suffix=name.substr(7);
+        const auto end=suffix.find('-');
+        const auto number=suffix.substr(0,end);
+        if (number.empty() || number.size()>3 ||
+            number.find_first_not_of("0123456789")!=std::string::npos) {
+            throw std::runtime_error("Invalid leaf size: "+name);
+        }
+        o.leaf=std::stoi(number);
+        if (o.leaf<1 || o.leaf>512) { throw std::runtime_error("Leaf size outside [1,512]"); }
+        if (end!=std::string::npos) {
+            const auto mode=suffix.substr(end+1);
+            if (mode=="exact" || mode=="exact-normalized") { o.similarity=1.0; }
+            if (mode=="normalized" || mode=="exact-normalized") { o.normalized_matching=true; }
+            if (mode!="exact" && mode!="normalized" && mode!="exact-normalized") {
+                throw std::runtime_error("Invalid leaf combination: "+name);
+            }
+        }
+    }
     else if (name=="nd-search") { o.tries=24; o.intermediate=6; o.passes=16; o.stall=800; }
     else if (name=="nd-balanced") { o.max_part=0.53; o.balanced_score=true; }
     else if (name=="nd-loose") { o.max_part=0.70; }

@@ -10,6 +10,7 @@
 #include "pivot_driver.h"
 #include "pivot_factor.h"
 #include "ordering.h"
+#include "ordering_cost.h"
 
 #include <algorithm>
 #include <chrono>
@@ -177,7 +178,21 @@ int run_pivot_driver(int argc, char** argv) {
               << " max_front=" << symbolic.max_front
               << " factor_flops=" << symbolic.factor_flops
               << " factor_storage_mib=" << symbolic.row.size()*(sizeof(int)+sizeof(double))/1048576.0 << '\n';
-    if (analyze_only) { return 0; }
+    if (analyze_only) {
+        if (symmetric && threads==1 && ldlt_block_size>=2) {
+            const auto model_start=Clock::now();
+            const auto cost=estimate_ordering_cost(symbolic,ldlt_block_size,
+                ldlt_supernode_size?ldlt_supernode_size:ldlt_block_size,relaxed_supernodes);
+            std::cout << "model_fronts=" << cost.fronts << " model_relaxed=" << cost.relaxed
+                << " model_panels=" << cost.panels << " model_max_front=" << cost.max_front
+                << " model_schur_flops=" << cost.schur_flops << " model_panel_work=" << cost.panel_work
+                << " model_copy_entries=" << cost.copy_entries << " model_extend_entries=" << cost.extend_entries
+                << " model_zero_entries=" << cost.zero_entries << " model_moved=" << cost.moved
+                << " model_inherited=" << cost.inherited << " model_factor_entries=" << cost.factor_entries
+                << " model_s=" << elapsed(model_start,Clock::now()) << '\n';
+        }
+        return 0;
+    }
 
     // Build the same nonconstant manufactured load in original matrix coordinates
     std::vector<double> exact(matrix.n);
