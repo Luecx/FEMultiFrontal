@@ -154,4 +154,26 @@ void traverse(const Symbolic& symbolic,int threads,bool serial_postorder,
 #endif
 }
 
+// The common factorization driver owns the structural groups, contribution
+// buffers and task failure state. The numerical policy is the range callback:
+// LLT writes exact CSC columns, LDLT may delay and pivot dynamically.
+template<class Contribution=PackedContribution>
+struct MultifrontalEngine {
+    const Symbolic& symbolic;
+    FrontGroups groups;
+    std::vector<Contribution> contributions;
+    std::atomic<bool> failed{false};
+    std::exception_ptr failure;
+
+    MultifrontalEngine(const Symbolic& plan,int max_width,bool relaxed)
+        : symbolic(plan),groups(group_fronts(plan,max_width,relaxed)) {}
+
+    void prepare_contributions() { contributions.resize(symbolic.parent.size()); }
+
+    template<class Process>
+    void execute(int threads,bool serial_postorder,Process&& process,int* threads_used=nullptr) {
+        traverse(symbolic,threads,serial_postorder,process,failed,failure,threads_used);
+    }
+};
+
 } // namespace mf::engine
