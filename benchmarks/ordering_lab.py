@@ -75,7 +75,7 @@ def main():
                         for mode in ("exact","normalized","exact-normalized")]
         if a.algorithms:
             methods += ["nd-leaf32","nd-halo","nd-halo-strong","nd-lookahead2",
-                        "nd-lookahead3","nd-minfill","nd-halo-minfill","nd-multiway"]
+                        "nd-lookahead3","nd-minfill","nd-halo-minfill","nd-multiway","nd-local-search"]
         results = []
         for method in dict.fromkeys(["nd"] + methods):
             f, _ = run(method)

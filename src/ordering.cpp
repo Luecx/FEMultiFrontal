@@ -28,6 +28,7 @@
  * @see Symbolic
  */
 #include "ordering.h"
+#include "symbolic.h"
 
 #include <algorithm>
 #include <array>
@@ -85,6 +86,7 @@ struct OrderingOptions {
 OrderingOptions options_for(const std::string& name) {
     OrderingOptions o;
     if (name=="nd") {}
+    else if (name=="nd-local-search") { o.leaf=32; }
     else if (name=="nd-seed") { o.seed=0x9e3779b97f4a7c15ULL; }
     else if (name.rfind("nd-leaf",0)==0) {
         const auto suffix=name.substr(7);
@@ -1515,7 +1517,79 @@ std::vector<int> compute_ordering(const Matrix& matrix,int threads,const std::st
         std::iota(order.begin(),order.end(),0);
         return order;
     }
-    return configured_nd(matrix,threads,options_for(name));
+    if (name!="nd-local-search") { return configured_nd(matrix,threads,options_for(name)); }
+
+    // Expensive, bounded postprocessing experiment: choose disjoint,
+    // high-work elimination subtrees from the initial symbolic forest.
+    // Reorder only their existing permutation slots, accepting a change
+    // exclusively after a full symbolic analysis improves the global cost.
+    auto order=configured_nd(matrix,threads,options_for("nd-leaf32"));
+    struct Region { int root, begin, size; double work; };
+    std::vector<std::vector<int>> regions;
+    double best=0;
+    {
+        const auto initial=Symbolic::analyze(matrix.permute(order),threads);
+        best=initial.factor_flops;
+        std::vector<Region> candidates;
+        for (int v=0;v<matrix.n;++v) {
+            const int size=initial.subtree_size[v];
+            if (size>=64 && size<=4096) {
+                candidates.push_back({v,initial.subtree_begin[v],size,initial.subtree_work[v]});
+            }
+        }
+        std::sort(candidates.begin(),candidates.end(),[](const Region& a,const Region& b){
+            if (a.work!=b.work) { return a.work>b.work; }
+            return a.root<b.root;
+        });
+        std::vector<char> used(matrix.n,0);
+        for (const auto& region:candidates) {
+            if (std::any_of(used.begin()+region.begin,used.begin()+region.begin+region.size,
+                            [](char x){return x!=0;})) { continue; }
+            std::fill(used.begin()+region.begin,used.begin()+region.begin+region.size,1);
+            auto& slots=regions.emplace_back(initial.postorder.begin()+region.begin,
+                                            initial.postorder.begin()+region.begin+region.size);
+            std::sort(slots.begin(),slots.end());
+            if (regions.size()==6) { break; }
+        }
+    }
+    // Build each induced subgraph from the original CSC; use a different
+    // leaf size and matching strategy to propose alternate permutations.
+    // External coupling is not ignored by the final acceptance test.
+    std::vector<int> local(matrix.n,-1);
+    for (const auto& slots:regions) {
+        const int n=static_cast<int>(slots.size());
+        std::vector<int> ids;
+        ids.reserve(n);
+        for (int pos:slots) { ids.push_back(order[pos]); }
+        for (int j=0;j<n;++j) { local[ids[j]]=j; }
+        std::vector<std::vector<int>> columns(n);
+        for (int j=0;j<n;++j) {
+            const int c=ids[j];
+            for (std::size_t p=matrix.ptr[c];p<matrix.ptr[c+1];++p) {
+                const int r=local[matrix.row[p]];
+                if (r>=0) { columns[std::min(j,r)].push_back(std::max(j,r)); }
+            }
+        }
+        Matrix sub;
+        sub.n=n;
+        sub.ptr.push_back(0);
+        for (auto& col:columns) {
+            std::sort(col.begin(),col.end());
+            col.erase(std::unique(col.begin(),col.end()),col.end());
+            sub.row.insert(sub.row.end(),col.begin(),col.end());
+            sub.ptr.push_back(sub.row.size());
+        }
+        sub.value.assign(sub.row.size(),1.0);
+        for (int id:ids) { local[id]=-1; }
+        for (const auto& method:{"nd-leaf8","nd-leaf16-exact","nd-halo"}) {
+            const auto inner=configured_nd(sub,threads,options_for(method));
+            auto trial=order;
+            for (int j=0;j<n;++j) { trial[slots[j]]=ids[inner[j]]; }
+            const double cost=Symbolic::analyze(matrix.permute(trial),threads).factor_flops;
+            if (cost<best) { best=cost; order.swap(trial); }
+        }
+    }
+    return order;
 }
 
 } // namespace mf

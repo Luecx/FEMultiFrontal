@@ -65,3 +65,11 @@ subsequent recursion. Multiway is a hierarchical four-domain construction,
 not a simultaneous k-way partitioner. Minimum-fill ignores halo-halo edges.
 The halo score is a heuristic; it is not exact elimination work. The baseline
 and existing methods remain unchanged.
+
+The additional nd-local-search starts from nd-leaf32, selects up to six disjoint
+elimination-tree subtrees (64..4096 scalar DOFs) ranked by symbolic subtree work,
+and tries three native induced-subgraph orderings per region. It reuses the
+original permutation slots and accepts only strict improvements of global
+symbolic factor_flops. At most 18 full candidate symbolic analyses are performed.
+This bounds search effort, not runtime; the reported ordering time includes
+these internal analyses. It is an experiment rather than a production default.
