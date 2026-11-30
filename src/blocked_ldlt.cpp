@@ -428,11 +428,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // Relaxed merges admit only a few additional structural rows; branching
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
-    const auto front_groups=engine::group_fronts(symbolic,max_supernode_size,factor.relaxed_supernodes);
+    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,factor.relaxed_supernodes);
+    const auto& front_groups=driver.groups;
     const auto& group_first=front_groups.first;
     const auto& group_width=front_groups.width;
 
-    std::vector<BlockFront> contributions(n);
+    driver.prepare_contributions();
+    auto& contributions=driver.contributions;
     std::vector<FrontPivotRecords> records(n);
     const bool serial = factor.threads == 1;
     if (serial) {
@@ -487,8 +489,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> front_contained_sources(profile ? n : 0,0);
     std::vector<std::size_t> front_merged_sources(profile ? n : 0,0);
     std::vector<std::vector<int>> worker_positions(factor.threads);
-    std::atomic<bool> failed{false};
-    std::exception_ptr failure;
+    auto& failed=driver.failed;
 
     auto process = [&](int owner) {
         if (group_width[owner] == 0) { return; }
@@ -1782,7 +1783,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             process(nodes ? nodes[p] : p);
         }
     };
-    engine::traverse(symbolic,factor.threads,true,run_nodes,failed,failure);
+    driver.execute(factor.threads,true,run_nodes);
 
     const auto finalize_started = profile ? Clock::now() : Clock::time_point{};
     // Finalize the pivot headers in postorder. Parallel fronts also merge
