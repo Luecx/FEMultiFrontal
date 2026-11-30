@@ -117,7 +117,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
     }
     const int n          = matrix.n;
     const int block_size = update_block_size;
-    const auto front_groups=engine::group_fronts(symbolic,block_size,false);
+    engine::MultifrontalEngine<> driver(symbolic,block_size,false);
+    const auto& front_groups=driver.groups;
     const auto& front_first=front_groups.first;
     const auto& front_width=front_groups.width;
     update_block_size_used=block_size;
@@ -128,13 +129,13 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
     // Prepare persistent factors and transient dense contribution ownership
     value.resize(symbolic.row.size());
     huge_page_hints_accepted = prefer_huge_pages && memory::advise_huge_pages(value.data(), value.size() * sizeof(double));
-    std::vector<engine::PackedContribution> contributions(n);
+    driver.prepare_contributions();
+    auto& contributions=driver.contributions;
     std::vector<memory::Indices> worker_position(Parallel ? threads : 1);
     std::size_t live_bytes = 0;
     std::atomic<std::size_t> parallel_live{0};
     std::atomic<std::size_t> parallel_peak{0};
-    std::atomic<bool> failed{false};
-    std::exception_ptr failure;
+    auto& failed=driver.failed;
     peak_contribution_bytes = 0;
     minimum_pivot           = std::numeric_limits<double>::infinity();
     inherited_fronts        = 0;
@@ -390,7 +391,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
         }
     };
 
-    engine::traverse(symbolic,Parallel ? threads : 1,false,run_nodes,failed,failure,&threads_used);
+    driver.execute(Parallel ? threads : 1,false,run_nodes,&threads_used);
     if constexpr (Parallel) {
         peak_contribution_bytes=parallel_peak.load(std::memory_order_relaxed);
     }
