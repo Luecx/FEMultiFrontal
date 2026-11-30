@@ -26,6 +26,14 @@ int factor_pivot_block(int width, double* const* columns, double* inverse, doubl
 // and its reciprocal diagonals. Columns retain their scalar CSC representation.
 void solve_panel(int size, int width, double* const* columns, const double* inverse);
 
+// Extract contiguous packed frontal columns to CSC suffixes.
+void extract_packed_panel(int size,int width,double* const* columns,const double* packed,int origin);
+
+// Normalize scalar signed pivots, retaining W and signs in F=W J W^T.
+// Returns false on an unusable pivot; caller owns speculative storage.
+bool factor_normalized_panel(int size,int width,double* const* columns,double* inverse,
+                             double* diagonal,double* signs,double rank_tolerance);
+
 // Forward substitution on up to eight consecutive columns with one common row
 // list. Column j stores rows[j..size); rows are sorted and distinct. If rhs is
 // non-null, add rhs[rows[j]] immediately before solving pivot j in private work;
