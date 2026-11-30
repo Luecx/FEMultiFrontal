@@ -37,8 +37,8 @@ static void transfer_packed_panel(int size, int width, double* const* columns, c
     // The first column is complete, and width-one fronts have no panel to add
     const int first=Add ? 1 : 0;
     if (width <= first) { return; }
-    auto scalar_rows = [&](int first, int last, int first_column) {
-        for (int r = first; r < last; ++r) {
+    auto scalar_rows = [&](int begin, int last, int first_column) {
+        for (int r = begin; r < last; ++r) {
             const std::size_t row = static_cast<std::size_t>(origin+r-first);
             const std::size_t base = row*(row+1)/2+origin;
             for (int j = first_column; j < width && j <= r; ++j) {
