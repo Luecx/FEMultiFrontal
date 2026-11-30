@@ -12,6 +12,7 @@
 #include "pivot_factor.h"
 #include "memory.h"
 #include "dense.h"
+#include "multifrontal_engine.h"
 #include "dense_panel.h"
 #include "ldlt_schur.h"
 #include "ldlt_indexed_schur.h"
@@ -1745,70 +1746,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         }
     };
 
-    // Retain independent-subtree task scheduling. Each front owns its factors
-    // and contribution buffers, including all private panel workspaces.
-    std::function<void(int,int)> visit;
-    visit = [&](int root, int depth) {
-        if (failed.load(std::memory_order_relaxed)) { return; }
-        try {
-            if (factor.threads == 1 || symbolic.subtree_size[root] <= 256 ||
-                symbolic.subtree_work[root] <= 2e7 || depth >= 64) {
-                const int begin = symbolic.subtree_begin[root];
-                const int end = begin + symbolic.subtree_size[root];
-                for (int p = begin; p < end; ++p) {
-                    if (failed.load(std::memory_order_relaxed)) { return; }
-                    process(symbolic.postorder[p]);
-                }
-            } else {
-                std::vector<int> chain{root};
-                int head = root;
-                while (symbolic.first_child[head] != -1 &&
-                       symbolic.next_child[symbolic.first_child[head]] == -1) {
-                    head = symbolic.first_child[head];
-                    chain.push_back(head);
-                }
-#ifdef _OPENMP
-#pragma omp taskgroup
-#endif
-                {
-                    for (int child = symbolic.first_child[head]; child != -1;
-                         child = symbolic.next_child[child]) {
-#ifdef _OPENMP
-#pragma omp task firstprivate(child,depth) shared(visit)
-#endif
-                        visit(child,depth+1);
-                    }
-                }
-                if (failed.load(std::memory_order_relaxed)) { return; }
-                for (auto p = chain.rbegin(); p != chain.rend(); ++p) { process(*p); }
-            }
-        } catch (...) {
-#ifdef _OPENMP
-#pragma omp critical(mf_blocked_ldlt_failure)
-#endif
-            { if (!failure) { failure = std::current_exception(); } }
-            failed.store(true, std::memory_order_relaxed);
+    auto run_nodes=[&](const int* nodes,int count) {
+        for (int p=0;p<count;++p) {
+            if (failed.load(std::memory_order_relaxed)) { return; }
+            process(nodes ? nodes[p] : p);
         }
     };
-#ifdef _OPENMP
-    if (factor.threads > 1) {
-#pragma omp parallel num_threads(factor.threads)
-        {
-#pragma omp single
-            {
-#pragma omp taskgroup
-                {
-                    for (int root : symbolic.roots) {
-#pragma omp task firstprivate(root) shared(visit)
-                        visit(root,0);
-                    }
-                }
-            }
-        }
-    } else
-#endif
-    { for (int root : symbolic.roots) { visit(root,0); } }
-    if (failure) { std::rethrow_exception(failure); }
+    engine::traverse(symbolic,factor.threads,true,run_nodes,failed,failure);
 
     const auto finalize_started = profile ? Clock::now() : Clock::time_point{};
     // Finalize the pivot headers in postorder. Parallel fronts also merge
