@@ -464,11 +464,8 @@ std::vector<double> Factor::solve(const Symbolic& symbolic, const std::vector<do
     // elimination tree, so independent subtrees cannot update one another.
     auto forward = [&](int c, double* work) {
         const std::size_t begin = symbolic.ptr[c];
-        work[c] /= value[begin];
-        const double pivot = work[c];
-        for (std::size_t p = begin + 1; p < symbolic.ptr[c + 1]; ++p) {
-            work[symbolic.row[p]] -= value[p] * pivot;
-        }
+        dense::forward_column(c,static_cast<int>(symbolic.ptr[c+1]-begin-1),
+            symbolic.row.data()+begin+1,value.data()+begin+1,value[begin],work);
     };
     // Add private RHS entries at the same point as the scalar algorithm. A
     // group cannot cross a frontier branch because every link has one child.
@@ -490,13 +487,8 @@ std::vector<double> Factor::solve(const Symbolic& symbolic, const std::vector<do
     auto backward = [&](int c) {
         const std::size_t begin   = symbolic.ptr[c];
         const int         entries = static_cast<int>(symbolic.ptr[c + 1] - begin - 1);
-        const double      sum     = dense::indexed_dot(
-            entries,
-            symbolic.row.data() + begin + 1,
-            value.data() + begin + 1,
-            x.data()
-        );
-        x[c] = (x[c] - sum) / value[begin];
+        x[c]=dense::backward_column(entries,symbolic.row.data()+begin+1,
+            value.data()+begin+1,value[begin],x[c],x.data());
     };
 
 #ifdef _OPENMP
