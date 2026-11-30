@@ -40,6 +40,10 @@ void rank_k_subtract_packed6(
     std::vector<double>& scratch
 );
 
+// Checked normalized update C -= W diag(signs) W^T. Null signs means all positive.
+void rank_k_subtract_normalized(int n,int k,const double* const* columns,double* packed,int origin,
+                                std::vector<double>& scratch,const double* signs=nullptr);
+
 // Dot product against indirectly addressed vector entries for transpose substitution
 double indexed_dot(int n, const int* indices, const double* values, const double* x);
 
