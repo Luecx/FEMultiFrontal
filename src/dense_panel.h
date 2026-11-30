@@ -41,4 +41,9 @@ bool factor_normalized_panel(int size,int width,double* const* columns,double* i
 void forward_panel(int size, int width, const int* rows, const double* const* columns,
                    double* work, const double* rhs);
 
+// Same grouped substitution with separately stored pivot diagonals and
+// off-diagonal CSC suffixes. rows excludes first_pivot.
+void forward_normalized_panel(int size,int width,int first_pivot,const int* rows,
+                              const double* const* columns,const double* diagonal,double* work);
+
 } // namespace mf::dense

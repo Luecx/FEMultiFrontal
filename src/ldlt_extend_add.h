@@ -76,4 +76,19 @@ inline void extend_add_row_segmented(
     }
 }
 
+// Shared row transfer. LLT splits off the first pivot column, so its
+// scatter starts at child column one with a parent index offset of minus one.
+// LDLT keeps the complete triangle and uses zero for both parameters.
+inline void extend_add_row(double* to,const double* from,int child_row,
+                           const int* child_map,const ExtendAddPlan& plan,
+                           int first_column=0,int parent_shift=0) {
+    if (plan.enabled) {
+        extend_add_row_segmented(to,from,child_row,plan);
+    } else {
+        for (int c=first_column;c<=child_row;++c) {
+            to[child_map[c]+parent_shift]+=from[c];
+        }
+    }
+}
+
 } // namespace mf::dense

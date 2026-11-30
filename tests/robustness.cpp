@@ -42,6 +42,7 @@ int main() {
     reference_settings.simd_cache_apply = false;
     reference_settings.segmented_extend_add = false;
     reference_settings.normalized_panels = false;
+    reference_settings.normalized_storage = false;
     reference_settings.signed_batch_panels = false;
     reference_settings.signed_batch_skip_diagonal_cache = false;
     reference_settings.signed_batch_simd_rectangle = false;
@@ -552,9 +553,9 @@ int main() {
                         }
                     }
                 }
-                // Independently exercise the new normalized path on the
-                // mixed-sign dense fixture, while preserving legacy ablations.
-                if (symmetric && !incompatible && name=="signed_batch_dense") {
+                // Exercise persistent signed factors on every compatible
+                // symmetric fixture, including forced 2x2 and singular cases.
+                if (symmetric && !incompatible) {
                     mf::PivotFactor normalized;
                     normalized.kind=mf::PivotFactor::Kind::Symmetric;
                     normalized.threads=threads;
@@ -567,7 +568,11 @@ int main() {
                         nb2+=static_cast<long double>(rhs[i])*rhs[i];
                     }
                     const double res=std::sqrt(nr2/std::max(nb2,1e-300L));
-                    if (normalized.normalized_panel_pivots==0 ||
+                    const bool all_normalized=std::all_of(normalized.packed_blocks.begin(),
+                        normalized.packed_blocks.end(),[](const auto& block) { return block.normalized; });
+                    const bool forced_block_ok=name!="forced_2x2" || normalized.two_by_two_pivots>0;
+                    if (!all_normalized || !forced_block_ok ||
+                        (name=="signed_batch_dense" && normalized.normalized_panel_pivots==0) ||
                         normalized.rank!=expected_rank ||
                         normalized.positive_directions!=factor.positive_directions ||
                         normalized.negative_directions!=factor.negative_directions ||
@@ -583,6 +588,7 @@ int main() {
                     mf::PivotFactor incumbent;
                     incumbent.kind = mf::PivotFactor::Kind::Symmetric;
                     incumbent.normalized_panels = false;
+                    incumbent.normalized_storage = false;
                     incumbent.signed_batch_subpanel = 1;
                     incumbent.threads = threads;
                     if (name == "delayed_across_supernode") { incumbent.supernode_size=32; }
@@ -593,6 +599,7 @@ int main() {
                         candidate.threads=threads;
                         candidate.supernode_size=incumbent.supernode_size;
                         candidate.normalized_panels=false;
+                        candidate.normalized_storage=false;
                         candidate.signed_batch_subpanel=subpanel;
                         candidate.factorize(matrix,symbolic);
                         const auto ax=matrix.multiply(candidate.solve(rhs));

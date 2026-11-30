@@ -12,7 +12,9 @@
  */
 #include "factor.h"
 #include "dense.h"
+#include "multifrontal_engine.h"
 #include "dense_panel.h"
+#include "ldlt_extend_add.h"
 
 #include <algorithm>
 #include <atomic>
@@ -115,44 +117,25 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
     }
     const int n          = matrix.n;
     const int block_size = update_block_size;
-    std::vector<int> front_first(n, -1);
-    std::vector<int> front_width(n, 0);
-    update_block_size_used = block_size;
-    assembled_fronts      = 0;
-    merged_pivots         = 0;
-
-    // Exact chain groups cross no branch and add no fill: each parent has
-    // exactly its only child's trailing pattern. The fixed cap changes neither
-    // with requested workers nor with a runtime-reduced OpenMP team.
-    for (int first = 0; first < n; ++first) {
-        if (front_first[first] != -1) { continue; }
-        int head  = first;
-        int width = 1;
-        front_first[head] = first;
-        while (width < block_size) {
-            const int parent = symbolic.parent[head];
-            if (parent == -1 || symbolic.reuse_child[parent] != head) { break; }
-            head = parent;
-            front_first[head] = first;
-            ++width;
-        }
-        front_width[head] = width;
-        ++assembled_fronts;
-        merged_pivots += width - 1;
-    }
+    engine::MultifrontalEngine<> driver(symbolic,block_size,false);
+    const auto& front_groups=driver.groups;
+    const auto& front_first=front_groups.first;
+    const auto& front_width=front_groups.width;
+    update_block_size_used=block_size;
+    assembled_fronts=front_groups.count;
+    merged_pivots=front_groups.merged;
     finish_phase(Other);
 
     // Prepare persistent factors and transient dense contribution ownership
     value.resize(symbolic.row.size());
     huge_page_hints_accepted = prefer_huge_pages && memory::advise_huge_pages(value.data(), value.size() * sizeof(double));
-    std::vector<memory::Values> contributions(n);
-    std::vector<int> origin(n, 0);
+    driver.prepare_contributions();
+    auto& contributions=driver.contributions;
     std::vector<memory::Indices> worker_position(Parallel ? threads : 1);
     std::size_t live_bytes = 0;
     std::atomic<std::size_t> parallel_live{0};
     std::atomic<std::size_t> parallel_peak{0};
-    std::atomic<bool> failed{false};
-    std::exception_ptr failure;
+    auto& failed=driver.failed;
     peak_contribution_bytes = 0;
     minimum_pivot           = std::numeric_limits<double>::infinity();
     inherited_fronts        = 0;
@@ -189,7 +172,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
         auto& position = worker_position[worker];
         if (position.empty()) { position.assign(n, -1); }
         memory::Indices child_map;
-        std::vector<int> child_run_ends;
+        dense::ExtendAddPlan child_segments;
         std::vector<double*> panel_columns;
         std::vector<const double*> update_columns;
         std::vector<double> schur_scratch;
@@ -229,7 +212,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
                     target[position[matrix.row[p]] - local] = matrix.value[p];
                 }
             }
-            auto& update = contributions[pivot];
+            auto& buffer=contributions[pivot];
+            auto& update=buffer.values;
             const int  only_child = symbolic.reuse_child[first];
             const bool inherit    = only_child != -1;
             finish_phase(Assembly);
@@ -237,18 +221,18 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
             // Reuse a matching child's packed storage instead of copying its trailing matrix.
             // Eliminated leading rows stay allocated; origin exposes the remaining subtriangle.
             if (inherit) {
-                const int child_origin = origin[only_child];
-                update = std::move(contributions[only_child]);
+                const int child_origin = contributions[only_child].origin;
+                buffer = std::move(contributions[only_child]);
                 finish_phase(Memory);
                 for (int i = 0; i < size; ++i) {
                     const std::size_t r = static_cast<std::size_t>(child_origin + i);
                     column[i] += update[r * (r + 1) / 2 + child_origin];
                 }
-                origin[pivot] = child_origin + 1;
+                buffer.origin = child_origin + 1;
                 ++task_inherited;
                 finish_phase(Assembly);
             } else {
-                update.assign(static_cast<std::size_t>(updates) * (updates + 1) / 2, 0.0);
+                buffer.reset(updates);
                 allocate_bytes(update.size() * sizeof(double));
                 if (prefer_huge_pages && memory::advise_huge_pages(update.data(), update.size() * sizeof(double))) {
                     ++task_huge_hints;
@@ -277,7 +261,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
 
                 // Derive contiguous runs from the actual scalar mapping, never
                 // from physical DOF groups. Sparse/short mappings retain scatter.
-                child_run_ends.clear();
+                child_segments.runs.clear();
+                child_segments.enabled=false;
                 // Paired full-solver measurements show a reliable gain only
                 // without subtree tasks. Keep the established parallel path.
                 bool use_spans = !Parallel && child_size >= 64;
@@ -285,17 +270,28 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
                     const std::size_t max_runs = static_cast<std::size_t>(child_size - 1) / 8;
                     for (int j = 2; j < child_size; ++j) {
                         if (child_map[j] != child_map[j - 1] + 1) {
-                            child_run_ends.push_back(j);
-                            if (child_run_ends.size() >= max_runs) {
+                            child_segments.runs.push_back({j,0,0});
+                            if (child_segments.runs.size() >= max_runs) {
                                 use_spans = false;
                                 break;
                             }
                         }
                     }
                 }
-                if (use_spans) { child_run_ends.push_back(child_size); }
-                const auto& source = contributions[child];
-                const int child_origin = origin[child];
+                if (use_spans) {
+                    // Convert the existing LLT run boundaries to the common
+                    // packed row transfer plan; retain its measured heuristic.
+                    int start=1;
+                    for (auto& run:child_segments.runs) {
+                        const int end=run.child_begin;
+                        run={start,child_map[start]-1,end-start};
+                        start=end;
+                    }
+                    child_segments.runs.push_back({start,child_map[start]-1,child_size-start});
+                    child_segments.enabled=true;
+                }
+                const auto& source = contributions[child].values;
+                const int child_origin = contributions[child].origin;
                 // The child's first update index is this parent pivot. Split
                 // its column from the trailing triangle, removing an inner
                 // branch. Different child rows own disjoint target rows.
@@ -307,26 +303,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
                         column[r] += source[offset];
                         if (i > 0) {
                             const std::size_t row_offset = static_cast<std::size_t>(r - 1) * r / 2;
-                            if (use_spans) {
-                                int first_entry = 1;
-                                for (std::size_t run = 0; first_entry <= i; ++run) {
-                                    const int end = std::min(child_run_ends[run], i + 1);
-                                    const int count = end - first_entry;
-                                    double* target = update.data() + row_offset + child_map[first_entry] - 1;
-                                    const double* input = source.data() + offset + first_entry;
-                                    // Source and destination buffers are disjoint;
-                                    // lanes write different entries of this row.
-#ifdef _OPENMP
-#pragma omp simd
-#endif
-                                    for (int j = 0; j < count; ++j) { target[j] += input[j]; }
-                                    first_entry = end;
-                                }
-                            } else {
-                                for (int j = 1; j <= i; ++j) {
-                                    update[row_offset + child_map[j] - 1] += source[offset + j];
-                                }
-                            }
+                            dense::extend_add_row(update.data()+row_offset,source.data()+offset,
+                                i,child_map.data(),child_segments,1,-1);
                         }
                         offset += static_cast<std::size_t>(child_origin + i) + 1;
                     }
@@ -348,14 +326,14 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
 
                 // Child storage has no further consumers after its parent assembles it
                 release_bytes(source.size() * sizeof(double));
-                memory::Values().swap(contributions[child]);
+                contributions[child].release();
                 finish_phase(Memory);
             }
             finish_phase(Other);
 
             // Read the group's contribution columns together. Row-wise tiles
             // turn repeated strided gathers into contiguous lower-triangle reads.
-            dense::add_packed_panel(size, width, panel_columns.data(), update.data(), origin[pivot]);
+            dense::add_packed_panel(size, width, panel_columns.data(), update.data(), buffer.origin);
             finish_phase(Assembly);
 
             // Factor only the dense leading block, then solve its rectangular
@@ -371,7 +349,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
             dense::solve_panel(size,width,panel_columns.data(),inverse);
             finish_phase(PivotCorrection);
             task_inherited += width - 1;
-            origin[pivot] += width - 1;
+            buffer.origin += width - 1;
 
             // A whole group exports one fully updated Schur complement. Groups
             // end exactly at a batch limit or an index-set/branch boundary, so
@@ -383,14 +361,14 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
             }
             if (schur_kernel == SchurKernel::Packed && trailing >= 512 && width >= 8) {
                 dense::rank_k_subtract_packed6(trailing, width, update_columns.data(),
-                                              update.data(), origin[pivot], schur_scratch);
+                                              update.data(), buffer.origin, schur_scratch);
             } else {
-                dense::rank_k_subtract(trailing, width, update_columns.data(),update.data(),origin[pivot]);
+                dense::rank_k_subtract(trailing, width, update_columns.data(),update.data(),buffer.origin);
             }
             finish_phase(SchurUpdate);
             if (symbolic.parent[pivot] == -1) {
                 release_bytes(update.size() * sizeof(double));
-                memory::Values().swap(update);
+                buffer.release();
                 finish_phase(Memory);
             }
             finish_phase(Other);
@@ -413,65 +391,9 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
         }
     };
 
-    if constexpr (!Parallel) {
-        // Preserve the original increasing-column execution in the one-thread path
-        run_nodes(nullptr, n);
-    } else {
-#ifdef _OPENMP
-        // Coarsen subtrees; exact groups never cross these branching boundaries.
-        // Workspaces are allocated only when a task starts its own numerical work.
-        std::function<void(int, int)> visit;
-        visit = [&](int root, int depth) {
-            if (failed.load(std::memory_order_relaxed)) { return; }
-            try {
-                if (symbolic.subtree_work[root] <= 2e7 || symbolic.subtree_size[root] <= 256 || depth >= 64) {
-                    run_nodes(symbolic.postorder.data() + symbolic.subtree_begin[root], symbolic.subtree_size[root]);
-                    return;
-                }
-                std::vector<int> chain;
-                int head = root;
-                chain.push_back(head);
-                while (symbolic.first_child[head] != -1 &&
-                       symbolic.next_child[symbolic.first_child[head]] == -1) {
-                    head = symbolic.first_child[head];
-                    chain.push_back(head);
-                }
-#pragma omp taskgroup
-                {
-                    for (int child = symbolic.first_child[head]; child != -1; child = symbolic.next_child[child]) {
-#pragma omp task firstprivate(child, depth) shared(visit)
-                        visit(child, depth + 1);
-                    }
-                }
-                if (failed.load(std::memory_order_relaxed)) { return; }
-                std::reverse(chain.begin(), chain.end());
-                run_nodes(chain.data(), static_cast<int>(chain.size()));
-            } catch (...) {
-                // Exceptions cannot cross an OpenMP task boundary; rethrow after the team joins
-#pragma omp critical(mf_factor_failure)
-                {
-                    if (!failure) { failure = std::current_exception(); }
-                }
-                failed.store(true, std::memory_order_relaxed);
-            }
-        };
-#pragma omp parallel num_threads(threads)
-        {
-#pragma omp single
-            {
-                threads_used = omp_get_num_threads();
-#pragma omp taskgroup
-                {
-                    for (int root : symbolic.roots) {
-#pragma omp task firstprivate(root) shared(visit)
-                        visit(root, 0);
-                    }
-                }
-            }
-        }
-        if (failure) { std::rethrow_exception(failure); }
-        peak_contribution_bytes = parallel_peak.load(std::memory_order_relaxed);
-#endif
+    driver.execute(Parallel ? threads : 1,false,run_nodes,&threads_used);
+    if constexpr (Parallel) {
+        peak_contribution_bytes=parallel_peak.load(std::memory_order_relaxed);
     }
 }
 
@@ -519,11 +441,8 @@ std::vector<double> Factor::solve(const Symbolic& symbolic, const std::vector<do
     // elimination tree, so independent subtrees cannot update one another.
     auto forward = [&](int c, double* work) {
         const std::size_t begin = symbolic.ptr[c];
-        work[c] /= value[begin];
-        const double pivot = work[c];
-        for (std::size_t p = begin + 1; p < symbolic.ptr[c + 1]; ++p) {
-            work[symbolic.row[p]] -= value[p] * pivot;
-        }
+        dense::forward_column(c,static_cast<int>(symbolic.ptr[c+1]-begin-1),
+            symbolic.row.data()+begin+1,value.data()+begin+1,value[begin],work);
     };
     // Add private RHS entries at the same point as the scalar algorithm. A
     // group cannot cross a frontier branch because every link has one child.
@@ -545,13 +464,8 @@ std::vector<double> Factor::solve(const Symbolic& symbolic, const std::vector<do
     auto backward = [&](int c) {
         const std::size_t begin   = symbolic.ptr[c];
         const int         entries = static_cast<int>(symbolic.ptr[c + 1] - begin - 1);
-        const double      sum     = dense::indexed_dot(
-            entries,
-            symbolic.row.data() + begin + 1,
-            value.data() + begin + 1,
-            x.data()
-        );
-        x[c] = (x[c] - sum) / value[begin];
+        x[c]=dense::backward_column(entries,symbolic.row.data()+begin+1,
+            value.data()+begin+1,value[begin],x[c],x.data());
     };
 
 #ifdef _OPENMP

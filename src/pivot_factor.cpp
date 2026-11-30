@@ -11,6 +11,9 @@
 #include "pivot_factor.h"
 #include "blocked_ldlt.h"
 #include "dense_pivot.h"
+#include "dense.h"
+#include "dense_panel.h"
+#include "normalized_diagonal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -79,6 +82,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
     const int n = input.n;
     matrix = &input;
     blocks.clear();
+    normalized_panel_pivots=0;
     packed_blocks.clear();
     packed_lower_rows.clear();
     packed_lower_values.clear();
@@ -708,7 +712,60 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
     // The blocked symmetric path stores its factors as contiguous arrays,
     // avoiding per-pivot vector allocations and reducing scalar-pivot storage.
     if (!packed_blocks.empty()) {
-        for (const auto& block : packed_blocks) {
+        for (std::size_t bi=0;bi<packed_blocks.size();++bi) {
+            const auto& block=packed_blocks[bi];
+            if (block.normalized) {
+                if (block.size==1) {
+                    // Dense panels share overlapping row-ID suffixes. Use
+                    // exactly the same grouped SIMD substitution as LLT,
+                    // without building a new row map or copying W columns.
+                    constexpr int limit=8;
+                    int width=1;
+                    while (width<limit && bi+width<packed_blocks.size()) {
+                        const auto& prev=packed_blocks[bi+width-1];
+                        const auto& next=packed_blocks[bi+width];
+                        if (!next.normalized || next.size!=1 || prev.lower_count==0 ||
+                            next.lower_count+1!=prev.lower_count ||
+                            next.lower_begin!=prev.lower_begin+1 ||
+                            next.rows[0]!=packed_lower_rows[prev.lower_begin]) { break; }
+                        ++width;
+                    }
+                    if (width>1) {
+                        const double* columns[limit];
+                        double diagonal[limit];
+                        for (int j=0;j<width;++j) {
+                            const auto& item=packed_blocks[bi+j];
+                            columns[j]=packed_lower_values.data()+item.value_begin;
+                            diagonal[j]=std::sqrt(std::abs(item.diagonal[0]));
+                        }
+                        dense::forward_normalized_panel(static_cast<int>(block.lower_count+1),width,
+                            block.rows[0],packed_lower_rows.data()+block.lower_begin,
+                            columns,diagonal,y.data());
+                        bi+=width-1;
+                        continue;
+                    }
+                    const double root=std::sqrt(std::abs(block.diagonal[0]));
+                    dense::forward_column(block.rows[0],static_cast<int>(block.lower_count),
+                        packed_lower_rows.data()+block.lower_begin,
+                        packed_lower_values.data()+block.value_begin,root,y.data());
+                } else {
+                    dense::NormalizedDiagonal d;
+                    if (!dense::normalized_diagonal(2,block.diagonal,d)) {
+                        throw std::runtime_error("Invalid normalized pivot block");
+                    }
+                    const double u=y[block.rows[0]],v=y[block.rows[1]];
+                    const double a=d.inv[0]*u+d.inv[1]*v;
+                    const double b=d.inv[2]*u+d.inv[3]*v;
+                    y[block.rows[0]]=a;
+                    y[block.rows[1]]=b;
+                    for (std::size_t p=0;p<block.lower_count;++p) {
+                        const auto i=block.value_begin+2*p;
+                        y[packed_lower_rows[block.lower_begin+p]]-=
+                            packed_lower_values[i]*a+packed_lower_values[i+1]*b;
+                    }
+                }
+                continue;
+            }
             const double a = y[block.rows[0]];
             if (block.size == 1) {
                 for (std::size_t p = 0; p < block.lower_count; ++p) {
@@ -742,6 +799,31 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
             const auto& block = *item;
             double a = y[block.rows[0]];
             double b = block.size == 2 ? y[block.rows[1]] : 0.0;
+            if (block.normalized) {
+                if (block.size==1) {
+                    const double root=std::sqrt(std::abs(block.diagonal[0]));
+                    const double signed_rhs=block.diagonal[0]>0.0 ? a : -a;
+                    x[block.rows[0]]=dense::backward_column(static_cast<int>(block.lower_count),
+                        packed_lower_rows.data()+block.lower_begin,
+                        packed_lower_values.data()+block.value_begin,root,signed_rhs,x.data());
+                } else {
+                    dense::NormalizedDiagonal d;
+                    if (!dense::normalized_diagonal(2,block.diagonal,d)) {
+                        throw std::runtime_error("Invalid normalized pivot block");
+                    }
+                    a*=d.signs[0];
+                    b*=d.signs[1];
+                    for (std::size_t p=0;p<block.lower_count;++p) {
+                        const auto i=block.value_begin+2*p;
+                        const double tail=x[packed_lower_rows[block.lower_begin+p]];
+                        a-=packed_lower_values[i]*tail;
+                        b-=packed_lower_values[i+1]*tail;
+                    }
+                    x[block.rows[0]]=d.inv[0]*a+d.inv[2]*b;
+                    x[block.rows[1]]=d.inv[1]*a+d.inv[3]*b;
+                }
+                continue;
+            }
             if (block.size == 1) {
                 a /= block.diagonal[0];
                 for (std::size_t p = 0; p < block.lower_count; ++p) {

@@ -12,6 +12,8 @@
 #include "pivot_factor.h"
 #include "memory.h"
 #include "dense.h"
+#include "normalized_diagonal.h"
+#include "multifrontal_engine.h"
 #include "dense_panel.h"
 #include "ldlt_schur.h"
 #include "ldlt_indexed_schur.h"
@@ -46,11 +48,8 @@ namespace {
 
 // A transient Schur contribution with one consuming parent. The origin
 // identifies the live tail for either direct inheritance or extend-add.
-struct BlockFront {
+struct BlockFront : engine::PackedContribution {
     std::vector<int> rows;
-    memory::Values values;
-    int origin = 0;
-    int stride = 0;
 };
 
 // One writer per front: scalar pivot headers and all multiplier entries are
@@ -429,34 +428,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // Relaxed merges admit only a few additional structural rows; branching
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
-    std::vector<int> group_first(n, -1);
-    std::vector<int> group_width(n, 0);
-    for (int first = 0; first < n; ++first) {
-        if (group_first[first] != -1) { continue; }
-        int head = first;
-        int count = 1;
-        group_first[head] = first;
-        while (count < max_supernode_size) {
-            const int parent = symbolic.parent[head];
-            if (parent == -1) { break; }
-            const bool exact = symbolic.reuse_child[parent] == head;
-            if (!exact) {
-                const bool unary = symbolic.first_child[parent] == head &&
-                                   symbolic.next_child[head] == -1;
-                const int current_size = static_cast<int>(symbolic.ptr[head+1]-symbolic.ptr[head]);
-                const int next_size = static_cast<int>(symbolic.ptr[parent+1]-symbolic.ptr[parent]);
-                const int extra = next_size - (current_size-1);
-                if (!factor.relaxed_supernodes || !unary ||
-                    extra > std::max(4,current_size/32)) { break; }
-            }
-            head = parent;
-            group_first[head] = first;
-            ++count;
-        }
-        group_width[head] = count;
-    }
+    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,factor.relaxed_supernodes);
+    const auto& front_groups=driver.groups;
+    const auto& group_first=front_groups.first;
+    const auto& group_width=front_groups.width;
 
-    std::vector<BlockFront> contributions(n);
+    driver.prepare_contributions();
+    auto& contributions=driver.contributions;
     std::vector<FrontPivotRecords> records(n);
     const bool serial = factor.threads == 1;
     if (serial) {
@@ -511,8 +489,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> front_contained_sources(profile ? n : 0,0);
     std::vector<std::size_t> front_merged_sources(profile ? n : 0,0);
     std::vector<std::vector<int>> worker_positions(factor.threads);
-    std::atomic<bool> failed{false};
-    std::exception_ptr failure;
+    auto& failed=driver.failed;
 
     auto process = [&](int owner) {
         if (group_width[owner] == 0) { return; }
@@ -617,8 +594,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // columns and child contributions are subsequently added into it.
             const auto zero_started = profile ? Clock::now() : Clock::time_point{};
             const auto width = static_cast<std::size_t>(front.rows.size());
-            front.values.assign(width * (width + 1) / 2, 0.0);
-            front.stride = static_cast<int>(width);
+            front.reset(static_cast<int>(width));
             if (profile) {
                 front_zero_s[owner] += std::chrono::duration<double>(
                     Clock::now()-zero_started).count();
@@ -628,8 +604,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         widths[owner] = width;
         double* const values = front.values.data();
         auto at = [&](int r, int c) -> double& {
-            const auto physical = static_cast<std::size_t>(front.origin + std::max(r,c));
-            return values[physical * (physical + 1) / 2 + front.origin + std::min(r,c)];
+            return values[engine::PackedContribution::offset(front.origin,std::max(r,c),std::min(r,c))];
         };
 
         // A worker's map is live only while assembling its current front;
@@ -698,13 +673,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     sr * (sr + 1) / 2 + source.origin;
                 const std::size_t tr = static_cast<std::size_t>(front.origin + child_map[r]);
                 double* const to = values + tr * (tr + 1) / 2 + front.origin;
-                if (segments.enabled) {
-                    dense::extend_add_row_segmented(to,from,static_cast<int>(r),segments);
-                } else {
-                    for (std::size_t c = 0; c <= r; ++c) {
-                        to[child_map[c]] += from[c];
-                    }
-                }
+                dense::extend_add_row(to,from,static_cast<int>(r),child_map.data(),segments);
             }
             source = BlockFront{};
         }
@@ -904,45 +873,67 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         // A batch may leave the diagonal cache stale only when no pivot
         // selection can occur before this panel is flushed.
         bool batch_diagonal_stale = false;
-        std::vector<double> scaled_panel, shared_scratch;
+        std::vector<double> scaled_panel, signed_panel, shared_signs, shared_scratch;
         std::vector<const double*> shared_columns;
         std::vector<double> trial_csc, trial_inverse, trial_d, trial_signs;
         std::vector<double*> trial_columns;
         auto flush = [&] {
             if (panel.rank == 0) { return; }
             const auto t = profile ? Clock::now() : Clock::time_point{};
-            // Reuse the Cholesky Schur kernel for positive scalar LDLT
-            // panels with contiguous active indices. The stored factor and
-            // threshold pivot policy are unchanged.
-            bool shared_schur = factor.tiled_schur && factor.indexed_schur &&
-                active.size() >= 512 && panel.rank >= 8 &&
-                active.back()-active.front()+1 == static_cast<int>(active.size()) &&
-                owner_records.blocks.size() >= static_cast<std::size_t>(panel.rank);
-            const auto first_block = owner_records.blocks.size() -
-                (shared_schur ? static_cast<std::size_t>(panel.rank) : 0);
+            // Normalize all accepted block sizes/signs for contiguous large
+            // Schur updates. Keep the general indexed path for holes or an
+            // unusable block transform. Panel.left remains unit-lower for
+            // the front-local threshold search and diagonal cache.
+            bool shared_schur=factor.tiled_schur && factor.indexed_schur &&
+                active.size()>=512 && panel.rank>=8 &&
+                active.back()-active.front()+1==static_cast<int>(active.size());
+            std::size_t first_block=owner_records.blocks.size();
+            int block_rank=0;
             if (shared_schur) {
-                for (int p=0; p<panel.rank; ++p) {
-                    const auto& b = owner_records.blocks[first_block+p];
-                    if (b.size != 1 || !(b.diagonal[0] > 0.0)) {
-                        shared_schur = false;
+                while (block_rank<panel.rank && first_block>0) {
+                    block_rank+=owner_records.blocks[--first_block].size;
+                }
+                shared_schur=block_rank==panel.rank;
+            }
+            if (shared_schur) {
+                const int count=static_cast<int>(active.size());
+                const int first=active.front();
+                scaled_panel.resize(static_cast<std::size_t>(count)*panel.rank);
+                shared_columns.resize(panel.rank);
+                shared_signs.resize(panel.rank);
+                int p=0;
+                for (std::size_t i=first_block;i<owner_records.blocks.size();++i) {
+                    const auto& block=owner_records.blocks[i];
+                    dense::NormalizedDiagonal d;
+                    if (!dense::normalized_diagonal(block.size,block.diagonal,d)) {
+                        shared_schur=false;
                         break;
                     }
+                    const double* l0=panel.left.data()+static_cast<std::size_t>(p)*width+first;
+                    double* w0=scaled_panel.data()+static_cast<std::size_t>(p)*count;
+                    shared_columns[p]=w0;
+                    shared_signs[p]=d.signs[0];
+                    if (block.size==1) {
+                        for (int r=0;r<count;++r) { w0[r]=l0[r]*d.b[0]; }
+                    } else {
+                        const double* l1=l0+width;
+                        double* w1=w0+count;
+                        shared_columns[p+1]=w1;
+                        shared_signs[p+1]=d.signs[1];
+                        for (int r=0;r<count;++r) {
+                            w0[r]=l0[r]*d.b[0]+l1[r]*d.b[2];
+                            w1[r]=l0[r]*d.b[1]+l1[r]*d.b[3];
+                        }
+                    }
+                    p+=block.size;
                 }
             }
             if (shared_schur) {
-                const int count = static_cast<int>(active.size());
-                const int first = active.front();
-                scaled_panel.resize(static_cast<std::size_t>(count)*panel.rank);
-                shared_columns.resize(panel.rank);
-                for (int p=0; p<panel.rank; ++p) {
-                    const double scale = std::sqrt(owner_records.blocks[first_block+p].diagonal[0]);
-                    const double* src = panel.left.data()+static_cast<std::size_t>(p)*width+first;
-                    double* dst = scaled_panel.data()+static_cast<std::size_t>(p)*count;
-                    shared_columns[p] = dst;
-                    for (int r=0; r<count; ++r) { dst[r] = src[r]*scale; }
-                }
-                dense::rank_k_subtract_normalized(count,panel.rank,shared_columns.data(),
-                    values,front.origin+first,shared_scratch);
+                dense::rank_k_subtract_normalized(static_cast<int>(active.size()),panel.rank,
+                    shared_columns.data(),values,front.origin+active.front(),shared_scratch,shared_signs.data());
+                // Cached diagonals used the unnormalized arithmetic; refresh
+                // them from the actual Schur matrix after the update.
+                batch_diagonal_stale=true;
             } else if (factor.tiled_schur && active.size() >= 96 && panel.rank >= 8) {
                 if (factor.indexed_schur) {
                     dense::rank_k_ldlt_indexed_packed(
@@ -997,11 +988,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // storage, using the same leading-block and rectangular kernels
             // as LLT. Commit only after full-column threshold validation.
             if (normalized_panels && factor.signed_batch_panels && factor.fast_pivoting &&
-                panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5 &&
-                active.back()-active.front()+1 == static_cast<int>(active.size())) {
+                panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5) {
                 const auto started_trial = profile ? Clock::now() : Clock::time_point{};
                 const int m = static_cast<int>(active.size());
-                const int k = std::min({static_cast<int>(eligible_count),
+                int k = std::min({static_cast<int>(eligible_count),
                     factor.signed_batch_width, factor.block_size-1});
                 if (k >= 4) {
                     ++normalized_attempts[owner];
@@ -1013,32 +1003,45 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     for (int j=0; j<k; ++j) {
                         trial_columns[j]=trial_csc.data()+static_cast<std::size_t>(j)*m;
                     }
-                    dense::extract_packed_panel(m,k,trial_columns.data(),values,front.origin+active.front());
+                    if (active.back()-active.front()+1==m) {
+                        dense::extract_packed_panel(m,k,trial_columns.data(),values,front.origin+active.front());
+                    } else {
+                        for (int r=0;r<m;++r) {
+                            for (int j=0;j<k && j<=r;++j) {
+                                trial_columns[j][r-j]=at(active[r],active[j]);
+                            }
+                        }
+                    }
                     bool valid=dense::factor_normalized_panel(m,k,trial_columns.data(),
                         trial_inverse.data(),trial_d.data(),trial_signs.data(),factor.rank_tolerance);
                     if (valid) {
-
-                        // Absolute current coupling is |W(:,j)*W(j,j)|;
-                        // |D_j|=W(j,j)^2. Validate every active row.
-                        for (int j=0; j<k && valid; ++j) {
+                        // Each completed column represents the exact signed
+                        // scalar pivot before any subsequent elimination.
+                        // Commit the stable prefix even if a later threshold
+                        // fails; the unused trial columns have no side effects.
+                        int accepted=0;
+                        for (int j=0;j<k;++j) {
                             const double root=trial_columns[j][0];
                             const double d=std::abs(trial_d[j]);
                             double maximum=d;
-                            valid=std::isfinite(d) && d>factor.rank_tolerance;
-                            for (int r=j+1; r<m && valid; ++r) {
+                            bool stable=std::isfinite(d) && d>factor.rank_tolerance;
+                            for (int r=j+1;r<m && stable;++r) {
                                 const double c=trial_columns[j][r-j];
                                 const double coupling=c*root;
-                                const double multiplier=c/root;
-                                valid=std::isfinite(coupling) && std::isfinite(multiplier);
+                                stable=std::isfinite(coupling) &&
+                                    (factor.normalized_storage || std::isfinite(c/root));
                                 maximum=std::max(maximum,std::abs(coupling));
                             }
-                            valid=valid && d>=factor.pivot_tolerance*maximum;
+                            if (!stable || d<factor.pivot_tolerance*maximum) { break; }
+                            ++accepted;
                         }
+                        k=accepted;
+                        valid=k>0;
                     }
                     if (valid) {
                         ++normalized_accepted[owner];
                         normalized_pivots[owner]+=k;
-                        // Store unit-lower LDLT factors with shared dense row suffixes.
+                        // Store normalized W directly, or unit-lower L for compatibility.
                         int first_shared=-1;
                         std::size_t shared_begin=0;
                         for (int j=0; j<k; ++j) {
@@ -1046,11 +1049,12 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             block.size=1;
                             block.rows[0]=front.rows[active[j]];
                             block.diagonal[0]=trial_d[j];
+                            block.normalized=factor.normalized_storage;
                             block.lower_begin=recorded_rows.size();
                             block.value_begin=recorded_values.size();
                             const double root=trial_columns[j][0];
                             for (int r=j+1; r<m; ++r) {
-                                const double l=trial_columns[j][r-j]/root;
+                                const double l=block.normalized ? trial_columns[j][r-j] : trial_columns[j][r-j]/root;
                                 if (l!=0.0) {
                                     if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
                                     recorded_values.push_back(l);
@@ -1066,7 +1070,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                 block.lower_begin=shared_begin+static_cast<std::size_t>(j+1-first_shared);
                             } else if (serial) {
                                 for (int r=j+1;r<m;++r) {
-                                    if (trial_columns[j][r-j]/root!=0.0) {
+                                    if ((block.normalized ? trial_columns[j][r-j] : trial_columns[j][r-j]/root)!=0.0) {
                                         recorded_rows.push_back(front.rows[active[r]]);
                                     }
                                 }
@@ -1077,22 +1081,39 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         // C21 is already normalized: no L/R materialization.
                         shared_columns.resize(k);
                         for (int j=0;j<k;++j) { shared_columns[j]=trial_columns[j]+k-j; }
-                        const int first=active.front()+k;
                         const int count=m-k;
+                        active.erase(active.begin(),active.begin()+k);
                         normalized_schur_flops[owner]+=static_cast<double>(count)*(count+1)*k;
                         if (profile) {
                             panel_build_s[owner]+=std::chrono::duration<double>(Clock::now()-started_trial).count();
                         }
                         const auto schur_started=profile ? Clock::now() : Clock::time_point{};
                         if (count>0) {
-                            dense::rank_k_subtract_normalized(count,k,shared_columns.data(),
-                                values,front.origin+first,shared_scratch,trial_signs.data());
+                            if (active.back()-active.front()+1==count) {
+                                dense::rank_k_subtract_normalized(count,k,shared_columns.data(),
+                                    values,front.origin+active.front(),shared_scratch,trial_signs.data());
+                            } else {
+                                // Delayed pivots leave holes in physical packed
+                                // storage. Reuse the indexed Schur kernel with
+                                // W and J*W rather than constructing unit L/R.
+                                scaled_panel.resize(static_cast<std::size_t>(width)*k);
+                                signed_panel.resize(static_cast<std::size_t>(width)*k);
+                                for (int j=0;j<k;++j) {
+                                    const auto base=static_cast<std::size_t>(j)*width;
+                                    for (int r=0;r<count;++r) {
+                                        const double w=shared_columns[j][r];
+                                        scaled_panel[base+active[r]]=w;
+                                        signed_panel[base+active[r]]=trial_signs[j]*w;
+                                    }
+                                }
+                                dense::rank_k_ldlt_indexed_packed(front.origin,width,active,k,
+                                    scaled_panel.data(),signed_panel.data(),values);
+                            }
                         }
                         if (profile) {
                             schur_s[owner]+=std::chrono::duration<double>(Clock::now()-schur_started).count();
                         }
                         ++panels[owner];
-                        active.erase(active.begin(),active.begin()+k);
                         if (factor.cached_pivot_rows) {
                             cached_ids.fill(-1);
                             std::fill(cache_slot.begin(),cache_slot.end(),-1);
@@ -1106,7 +1127,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 }
             }
 
-            // Experimental signed 1x1 supernode panel. The first k eligible
+            // Reference signed 1x1 supernode panel (explicit ablation only). The first k eligible
             // candidates are processed in a single narrow, row-major work
             // matrix C = F(active, candidates). This is *not* an SPD guess:
             // each signed pivot must satisfy the original threshold against
@@ -1119,7 +1140,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // Thus F is current and no lookahead rows are live. Batched
             // rank-one corrections touch only C, not the packed front,
             // which still receives one rank-k Schur update on flush.
-            if (factor.signed_batch_panels && factor.fast_pivoting &&
+            if (!normalized_panels && factor.signed_batch_panels && factor.fast_pivoting &&
                 panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5) {
                 const int k = std::min({
                     static_cast<int>(eligible_count), factor.signed_batch_width,
@@ -1208,6 +1229,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         block.size=1;
                         block.rows[0]=front.rows[active[j]];
                         block.diagonal[0]=d;
+                        block.normalized=factor.normalized_storage;
+                        const double storage_root=block.normalized ? std::sqrt(std::abs(d)) : 1.0;
                         block.lower_begin=recorded_rows.size();
                         block.value_begin=recorded_values.size();
                         const int rank=panel.rank;
@@ -1220,7 +1243,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             panel.left[base+active[r]]=multiplier;
                             if (multiplier != 0.0) {
                                 if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
-                                recorded_values.push_back(multiplier);
+                                recorded_values.push_back(block.normalized ? multiplier*storage_root : multiplier);
                             }
                         };
 #if defined(__AVX2__) && defined(__FMA__)
@@ -1573,6 +1596,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     block.diagonal[2*p+q] = current(pivots[p],pivots[q]);
                 }
             }
+            dense::NormalizedDiagonal storage_block;
+            block.normalized=factor.normalized_storage &&
+                dense::normalized_diagonal(count,block.diagonal,storage_block);
             const double scale = count == 1 ? std::abs(block.diagonal[0]) :
                 std::max({std::abs(block.diagonal[0]),
                           std::abs(block.diagonal[1]), std::abs(block.diagonal[3])});
@@ -1609,8 +1635,14 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     panel.left[base+r] = lower[0];
                     if (count == 2) { panel.left[base+width+r] = lower[1]; }
                     recorded_rows.push_back(front.rows[r]);
-                    recorded_values.push_back(lower[0]);
-                    if (count == 2) { recorded_values.push_back(lower[1]); }
+                    if (block.normalized) {
+                        const auto& b=storage_block.b;
+                        recorded_values.push_back(lower[0]*b[0]+lower[1]*b[2]);
+                        if (count==2) { recorded_values.push_back(lower[0]*b[1]+lower[1]*b[3]); }
+                    } else {
+                        recorded_values.push_back(lower[0]);
+                        if (count==2) { recorded_values.push_back(lower[1]); }
+                    }
                 }
             }
             panel.rank += count;
@@ -1745,70 +1777,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         }
     };
 
-    // Retain independent-subtree task scheduling. Each front owns its factors
-    // and contribution buffers, including all private panel workspaces.
-    std::function<void(int,int)> visit;
-    visit = [&](int root, int depth) {
-        if (failed.load(std::memory_order_relaxed)) { return; }
-        try {
-            if (factor.threads == 1 || symbolic.subtree_size[root] <= 256 ||
-                symbolic.subtree_work[root] <= 2e7 || depth >= 64) {
-                const int begin = symbolic.subtree_begin[root];
-                const int end = begin + symbolic.subtree_size[root];
-                for (int p = begin; p < end; ++p) {
-                    if (failed.load(std::memory_order_relaxed)) { return; }
-                    process(symbolic.postorder[p]);
-                }
-            } else {
-                std::vector<int> chain{root};
-                int head = root;
-                while (symbolic.first_child[head] != -1 &&
-                       symbolic.next_child[symbolic.first_child[head]] == -1) {
-                    head = symbolic.first_child[head];
-                    chain.push_back(head);
-                }
-#ifdef _OPENMP
-#pragma omp taskgroup
-#endif
-                {
-                    for (int child = symbolic.first_child[head]; child != -1;
-                         child = symbolic.next_child[child]) {
-#ifdef _OPENMP
-#pragma omp task firstprivate(child,depth) shared(visit)
-#endif
-                        visit(child,depth+1);
-                    }
-                }
-                if (failed.load(std::memory_order_relaxed)) { return; }
-                for (auto p = chain.rbegin(); p != chain.rend(); ++p) { process(*p); }
-            }
-        } catch (...) {
-#ifdef _OPENMP
-#pragma omp critical(mf_blocked_ldlt_failure)
-#endif
-            { if (!failure) { failure = std::current_exception(); } }
-            failed.store(true, std::memory_order_relaxed);
+    auto run_nodes=[&](const int* nodes,int count) {
+        for (int p=0;p<count;++p) {
+            if (failed.load(std::memory_order_relaxed)) { return; }
+            process(nodes ? nodes[p] : p);
         }
     };
-#ifdef _OPENMP
-    if (factor.threads > 1) {
-#pragma omp parallel num_threads(factor.threads)
-        {
-#pragma omp single
-            {
-#pragma omp taskgroup
-                {
-                    for (int root : symbolic.roots) {
-#pragma omp task firstprivate(root) shared(visit)
-                        visit(root,0);
-                    }
-                }
-            }
-        }
-    } else
-#endif
-    { for (int root : symbolic.roots) { visit(root,0); } }
-    if (failure) { std::rethrow_exception(failure); }
+    driver.execute(factor.threads,true,run_nodes);
 
     const auto finalize_started = profile ? Clock::now() : Clock::time_point{};
     // Finalize the pivot headers in postorder. Parallel fronts also merge

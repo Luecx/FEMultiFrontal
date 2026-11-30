@@ -8,6 +8,7 @@
 #include "ldlt_schur.h"
 #include "dense.h"
 #include "dense_panel.h"
+#include "normalized_diagonal.h"
 #include <limits>
 #include "ldlt_indexed_schur.h"
 #include <algorithm>
@@ -149,10 +150,45 @@ static void check_normalized(int m,int k,int origin) {
     }
 }
 
+static void check_normalized_diagonals() {
+    // Includes saddle blocks, diagonal blocks, both definite signs, repeated
+    // eigenvalues, and very different absolute scales.
+    for (const auto& base : {std::array<double,4>{0,1,1,0},
+                             std::array<double,4>{3,1,1,-2},
+                             std::array<double,4>{-3,1,1,-2},
+                             std::array<double,4>{3,1,1,2},
+                             std::array<double,4>{2,0,0,-3},
+                             std::array<double,4>{2,0,0,2}}) {
+        for (double scale : {1e-150,1.0,1e150}) {
+            auto d=base;
+            for (double& x:d) { x*=scale; }
+            mf::dense::NormalizedDiagonal out;
+            if (!mf::dense::normalized_diagonal(2,d,out)) {
+                throw std::runtime_error("Normalized 2x2 diagonal rejected");
+            }
+            for (int r=0;r<2;++r) {
+                for (int c=0;c<2;++c) {
+                    double reconstructed=0.0, identity=0.0;
+                    for (int p=0;p<2;++p) {
+                        reconstructed+=(out.b[2*r+p]/std::sqrt(scale))*out.signs[p]*
+                                       (out.b[2*c+p]/std::sqrt(scale));
+                        identity+=out.inv[2*r+p]*out.b[2*p+c];
+                    }
+                    if (std::abs(reconstructed-base[2*r+c])>1e-12 ||
+                        std::abs(identity-(r==c?1.0:0.0))>1e-12) {
+                        throw std::runtime_error("Normalized 2x2 diagonal reconstruction mismatch");
+                    }
+                }
+            }
+        }
+    }
+}
+
 int main() {
     try {
+        check_normalized_diagonals();
         for (int m : {4,9,65,129,513}) {
-            for (int k : {1,4,8,33}) {
+            for (int k : {1,4,8,33,65,129}) {
                 if (k<=m) { check_normalized(m,k,0); check_normalized(m,k,7); }
             }
         }
