@@ -12,6 +12,7 @@
 #include "pivot_factor.h"
 #include "memory.h"
 #include "dense.h"
+#include "dense_panel.h"
 #include "ldlt_schur.h"
 #include "ldlt_indexed_schur.h"
 #include "ldlt_extend_add.h"
@@ -901,6 +902,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         bool batch_diagonal_stale = false;
         std::vector<double> scaled_panel, shared_scratch;
         std::vector<const double*> shared_columns;
+        std::vector<double> trial_csc, trial_inverse, trial_d;
+        std::vector<double*> trial_columns;
         auto flush = [&] {
             if (panel.rank == 0) { return; }
             const auto t = profile ? Clock::now() : Clock::time_point{};
@@ -995,6 +998,133 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 [&](int id, int local) { return id < front.rows[local]; });
             const auto eligible_count = static_cast<std::size_t>(eligible_end - active.begin());
             if (eligible_count == 0) { break; }
+
+            // Try a normalized positive scalar LDLT panel in private CSC
+            // storage, using the same leading-block and rectangular kernels
+            // as LLT. Commit only after full-column threshold validation.
+            if (factor.signed_batch_panels && factor.fast_pivoting &&
+                panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5 &&
+                active.back()-active.front()+1 == static_cast<int>(active.size())) {
+                const auto started_trial = profile ? Clock::now() : Clock::time_point{};
+                const int m = static_cast<int>(active.size());
+                const int k = std::min({static_cast<int>(eligible_count),
+                    factor.signed_batch_width, factor.block_size-1});
+                if (k >= 4) {
+                    trial_csc.resize(static_cast<std::size_t>(m)*k);
+                    trial_columns.resize(k);
+                    trial_inverse.resize(k);
+                    trial_d.resize(k);
+                    for (int j=0; j<k; ++j) {
+                        trial_columns[j]=trial_csc.data()+static_cast<std::size_t>(j)*m;
+                    }
+                    for (int r=0; r<m; ++r) {
+                        for (int j=0; j<k && j<=r; ++j) {
+                            trial_columns[j][r-j]=at(active[r],active[j]);
+                        }
+                    }
+                    double minimum;
+                    bool valid=dense::factor_pivot_block(k,trial_columns.data(),
+                        trial_inverse.data(),minimum)==-1;
+                    if (valid) {
+                        dense::solve_panel(m,k,trial_columns.data(),trial_inverse.data());
+                        // C(:,j)*C(j,j) is the current pivot column;
+                        // D_j=C(j,j)^2. Validate every active row.
+                        for (int j=0; j<k && valid; ++j) {
+                            const double root=trial_columns[j][0];
+                            const double d=root*root;
+                            trial_d[j]=d;
+                            double maximum=d;
+                            valid=std::isfinite(d) && d>factor.rank_tolerance;
+                            for (int r=j+1; r<m && valid; ++r) {
+                                const double c=trial_columns[j][r-j];
+                                const double coupling=c*root;
+                                const double multiplier=c/root;
+                                valid=std::isfinite(coupling) && std::isfinite(multiplier);
+                                maximum=std::max(maximum,std::abs(coupling));
+                            }
+                            valid=valid && d>=factor.pivot_tolerance*maximum;
+                        }
+                    }
+                    if (valid) {
+                        // Store unit-lower LDLT factors with shared dense row suffixes.
+                        int first_shared=-1;
+                        std::size_t shared_begin=0;
+                        for (int j=0; j<k; ++j) {
+                            PackedSymmetricPivot block;
+                            block.size=1;
+                            block.rows[0]=front.rows[active[j]];
+                            block.diagonal[0]=trial_d[j];
+                            block.lower_begin=recorded_rows.size();
+                            block.value_begin=recorded_values.size();
+                            const double root=trial_columns[j][0];
+                            for (int r=j+1; r<m; ++r) {
+                                const double l=trial_columns[j][r-j]/root;
+                                if (l!=0.0) {
+                                    if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
+                                    recorded_values.push_back(l);
+                                }
+                            }
+                            block.lower_count=recorded_values.size()-block.value_begin;
+                            if (serial && block.lower_count==static_cast<std::size_t>(m-j-1)) {
+                                if (first_shared==-1) {
+                                    first_shared=j+1;
+                                    shared_begin=recorded_rows.size();
+                                    for (int r=j+1;r<m;++r) { recorded_rows.push_back(front.rows[active[r]]); }
+                                }
+                                block.lower_begin=shared_begin+static_cast<std::size_t>(j+1-first_shared);
+                            } else if (serial) {
+                                for (int r=j+1;r<m;++r) {
+                                    if (trial_columns[j][r-j]/root!=0.0) {
+                                        recorded_rows.push_back(front.rows[active[r]]);
+                                    }
+                                }
+                            }
+                            owner_records.blocks.push_back(block);
+                            ++fast_pivots[owner];
+                        }
+                        // C21 is already normalized: no L/R materialization.
+                        shared_columns.resize(k);
+                        for (int j=0;j<k;++j) { shared_columns[j]=trial_columns[j]+k-j; }
+                        const int first=active.front()+k;
+                        const int count=m-k;
+                        if (profile) {
+                            panel_build_s[owner]+=std::chrono::duration<double>(Clock::now()-started_trial).count();
+                        }
+                        const auto schur_started=profile ? Clock::now() : Clock::time_point{};
+                        if (count>0) {
+                            if (count>=512 && k>=8) {
+                                dense::rank_k_subtract_packed6(count,k,shared_columns.data(),
+                                    values,front.origin+first,shared_scratch);
+                            } else {
+                                dense::rank_k_subtract(count,k,shared_columns.data(),
+                                    values,front.origin+first);
+                            }
+                            for (int r=0;r<count;++r) {
+                                const double* row=&at(first+r,first);
+                                for (int c=0;c<=r;++c) {
+                                    if (!std::isfinite(row[c])) {
+                                        throw std::runtime_error("Nonfinite speculative LDLT Schur update");
+                                    }
+                                }
+                            }
+                        }
+                        if (profile) {
+                            schur_s[owner]+=std::chrono::duration<double>(Clock::now()-schur_started).count();
+                        }
+                        ++panels[owner];
+                        active.erase(active.begin(),active.begin()+k);
+                        if (factor.cached_pivot_rows) {
+                            cached_ids.fill(-1);
+                            std::fill(cache_slot.begin(),cache_slot.end(),-1);
+                            for (int r:active) { diagonal[r]=at(r,r); }
+                        }
+                        continue;
+                    }
+                    if (profile) {
+                        panel_build_s[owner]+=std::chrono::duration<double>(Clock::now()-started_trial).count();
+                    }
+                }
+            }
 
             // Experimental signed 1x1 supernode panel. The first k eligible
             // candidates are processed in a single narrow, row-major work
