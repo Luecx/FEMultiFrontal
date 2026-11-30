@@ -116,38 +116,18 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
     }
     const int n          = matrix.n;
     const int block_size = update_block_size;
-    std::vector<int> front_first(n, -1);
-    std::vector<int> front_width(n, 0);
-    update_block_size_used = block_size;
-    assembled_fronts      = 0;
-    merged_pivots         = 0;
-
-    // Exact chain groups cross no branch and add no fill: each parent has
-    // exactly its only child's trailing pattern. The fixed cap changes neither
-    // with requested workers nor with a runtime-reduced OpenMP team.
-    for (int first = 0; first < n; ++first) {
-        if (front_first[first] != -1) { continue; }
-        int head  = first;
-        int width = 1;
-        front_first[head] = first;
-        while (width < block_size) {
-            const int parent = symbolic.parent[head];
-            if (parent == -1 || symbolic.reuse_child[parent] != head) { break; }
-            head = parent;
-            front_first[head] = first;
-            ++width;
-        }
-        front_width[head] = width;
-        ++assembled_fronts;
-        merged_pivots += width - 1;
-    }
+    const auto front_groups=engine::group_fronts(symbolic,block_size,false);
+    const auto& front_first=front_groups.first;
+    const auto& front_width=front_groups.width;
+    update_block_size_used=block_size;
+    assembled_fronts=front_groups.count;
+    merged_pivots=front_groups.merged;
     finish_phase(Other);
 
     // Prepare persistent factors and transient dense contribution ownership
     value.resize(symbolic.row.size());
     huge_page_hints_accepted = prefer_huge_pages && memory::advise_huge_pages(value.data(), value.size() * sizeof(double));
-    std::vector<memory::Values> contributions(n);
-    std::vector<int> origin(n, 0);
+    std::vector<engine::PackedContribution> contributions(n);
     std::vector<memory::Indices> worker_position(Parallel ? threads : 1);
     std::size_t live_bytes = 0;
     std::atomic<std::size_t> parallel_live{0};
@@ -230,7 +210,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
                     target[position[matrix.row[p]] - local] = matrix.value[p];
                 }
             }
-            auto& update = contributions[pivot];
+            auto& buffer=contributions[pivot];
+            auto& update=buffer.values;
             const int  only_child = symbolic.reuse_child[first];
             const bool inherit    = only_child != -1;
             finish_phase(Assembly);
@@ -238,18 +219,18 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
             // Reuse a matching child's packed storage instead of copying its trailing matrix.
             // Eliminated leading rows stay allocated; origin exposes the remaining subtriangle.
             if (inherit) {
-                const int child_origin = origin[only_child];
-                update = std::move(contributions[only_child]);
+                const int child_origin = contributions[only_child].origin;
+                buffer = std::move(contributions[only_child]);
                 finish_phase(Memory);
                 for (int i = 0; i < size; ++i) {
                     const std::size_t r = static_cast<std::size_t>(child_origin + i);
                     column[i] += update[r * (r + 1) / 2 + child_origin];
                 }
-                origin[pivot] = child_origin + 1;
+                buffer.origin = child_origin + 1;
                 ++task_inherited;
                 finish_phase(Assembly);
             } else {
-                update.assign(static_cast<std::size_t>(updates) * (updates + 1) / 2, 0.0);
+                buffer.reset(updates);
                 allocate_bytes(update.size() * sizeof(double));
                 if (prefer_huge_pages && memory::advise_huge_pages(update.data(), update.size() * sizeof(double))) {
                     ++task_huge_hints;
@@ -295,8 +276,8 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
                     }
                 }
                 if (use_spans) { child_run_ends.push_back(child_size); }
-                const auto& source = contributions[child];
-                const int child_origin = origin[child];
+                const auto& source = contributions[child].values;
+                const int child_origin = contributions[child].origin;
                 // The child's first update index is this parent pivot. Split
                 // its column from the trailing triangle, removing an inner
                 // branch. Different child rows own disjoint target rows.
@@ -349,14 +330,14 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
 
                 // Child storage has no further consumers after its parent assembles it
                 release_bytes(source.size() * sizeof(double));
-                memory::Values().swap(contributions[child]);
+                contributions[child].release();
                 finish_phase(Memory);
             }
             finish_phase(Other);
 
             // Read the group's contribution columns together. Row-wise tiles
             // turn repeated strided gathers into contiguous lower-triangle reads.
-            dense::add_packed_panel(size, width, panel_columns.data(), update.data(), origin[pivot]);
+            dense::add_packed_panel(size, width, panel_columns.data(), update.data(), buffer.origin);
             finish_phase(Assembly);
 
             // Factor only the dense leading block, then solve its rectangular
@@ -372,7 +353,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
             dense::solve_panel(size,width,panel_columns.data(),inverse);
             finish_phase(PivotCorrection);
             task_inherited += width - 1;
-            origin[pivot] += width - 1;
+            buffer.origin += width - 1;
 
             // A whole group exports one fully updated Schur complement. Groups
             // end exactly at a batch limit or an index-set/branch boundary, so
@@ -384,14 +365,14 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
             }
             if (schur_kernel == SchurKernel::Packed && trailing >= 512 && width >= 8) {
                 dense::rank_k_subtract_packed6(trailing, width, update_columns.data(),
-                                              update.data(), origin[pivot], schur_scratch);
+                                              update.data(), buffer.origin, schur_scratch);
             } else {
-                dense::rank_k_subtract(trailing, width, update_columns.data(),update.data(),origin[pivot]);
+                dense::rank_k_subtract(trailing, width, update_columns.data(),update.data(),buffer.origin);
             }
             finish_phase(SchurUpdate);
             if (symbolic.parent[pivot] == -1) {
                 release_bytes(update.size() * sizeof(double));
-                memory::Values().swap(update);
+                buffer.release();
                 finish_phase(Memory);
             }
             finish_phase(Other);
