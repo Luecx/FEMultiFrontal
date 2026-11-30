@@ -10,6 +10,8 @@
 
 #include "symbolic.h"
 #include "memory.h"
+#include "factor_options.h"
+#include "pivot_factor.h"
 
 #include <array>
 
@@ -28,7 +30,7 @@ namespace mf {
  * Group width follows update_block_size. Repeated factorization reuses factor
  * capacity, not numerical results. Scalar CSC storage and solve APIs are kept.
  */
-struct Factor {
+struct CholeskyFactor {
     // PivotCorrection measures panel TRSM; Elimination measures leading POTRF.
     // Nonoverlapping numerical timing categories; disabled specializations of the inner
     // algorithm compile out all clock reads rather than timing empty scopes.
@@ -70,6 +72,8 @@ struct Factor {
     std::size_t assembled_fronts = 0;
     std::size_t merged_pivots    = 0;
 
+    int supernode_size=0; // 0 follows update_block_size.
+
     // Assemble exact pivot panels in tree order and preserve scalar CSC factors
     void factorize(const Matrix& matrix, const Symbolic& symbolic);
 
@@ -83,6 +87,36 @@ private:
     // Instantiate the panel algorithm with or without phase clock reads
     template<bool Profile, bool Parallel>
     void factorize_impl(const Matrix& matrix, const Symbolic& symbolic);
+};
+
+// Unified public factor interface. The old specialized types remain
+// available internally for benchmark diagnostics and existing clients.
+class Factor : public CholeskyFactor {
+public:
+    using CholeskyFactor::factorize;
+    using CholeskyFactor::solve;
+
+    // Input and symbolic plan must outlive solve. Symmetric lower CSC is
+    // expanded only for pivoted modes; the wrapper owns that expansion.
+    void factorize(const Matrix& matrix,const Symbolic& symbolic,const FactorOptions& options);
+    void factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,const FactorOptions& options);
+    std::vector<double> solve(const std::vector<double>& rhs) const;
+    FactorStatistics statistics() const;
+
+private:
+    // The pivot backend retains a pointer to its input, so copying/moving
+    // the wrapper would invalidate pointers into owned conversion storage.
+    Factorization mode_=Factorization::LLT;
+    const Symbolic* plan_=nullptr;
+    GeneralMatrix expanded_;
+    Matrix lower_;
+    PivotFactor pivot_;
+public:
+    Factor()=default;
+    Factor(const Factor&)=delete;
+    Factor& operator=(const Factor&)=delete;
+    Factor(Factor&&)=delete;
+    Factor& operator=(Factor&&)=delete;
 };
 
 } // namespace mf
