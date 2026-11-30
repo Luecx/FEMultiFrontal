@@ -53,3 +53,15 @@ Use --sort flops to retain original ranking. --numeric-top selects winners by
 chosen score, plus nd, and randomizes order of individual numeric runs per round.
 Full numerical work may differ through pivot delays, rank deficiency, panel
 flushes, and cache effects. No default changes.
+
+## Algorithm experiments
+
+`python3 benchmarks/ordering_lab.py /tmp/haken.mtx --algorithms --sort flops`
+compares leaf32, halo-aware fine-level separator selection (two weights),
+lookahead over two or three levels, weighted minimum-fill leaves, combined
+halo/minfill, and two-level multiway flattening. All are native. Lookahead
+scores sampled descendant separators but does not cache or force them in
+subsequent recursion. Multiway is a hierarchical four-domain construction,
+not a simultaneous k-way partitioner. Minimum-fill ignores halo-halo edges.
+The halo score is a heuristic; it is not exact elimination work. The baseline
+and existing methods remain unchanged.

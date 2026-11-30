@@ -78,7 +78,9 @@ struct OrderingOptions {
     int passes=kRefinePasses, stall=kStallMoves, coarse=kCoarsenTo;
     std::uint64_t seed=0;
     bool normalized_matching=false, balanced_score=false, weighted_leaf=false;
-    bool separator_degree=false;
+    bool separator_degree=false, minimum_fill=false, multiway=false;
+    int lookahead=0, halo_trials=0;
+    double halo_weight=1.0;
 };
 OrderingOptions options_for(const std::string& name) {
     OrderingOptions o;
@@ -102,6 +104,19 @@ OrderingOptions options_for(const std::string& name) {
                 throw std::runtime_error("Invalid leaf combination: "+name);
             }
         }
+    }
+    else if (name=="nd-halo" || name=="nd-halo-strong" || name=="nd-lookahead2" ||
+             name=="nd-lookahead3" || name=="nd-minfill" || name=="nd-halo-minfill" ||
+             name=="nd-multiway") {
+        o.leaf=32;
+        if (name=="nd-halo" || name=="nd-halo-strong" || name=="nd-halo-minfill") {
+            o.halo_trials=4; o.halo_weight=name=="nd-halo-strong"?4.0:1.0;
+        }
+        if (name=="nd-lookahead2" || name=="nd-lookahead3") {
+            o.halo_trials=3; o.lookahead=name=="nd-lookahead3"?2:1;
+        }
+        o.minimum_fill=name=="nd-minfill" || name=="nd-halo-minfill";
+        o.multiway=name=="nd-multiway";
     }
     else if (name=="nd-search") { o.tries=24; o.intermediate=6; o.passes=16; o.stall=800; }
     else if (name=="nd-balanced") { o.max_part=0.53; o.balanced_score=true; }
@@ -272,6 +287,9 @@ struct NestedDissection {
         const std::function<std::vector<signed char>(const Graph&)>& coarsest
     ) const;
 
+    double separator_cost(const Graph& g,const std::vector<int>& ids,
+                          const std::vector<signed char>& where,int depth,
+                          std::uint64_t seed) const;
     // Split a labeled graph into the induced subgraphs of labels 0..count-1
     void split(const Graph&                   g,
                const std::vector<int>&        ids,
@@ -359,6 +377,18 @@ void NestedDissection::dissect(const Graph& g, const std::vector<int>& ids, int 
     const std::uint64_t seed = mix(static_cast<std::uint64_t>(first) * 0x100000001b3ULL + n);
     std::vector<signed char> where = separate(g, mix(seed ^ options.seed));
 
+    // Compare independent fine-level separators using actual external halo
+    // IDs from the original compressed graph. Lookahead evaluates descendants
+    // with the same proxy; it does not pretend to be exact symbolic fill.
+    if (options.halo_trials && n>=2*options.leaf) {
+        double best=separator_cost(g,ids,where,options.lookahead,seed);
+        for (int t=1;t<options.halo_trials;++t) {
+            auto candidate=separate(g,mix(seed+static_cast<std::uint64_t>(t)));
+            double score=separator_cost(g,ids,candidate,options.lookahead,seed);
+            if (score<best) { best=score; where=std::move(candidate); }
+        }
+    }
+
     // Collect the separator and count both parts
     std::vector<int>   separator;
     std::array<int, 2> count{};
@@ -377,6 +407,48 @@ void NestedDissection::dissect(const Graph& g, const std::vector<int>& ids, int 
     std::vector<Graph>            parts;
     std::vector<std::vector<int>> part_ids;
     split(g, ids, label, 2, parts, part_ids);
+    // Two-level separator flattening: form up to four independent domains
+    // by splitting the two children before placing any separator. Their
+    // separators and the original separator form one final separator block.
+    if (options.multiway && n>=4*options.leaf && parts[0].size() && parts[1].size()) {
+        std::vector<Graph> subgraphs;
+        std::vector<std::vector<int>> subids;
+        std::vector<int> lower_separator;
+        for (int side=0;side<2;++side) {
+            const auto& h=parts[side];
+            if (h.size()<=options.leaf) {
+                subgraphs.push_back(h); subids.push_back(part_ids[side]); continue;
+            }
+            auto w=separate(h,mix(seed+side+1));
+            std::vector<int> labels(h.size());
+            int nonsep=0;
+            for (int j=0;j<h.size();++j) {
+                labels[j]=w[j]==2?-1:w[j]; nonsep+=w[j]!=2;
+            }
+            if (!nonsep || nonsep==h.size()) {
+                subgraphs.push_back(h); subids.push_back(part_ids[side]); continue;
+            }
+            std::vector<Graph> q;
+            std::vector<std::vector<int>> qi;
+            split(h,part_ids[side],labels,2,q,qi);
+            for (int j=0;j<h.size();++j) {
+                if (w[j]==2) { lower_separator.push_back(part_ids[side][j]); }
+            }
+            for (int j=0;j<2;++j) {
+                if (q[j].size()) { subgraphs.push_back(std::move(q[j])); subids.push_back(std::move(qi[j])); }
+            }
+        }
+        int pos=first;
+        for (std::size_t j=0;j<subgraphs.size();++j) {
+            dissect(subgraphs[j],subids[j],pos); pos+=subgraphs[j].size();
+        }
+        // Keep ancestor separator last; the two lower separators are
+        // independent and retain their original side order.
+        std::copy(lower_separator.begin(),lower_separator.end(),order.begin()+pos);
+        pos+=static_cast<int>(lower_separator.size());
+        std::copy(separator.begin(),separator.end(),order.begin()+pos);
+        return;
+    }
     const int left  = parts[0].size();
     const int right = parts[1].size();
     if (options.separator_degree) {
@@ -876,6 +948,65 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
  * @param parts Receives the induced subgraphs.
  * @param part_ids Receives the global identifiers of every subgraph.
  */
+double NestedDissection::separator_cost(const Graph& g,const std::vector<int>& ids,
+    const std::vector<signed char>& where,int depth,std::uint64_t seed) const {
+    // All vectors are local to the call (safe for independent OpenMP tasks).
+    // Sorted global-ID lists avoid allocating a full-graph marker per trial.
+    std::array<std::vector<int>,3> members, boundary;
+    std::vector<int> inside(ids);
+    std::sort(inside.begin(),inside.end());
+    std::array<double,3> weight{};
+    for (int v=0;v<g.size();++v) {
+        const int side=where[v];
+        members[side].push_back(ids[v]); weight[side]+=g.vertex_weight[v];
+    }
+    if (!weight[0] || !weight[1]) { return 1e100; }
+    for (int v=0;v<g.size();++v) {
+        int side=where[v], id=ids[v];
+        for (int e=graph.ptr[id];e<graph.ptr[id+1];++e) {
+            int u=graph.adj[e];
+            if (!std::binary_search(inside.begin(),inside.end(),u)) {
+                boundary[side].push_back(u);
+            }
+        }
+        if (side<2) {
+            for (int e=g.ptr[v];e<g.ptr[v+1];++e) {
+                int u=g.adj[e];
+                if (where[u]==2) { boundary[side].push_back(ids[u]); }
+            }
+        }
+    }
+    std::array<double,3> halo{};
+    for (int side=0;side<3;++side) {
+        auto& b=boundary[side];
+        std::sort(b.begin(),b.end()); b.erase(std::unique(b.begin(),b.end()),b.end());
+        for (int u:b) { halo[side]+=graph.vertex_weight[u]; }
+    }
+    // Separator cubic work plus halo coupling. Terminal child costs use
+    // weighted boundary size squared and a scale proportional to cube root
+    // of subdomain size (heuristic, no assumed geometric coordinates).
+    const double S=weight[2], H=halo[2];
+    double score=S*(S*S/3.0+options.halo_weight*H*(S+H));
+    auto terminal=[&](int side) {
+        return options.halo_weight*halo[side]*halo[side]*std::cbrt(weight[side]);
+    };
+    if (depth<=0 || g.size()<4*options.leaf) {
+        return score+terminal(0)+terminal(1);
+    }
+    std::vector<int> labels(g.size());
+    for (int v=0;v<g.size();++v) { labels[v]=where[v]==2?-1:where[v]; }
+    std::vector<Graph> parts;
+    std::vector<std::vector<int>> part_ids;
+    split(g,ids,labels,2,parts,part_ids);
+    for (int side=0;side<2;++side) {
+        if (parts[side].size()<=options.leaf) { score+=terminal(side); continue; }
+        auto w=separate(parts[side],mix(seed+side+1));
+        const double child=separator_cost(parts[side],part_ids[side],w,depth-1,mix(seed+side+1));
+        score+=child>=1e99?terminal(side):child;
+    }
+    return score;
+}
+
 void NestedDissection::split(const Graph&                   g,
                              const std::vector<int>&        ids,
                              const std::vector<int>&        label,
@@ -992,6 +1123,32 @@ void NestedDissection::order_leaf(const std::vector<int>& ids, int first) {
     for (int step = 0; step < size; ++step) {
         int best = -1;
         auto score=[&](int i) -> double {
+            if (options.minimum_fill) {
+                // Weighted missing edges among live neighbors. Halo-halo
+                // edges are excluded: leaf elimination never selects them.
+                const auto* row=rows.data()+static_cast<std::size_t>(i)*words;
+                double fill=0;
+                for (int w=0;w<words && w*64<size;++w) {
+                    for (auto bits=row[w]&alive[w];bits;bits&=bits-1) {
+                        const int u=w*64+std::countr_zero(bits);
+                        if (u>=size) { break; }
+                        const auto* other=rows.data()+static_cast<std::size_t>(u)*words;
+                        for (int z=w;z<words;++z) {
+                            auto missing=row[z]&alive[z]&~other[z];
+                            if (z==w) {
+                                const int shift=u%64;
+                                missing &= shift==63?0ULL:(~0ULL<<(shift+1));
+                            }
+                            for (;missing;missing&=missing-1) {
+                                const int v=z*64+std::countr_zero(missing);
+                                fill+=static_cast<double>(weight[u])*weight[v];
+                            }
+                        }
+                    }
+                }
+                // Degree tie break bounded below one unit of integer fill.
+                return fill+static_cast<double>(degree[i])/(1.0+degree[i]);
+            }
             if (!options.weighted_leaf) { return degree[i]; }
             // Estimated scalar work for eliminating this entire compressed
             // vertex; accounts for its own remaining internal members.

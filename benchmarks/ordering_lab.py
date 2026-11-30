@@ -33,6 +33,7 @@ def main():
     p.add_argument("--threads", type=int, default=1)
     p.add_argument("--methods", nargs="+")
     p.add_argument("--leaf-sweep", action="store_true")
+    p.add_argument("--algorithms", action="store_true", help="second-generation algorithm sweep")
     p.add_argument("--combine", action="store_true",
                    help="also test exact/normalized combinations on selected leaves")
     p.add_argument("--sort", choices=["model", "flops"], default="model")
@@ -66,12 +67,15 @@ def main():
                 else:
                     fields.update(pairs)
             return fields, trials
-        methods = a.methods if a.methods is not None else ([] if a.leaf_sweep or a.combine else METHODS)
+        methods = a.methods if a.methods is not None else ([] if a.leaf_sweep or a.combine or a.algorithms else METHODS)
         if a.leaf_sweep:
             methods += ["nd-leaf"+str(n) for n in LEAVES if n!=120]
         if a.combine:
             methods += [f"nd-leaf{n}-{mode}" for n in (16,32,48,64,96)
                         for mode in ("exact","normalized","exact-normalized")]
+        if a.algorithms:
+            methods += ["nd-leaf32","nd-halo","nd-halo-strong","nd-lookahead2",
+                        "nd-lookahead3","nd-minfill","nd-halo-minfill","nd-multiway"]
         results = []
         for method in dict.fromkeys(["nd"] + methods):
             f, _ = run(method)
