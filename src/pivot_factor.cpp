@@ -11,6 +11,8 @@
 #include "pivot_factor.h"
 #include "blocked_ldlt.h"
 #include "dense_pivot.h"
+#include "dense.h"
+#include "normalized_diagonal.h"
 
 #include <algorithm>
 #include <atomic>
@@ -709,6 +711,30 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
     // avoiding per-pivot vector allocations and reducing scalar-pivot storage.
     if (!packed_blocks.empty()) {
         for (const auto& block : packed_blocks) {
+            if (block.normalized) {
+                if (block.size==1) {
+                    const double root=std::sqrt(std::abs(block.diagonal[0]));
+                    dense::forward_column(block.rows[0],static_cast<int>(block.lower_count),
+                        packed_lower_rows.data()+block.lower_begin,
+                        packed_lower_values.data()+block.value_begin,root,y.data());
+                } else {
+                    dense::NormalizedDiagonal d;
+                    if (!dense::normalized_diagonal(2,block.diagonal,d)) {
+                        throw std::runtime_error("Invalid normalized pivot block");
+                    }
+                    const double u=y[block.rows[0]],v=y[block.rows[1]];
+                    const double a=d.inv[0]*u+d.inv[1]*v;
+                    const double b=d.inv[2]*u+d.inv[3]*v;
+                    y[block.rows[0]]=a;
+                    y[block.rows[1]]=b;
+                    for (std::size_t p=0;p<block.lower_count;++p) {
+                        const auto i=block.value_begin+2*p;
+                        y[packed_lower_rows[block.lower_begin+p]]-=
+                            packed_lower_values[i]*a+packed_lower_values[i+1]*b;
+                    }
+                }
+                continue;
+            }
             const double a = y[block.rows[0]];
             if (block.size == 1) {
                 for (std::size_t p = 0; p < block.lower_count; ++p) {
@@ -742,6 +768,31 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
             const auto& block = *item;
             double a = y[block.rows[0]];
             double b = block.size == 2 ? y[block.rows[1]] : 0.0;
+            if (block.normalized) {
+                if (block.size==1) {
+                    const double root=std::sqrt(std::abs(block.diagonal[0]));
+                    const double signed_rhs=block.diagonal[0]>0.0 ? a : -a;
+                    x[block.rows[0]]=dense::backward_column(static_cast<int>(block.lower_count),
+                        packed_lower_rows.data()+block.lower_begin,
+                        packed_lower_values.data()+block.value_begin,root,signed_rhs,x.data());
+                } else {
+                    dense::NormalizedDiagonal d;
+                    if (!dense::normalized_diagonal(2,block.diagonal,d)) {
+                        throw std::runtime_error("Invalid normalized pivot block");
+                    }
+                    a*=d.signs[0];
+                    b*=d.signs[1];
+                    for (std::size_t p=0;p<block.lower_count;++p) {
+                        const auto i=block.value_begin+2*p;
+                        const double tail=x[packed_lower_rows[block.lower_begin+p]];
+                        a-=packed_lower_values[i]*tail;
+                        b-=packed_lower_values[i+1]*tail;
+                    }
+                    x[block.rows[0]]=d.inv[0]*a+d.inv[2]*b;
+                    x[block.rows[1]]=d.inv[1]*a+d.inv[3]*b;
+                }
+                continue;
+            }
             if (block.size == 1) {
                 a /= block.diagonal[0];
                 for (std::size_t p = 0; p < block.lower_count; ++p) {
