@@ -43,6 +43,8 @@ struct PivotBlock {
  * Dense columns in one panel can reference overlapping suffixes of a single
  * row list, while their multiplier values occupy separate ranges.
  * Scalar pivots store one coefficient per row; 2x2 pivots store two.
+ * When normalized is true, these coefficients are W=L B, where D=B J B^T.
+ * diagonal always retains the original D block for inertia and diagnostics.
  * This avoids per-pivot heap allocations in the blocked LDLT path.
  */
 struct PackedSymmetricPivot {
@@ -52,6 +54,7 @@ struct PackedSymmetricPivot {
     std::size_t lower_begin = 0;
     std::size_t value_begin = 0;
     std::size_t lower_count = 0;
+    bool normalized = false;
 };
 
 /**
@@ -89,6 +92,7 @@ struct PivotFactor {
     bool pivot_major_cache_refresh = true; // Rank-major SIMD rebuild of the lookahead cache.
     bool simd_cache_apply = true; // AVX2 contiguous-run updates for retained candidate rows.
     bool segmented_extend_add = true; // Contiguous-run child-to-parent packed assembly.
+    bool normalized_storage = true; // Persist W instead of L for packed symmetric pivots.
     bool normalized_panels = true; // Shared signed CSC panel; disable for legacy ablations.
     std::size_t normalized_panel_pivots = 0;
     bool signed_batch_panels = true; // Stable signed 1x1 LDLT batch with exact threshold checks.
