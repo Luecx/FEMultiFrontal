@@ -108,44 +108,77 @@ void extract_packed_panel(int size,int width,double* const* columns,const double
  * only leading-block entries, and publishes reciprocal diagonals for TRSM.
  * No pivot replacement or diagonal shift is introduced on an SPD failure.
  */
-static int factor_pivot_block_base(int width, double* const* columns, double* inverse, double& minimum) {
-    // Factor the small dense leading block without touching the suffix yet
-    minimum = std::numeric_limits<double>::infinity();
-    for (int j = 0; j < width; ++j) {
-        double diagonal = columns[j][0];
-        for (int p = 0; p < j; ++p) {
-            const double value = columns[p][j-p];
-            diagonal -= value*value;
+// Signed rectangular solve: J multiplies the leading coefficients,
+// while inverse holds sign(D)/sqrt(abs(D)). Restore W after the solve.
+template<bool Signed>
+static void solve_normalized_suffix(int size,int width,double* const* columns,
+                                    const double* inverse,const double* signs) {
+    if constexpr (Signed) {
+        for (int j=0;j<width;++j) {
+            if (signs[j]<0.0) {
+                for (int r=j+1;r<width;++r) { columns[j][r-j]=-columns[j][r-j]; }
+            }
         }
-        if (!(diagonal > 0.0) || !std::isfinite(diagonal)) { return j; }
-        minimum = std::min(minimum,diagonal);
-        columns[j][0] = std::sqrt(diagonal);
-        inverse[j] = 1.0/columns[j][0];
-        for (int r = j+1; r < width; ++r) {
-            double value = columns[j][r-j];
-            for (int p = 0; p < j; ++p) { value -= columns[p][r-p]*columns[p][j-p]; }
-            columns[j][r-j] = value*inverse[j];
+    }
+    solve_panel(size,width,columns,inverse);
+    if constexpr (Signed) {
+        for (int j=0;j<width;++j) {
+            if (signs[j]<0.0) {
+                for (int r=j+1;r<width;++r) { columns[j][r-j]=-columns[j][r-j]; }
+            }
+        }
+    }
+}
+
+template<bool Signed>
+static inline double signed_coefficient(double x,const double* signs,int p) {
+    if constexpr (Signed) { return signs[p]*x; }
+    else { return x; }
+}
+
+template<bool Signed>
+static int factor_pivot_block_base(int width,double* const* columns,double* inverse,double& minimum,
+                                   double* diagonal_values,double* signs,double rank_tolerance) {
+    minimum=std::numeric_limits<double>::infinity();
+    for (int j=0;j<width;++j) {
+        double diagonal=columns[j][0];
+        for (int p=0;p<j;++p) {
+            const double x=columns[p][j-p];
+            diagonal-=signed_coefficient<Signed>(x,signs,p)*x;
+        }
+        if constexpr (Signed) {
+            if (!std::isfinite(diagonal) || !(std::abs(diagonal)>rank_tolerance)) { return j; }
+            diagonal_values[j]=diagonal;
+            signs[j]=diagonal>0.0 ? 1.0 : -1.0;
+            minimum=std::min(minimum,std::abs(diagonal));
+            columns[j][0]=std::sqrt(std::abs(diagonal));
+            inverse[j]=signs[j]/columns[j][0];
+        } else {
+            if (!(diagonal>0.0) || !std::isfinite(diagonal)) { return j; }
+            minimum=std::min(minimum,diagonal);
+            columns[j][0]=std::sqrt(diagonal);
+            inverse[j]=1.0/columns[j][0];
+        }
+        for (int r=j+1;r<width;++r) {
+            double value=columns[j][r-j];
+            for (int p=0;p<j;++p) {
+                value-=columns[p][r-p]*signed_coefficient<Signed>(columns[p][j-p],signs,p);
+            }
+            columns[j][r-j]=value*inverse[j];
+            if constexpr (Signed) {
+                if (!std::isfinite(columns[j][r-j])) { return j; }
+            }
         }
     }
     return -1;
 }
 
-/**
- * Factor the leading SPD block through small POTRF/TRSM panels and rank updates.
- *
- * A 32-column base case preserves the established small-front path. Larger
- * leading blocks use vectorized right-looking updates. When a multifrontal
- * worker team exists, disjoint trailing columns become tasks; the implicit
- * taskgroup completes before the next dependent diagonal panel starts. The
- * rectangular front suffix remains untouched and belongs to solve_panel.
- *
- * Return -1 on success, or the first nonpositive/nonfinite pivot relative to
- * the full leading block. Minimum contains tested Schur diagonal pivots.
- */
-int factor_pivot_block(int width, double* const* columns, double* inverse, double& minimum) {
+template<bool Signed>
+static int factor_pivot_block_impl(int width,double* const* columns,double* inverse,double& minimum,
+                                   double* diagonal_values,double* signs,double rank_tolerance) {
     // Small pivots need neither additional panels nor task scheduling
     constexpr int block_size = 32;
-    if (width <= block_size) { return factor_pivot_block_base(width, columns, inverse, minimum); }
+    if (width <= block_size) { return factor_pivot_block_base<Signed>(width,columns,inverse,minimum,diagonal_values,signs,rank_tolerance); }
     minimum = std::numeric_limits<double>::infinity();
     for (int first = 0; first < width; first += block_size) {
         const int count = std::min(block_size, width-first);
@@ -154,10 +187,11 @@ int factor_pivot_block(int width, double* const* columns, double* inverse, doubl
         // Factor the already updated diagonal panel, then solve its leading
         // rectangular rows. Previous panels have applied all their corrections.
         double panel_minimum;
-        const int bad = factor_pivot_block_base(count, columns+first, inverse+first, panel_minimum);
+        const int bad = factor_pivot_block_base<Signed>(count,columns+first,inverse+first,panel_minimum,
+            Signed ? diagonal_values+first : nullptr,Signed ? signs+first : nullptr,rank_tolerance);
         minimum = std::min(minimum, panel_minimum);
         if (bad != -1) { return first+bad; }
-        solve_panel(width-first, count, columns+first, inverse+first);
+        solve_normalized_suffix<Signed>(width-first,count,columns+first,inverse+first,Signed ? signs+first : nullptr);
 
         // Each output column owns a disjoint lower-triangle range. Pivot
         // columns and coefficients are immutable throughout this rank update.
@@ -169,7 +203,7 @@ int factor_pivot_block(int width, double* const* columns, double* inverse, doubl
                 for (int p = first; p < end; ++p) {
                     values = _mm256_fnmadd_pd(
                         _mm256_loadu_pd(columns[p]+r-p),
-                        _mm256_set1_pd(columns[p][c-p]),
+                        _mm256_set1_pd(signed_coefficient<Signed>(columns[p][c-p],signs,p)),
                         values
                     );
                 }
@@ -178,7 +212,7 @@ int factor_pivot_block(int width, double* const* columns, double* inverse, doubl
 #endif
             for (; r < width; ++r) {
                 double value = columns[c][r-c];
-                for (int p = first; p < end; ++p) { value -= columns[p][r-p]*columns[p][c-p]; }
+                for (int p = first; p < end; ++p) { value -= columns[p][r-p]*signed_coefficient<Signed>(columns[p][c-p],signs,p); }
                 columns[c][r-c] = value;
             }
         };
@@ -194,6 +228,10 @@ int factor_pivot_block(int width, double* const* columns, double* inverse, doubl
         for (int c = end; c < width; ++c) { update_column(c); }
     }
     return -1;
+}
+
+int factor_pivot_block(int width,double* const* columns,double* inverse,double& minimum) {
+    return factor_pivot_block_impl<false>(width,columns,inverse,minimum,nullptr,nullptr,0.0);
 }
 
 /**
@@ -280,37 +318,12 @@ void solve_panel(int size, int width, double* const* columns, const double* inve
 // then reuse the existing rectangular solve with signed coefficients.
 bool factor_normalized_panel(int size,int width,double* const* columns,double* inverse,
                              double* diagonal,double* signs,double rank_tolerance) {
-    for (int j=0;j<width;++j) {
-        double d=columns[j][0];
-        for (int p=0;p<j;++p) {
-            const double x=columns[p][j-p];
-            d-=(signs[p]*x)*x;
-        }
-        if (!std::isfinite(d) || !(std::abs(d)>rank_tolerance)) { return false; }
-        diagonal[j]=d;
-        signs[j]=d>0.0 ? 1.0 : -1.0;
-        columns[j][0]=std::sqrt(std::abs(d));
-        inverse[j]=signs[j]/columns[j][0];
-        for (int r=j+1;r<width;++r) {
-            double x=columns[j][r-j];
-            for (int p=0;p<j;++p) { x-=(signs[p]*columns[p][j-p])*columns[p][r-p]; }
-            columns[j][r-j]=x*inverse[j];
-            if (!std::isfinite(columns[j][r-j])) { return false; }
-        }
+    double minimum;
+    if (factor_pivot_block_impl<true>(width,columns,inverse,minimum,diagonal,signs,rank_tolerance)!=-1) {
+        return false;
     }
-    // TRSM reads leading coefficients but writes only the rectangular suffix.
-    // Apply J to those coefficients temporarily, then restore W.
-    for (int j=0;j<width;++j) {
-        if (signs[j]<0.0) {
-            for (int r=j+1;r<width;++r) { columns[j][r-j]=-columns[j][r-j]; }
-        }
-    }
-    solve_panel(size,width,columns,inverse);
-    for (int j=0;j<width;++j) {
-        if (signs[j]<0.0) {
-            for (int r=j+1;r<width;++r) { columns[j][r-j]=-columns[j][r-j]; }
-        }
-    }
+    solve_normalized_suffix<true>(size,width,columns,inverse,signs);
+    // Catch nonfinite rectangular entries before speculative commit.
     return true;
 }
 
