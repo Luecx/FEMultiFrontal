@@ -89,6 +89,8 @@ struct PivotFactor {
     bool pivot_major_cache_refresh = true; // Rank-major SIMD rebuild of the lookahead cache.
     bool simd_cache_apply = true; // AVX2 contiguous-run updates for retained candidate rows.
     bool segmented_extend_add = true; // Contiguous-run child-to-parent packed assembly.
+    bool normalized_panels = true; // Shared signed CSC panel; disable for legacy ablations.
+    std::size_t normalized_panel_pivots = 0;
     bool signed_batch_panels = true; // Stable signed 1x1 LDLT batch with exact threshold checks.
     bool signed_batch_skip_diagonal_cache = true; // Skip batch diagonal maintenance if a flush is mandatory.
     bool signed_batch_simd_rectangle = true; // AVX2/FMA rectangular batch workspace updates.

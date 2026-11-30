@@ -41,6 +41,7 @@ int main() {
     reference_settings.pivot_major_cache_refresh = false;
     reference_settings.simd_cache_apply = false;
     reference_settings.segmented_extend_add = false;
+    reference_settings.normalized_panels = false;
     reference_settings.signed_batch_panels = false;
     reference_settings.signed_batch_skip_diagonal_cache = false;
     reference_settings.signed_batch_simd_rectangle = false;
@@ -551,12 +552,37 @@ int main() {
                         }
                     }
                 }
+                // Independently exercise the new normalized path on the
+                // mixed-sign dense fixture, while preserving legacy ablations.
+                if (symmetric && !incompatible && name=="signed_batch_dense") {
+                    mf::PivotFactor normalized;
+                    normalized.kind=mf::PivotFactor::Kind::Symmetric;
+                    normalized.threads=threads;
+                    normalized.factorize(matrix,symbolic);
+                    const auto ax=matrix.multiply(normalized.solve(rhs));
+                    long double nr2=0.0L, nb2=0.0L;
+                    for (int i=0;i<n;++i) {
+                        const long double e=static_cast<long double>(ax[i])-rhs[i];
+                        nr2+=e*e;
+                        nb2+=static_cast<long double>(rhs[i])*rhs[i];
+                    }
+                    const double res=std::sqrt(nr2/std::max(nb2,1e-300L));
+                    if (normalized.normalized_panel_pivots==0 ||
+                        normalized.rank!=expected_rank ||
+                        normalized.positive_directions!=factor.positive_directions ||
+                        normalized.negative_directions!=factor.negative_directions ||
+                        !std::isfinite(res) || res>=1e-8) {
+                        std::cerr << "Normalized signed panel regression in " << name << '\n';
+                        pass=false;
+                    }
+                }
                 // Production settings, with only the deferred rectangular
                 // subpanel width changed. Cover singular, signed, delayed
                 // and 2x2 cases; compare independent original-system residuals.
                 if (symmetric && !incompatible) {
                     mf::PivotFactor incumbent;
                     incumbent.kind = mf::PivotFactor::Kind::Symmetric;
+                    incumbent.normalized_panels = false;
                     incumbent.signed_batch_subpanel = 1;
                     incumbent.threads = threads;
                     if (name == "delayed_across_supernode") { incumbent.supernode_size=32; }
@@ -566,6 +592,7 @@ int main() {
                         candidate.kind=incumbent.kind;
                         candidate.threads=threads;
                         candidate.supernode_size=incumbent.supernode_size;
+                        candidate.normalized_panels=false;
                         candidate.signed_batch_subpanel=subpanel;
                         candidate.factorize(matrix,symbolic);
                         const auto ax=matrix.multiply(candidate.solve(rhs));

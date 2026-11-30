@@ -11,6 +11,9 @@
 #include "dense.h"
 
 #include <algorithm>
+#include <atomic>
+#include <limits>
+#include <stdexcept>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -236,21 +239,41 @@ void rank_k_subtract_packed(
  * start at cache-line boundaries; A panels contain six scalars per rank step.
  * Both packing passes are included and reuse the caller's scratch allocation.
  */
-void rank_k_subtract_packed6(
+template<bool Checked>
+static void rank_k_subtract_packed6_impl(
     int                  n,
     int                  k,
     const double* const* columns,
     double*              packed,
     int                  origin,
-    std::vector<double>& scratch
+    std::vector<double>& scratch,
+    const double* signs
 ) {
+    auto fallback = [&] {
+        if constexpr (!Checked) {
+            rank_k_subtract(n,k,columns,packed,origin);
+        } else {
+            for (int r=0;r<n;++r) {
+                const auto row=static_cast<std::size_t>(origin+r);
+                double* target=packed+row*(row+1)/2+origin;
+                for (int c=0;c<=r;++c) {
+                    double value=target[c];
+                    for (int p=0;p<k;++p) {
+                        value-=(signs ? signs[p]*columns[p][r] : columns[p][r])*columns[p][c];
+                    }
+                    if (!std::isfinite(value)) { throw std::runtime_error("Nonfinite normalized Schur update"); }
+                    target[c]=value;
+                }
+            }
+        }
+    };
     // Preserve short calls and the portable implementation without panel construction
 #if !defined(__AVX2__) || !defined(__FMA__)
     (void)scratch;
-    rank_k_subtract(n, k, columns, packed, origin);
+    fallback();
 #else
     if (n < 64 || k <= 1) {
-        rank_k_subtract(n, k, columns, packed, origin);
+        fallback();
         return;
     }
 
@@ -270,7 +293,12 @@ void rank_k_subtract_packed6(
         const int base  = static_cast<int>(panel * 6);
         const int count = std::min(6, n - base);
         for (int p = 0; p < k; ++p) {
-            std::copy_n(columns[p] + base, count, a_data + panel * a_stride + p * 6);
+            double* target=a_data+panel*a_stride+p*6;
+            if constexpr (Checked) {
+                if (signs && signs[p]<0.0) {
+                    for (int r=0;r<count;++r) { target[r]=-columns[p][base+r]; }
+                } else { std::copy_n(columns[p]+base,count,target); }
+            } else { std::copy_n(columns[p]+base,count,target); }
         }
     }
     for (std::size_t panel = 0; panel < b_count; ++panel) {
@@ -288,6 +316,7 @@ void rank_k_subtract_packed6(
     }
 
     // Accumulate six packed output rows with twelve independent vector FMA chains
+    std::atomic<bool> invalid{false};
     auto update_rows = [&](int tile) {
         const int i = tile * 6;
         int j = 0;
@@ -338,6 +367,19 @@ void rank_k_subtract_packed6(
                     a += 6;
                     b += 8;
                 }
+                if constexpr (Checked) {
+                    const auto signbit=_mm256_set1_pd(-0.0);
+                    const auto limit=_mm256_set1_pd(std::numeric_limits<double>::max());
+                    auto finite=[&](__m256d x) {
+                        return _mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd(signbit,x),limit,_CMP_LE_OQ))==15;
+                    };
+                    if (!(finite(c00)&&finite(c01)&&finite(c10)&&finite(c11)&&
+                          finite(c20)&&finite(c21)&&finite(c30)&&finite(c31)&&
+                          finite(c40)&&finite(c41)&&finite(c50)&&finite(c51))) {
+                        invalid.store(true,std::memory_order_relaxed);
+                        return;
+                    }
+                }
                 _mm256_storeu_pd(target[0] + j + 0, c00);
                 _mm256_storeu_pd(target[0] + j + 4, c01);
                 _mm256_storeu_pd(target[1] + j + 0, c10);
@@ -359,8 +401,15 @@ void rank_k_subtract_packed6(
             double* target = packed + row * (row + 1) / 2 + origin;
             for (int c = j; c <= r; ++c) {
                 double value = target[c];
-                for (int p = 0; p < k; ++p) { value -= columns[p][r] * columns[p][c]; }
-                target[c] = value;
+                for (int p=0;p<k;++p) {
+                    double x=columns[p][r];
+                    if constexpr (Checked) { if (signs) { x*=signs[p]; } }
+                    value-=x*columns[p][c];
+                }
+                if constexpr (Checked) {
+                    if (!std::isfinite(value)) { invalid.store(true,std::memory_order_relaxed); return; }
+                }
+                target[c]=value;
             }
         }
     };
@@ -386,7 +435,17 @@ void rank_k_subtract_packed6(
         for (int tile = 0; tile < tiles; ++tile) { update_rows(tile); }
     }
 
+    if constexpr (Checked) {
+        if (invalid.load(std::memory_order_relaxed)) { throw std::runtime_error("Nonfinite normalized Schur update"); }
+    }
 #endif
+}
+
+void rank_k_subtract_packed6(int n,int k,const double* const* columns,double* packed,int origin,std::vector<double>& scratch) {
+    rank_k_subtract_packed6_impl<false>(n,k,columns,packed,origin,scratch,nullptr);
+}
+void rank_k_subtract_normalized(int n,int k,const double* const* columns,double* packed,int origin,std::vector<double>& scratch,const double* signs) {
+    rank_k_subtract_packed6_impl<true>(n,k,columns,packed,origin,scratch,signs);
 }
 
 } // namespace mf::dense

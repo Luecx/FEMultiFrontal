@@ -6,6 +6,9 @@
  * active-index holes, inherited packed origins, SIMD tails and OpenMP tasks.
  */
 #include "ldlt_schur.h"
+#include "dense.h"
+#include "dense_panel.h"
+#include <limits>
 #include "ldlt_indexed_schur.h"
 #include <algorithm>
 #include <cmath>
@@ -84,8 +87,75 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
     }
 }
 
+static void check_normalized(int m,int k,int origin) {
+    // Construct an exact signed factor with alternating positive/negative
+    // pivots, then assemble its leading columns plus a nonzero trailing S.
+    const int dim=m+origin+3;
+    std::vector<double> packed(static_cast<std::size_t>(dim)*(dim+1)/2,7.0);
+    std::vector<double> w(static_cast<std::size_t>(m)*k,0.0), signs(k);
+    std::vector<double> storage(static_cast<std::size_t>(m)*k), inverse(k), d(k), found(k), scratch;
+    std::vector<double*> cols(k);
+    std::vector<const double*> suffix(k);
+    for (int j=0;j<k;++j) {
+        signs[j]=(j%2) ? -1.0 : 1.0;
+        w[static_cast<std::size_t>(j)*m+j]=2.0+0.01*j;
+        for (int r=j+1;r<m;++r) { w[static_cast<std::size_t>(j)*m+r]=0.1*std::sin(r+j*0.3); }
+        cols[j]=storage.data()+static_cast<std::size_t>(j)*m;
+    }
+    auto at=[&](int r,int c)->double& {
+        const auto row=static_cast<std::size_t>(origin+r);
+        return packed[row*(row+1)/2+origin+c];
+    };
+    for (int r=0;r<m;++r) {
+        for (int c=0;c<=r;++c) {
+            double value=(c>=k) ? 0.25 : 0.0;
+            for (int j=0;j<k;++j) {
+                value+=signs[j]*w[static_cast<std::size_t>(j)*m+r]*w[static_cast<std::size_t>(j)*m+c];
+            }
+            at(r,c)=value;
+        }
+    }
+    mf::dense::extract_packed_panel(m,k,cols.data(),packed.data(),origin);
+    if (!mf::dense::factor_normalized_panel(m,k,cols.data(),inverse.data(),d.data(),found.data(),1e-12)) {
+        throw std::runtime_error("Signed normalized panel rejected");
+    }
+    for (int j=0;j<k;++j) {
+        if (found[j]!=signs[j]) { throw std::runtime_error("Signed normalized inertia mismatch"); }
+        for (int r=j;r<m;++r) {
+            if (std::abs(cols[j][r-j]-w[static_cast<std::size_t>(j)*m+r])>1e-11) {
+                throw std::runtime_error("Signed normalized factor mismatch");
+            }
+        }
+        suffix[j]=cols[j]+k-j;
+    }
+    auto before=packed;
+    mf::dense::rank_k_subtract_normalized(m-k,k,suffix.data(),packed.data(),origin+k,scratch,found.data());
+    for (int r=0;r<dim;++r) {
+        for (int c=0;c<=r;++c) {
+            const auto idx=static_cast<std::size_t>(r)*(r+1)/2+c;
+            const double expected=(r<origin+m && c>=origin+k) ? 0.25 : before[idx];
+            if (!std::isfinite(packed[idx]) || std::abs(packed[idx]-expected)>1e-11) {
+                throw std::runtime_error("Signed normalized Schur or guard mismatch");
+            }
+        }
+    }
+    if (m>k) {
+        at(k,k)=std::numeric_limits<double>::infinity();
+        bool rejected=false;
+        try {
+            mf::dense::rank_k_subtract_normalized(m-k,k,suffix.data(),packed.data(),origin+k,scratch,found.data());
+        } catch (const std::runtime_error&) { rejected=true; }
+        if (!rejected) { throw std::runtime_error("Nonfinite normalized Schur was accepted"); }
+    }
+}
+
 int main() {
     try {
+        for (int m : {4,9,65,129,513}) {
+            for (int k : {1,4,8,33}) {
+                if (k<=m) { check_normalized(m,k,0); check_normalized(m,k,7); }
+            }
+        }
         int cases = 0;
         for (int dim : {0,1,2,3,4,7,8,9,15,16,31,32,33,65,127,257}) {
             for (int rank : {1,2,8,32}) {

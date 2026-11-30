@@ -471,7 +471,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> signed_attempts(n, 0), signed_accepted(n, 0);
     std::vector<std::size_t> normalized_attempts(n,0), normalized_accepted(n,0), normalized_pivots(n,0);
     std::vector<double> normalized_schur_flops(n,0.0);
-    const bool normalized_panels = std::getenv("FEMF_LDLT_DISABLE_NORMALIZED_PANELS") == nullptr;
+    const bool normalized_panels = factor.normalized_panels && std::getenv("FEMF_LDLT_DISABLE_NORMALIZED_PANELS") == nullptr;
+    factor.normalized_panel_pivots = 0;
     std::vector<std::size_t> signed_skipped_diagonal_updates(factor.signed_batch_skip_diagonal_cache ? n : 0, 0);
     std::vector<std::size_t> signed_simd_entries(factor.signed_batch_simd_rectangle ? n : 0, 0);
     std::vector<std::size_t> signed_register_entries(factor.signed_batch_register_blocking ? n : 0, 0);
@@ -905,7 +906,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         bool batch_diagonal_stale = false;
         std::vector<double> scaled_panel, shared_scratch;
         std::vector<const double*> shared_columns;
-        std::vector<double> trial_csc, trial_inverse, trial_d;
+        std::vector<double> trial_csc, trial_inverse, trial_d, trial_signs;
         std::vector<double*> trial_columns;
         auto flush = [&] {
             if (panel.rank == 0) { return; }
@@ -940,18 +941,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     shared_columns[p] = dst;
                     for (int r=0; r<count; ++r) { dst[r] = src[r]*scale; }
                 }
-                dense::rank_k_subtract_packed6(count, panel.rank, shared_columns.data(),
-                    values, front.origin+first, shared_scratch);
-                // Preserve the general LDLT kernel's nonfinite-output contract.
-                for (int r=0; r<count; ++r) {
-                    const auto physical = static_cast<std::size_t>(front.origin+first+r);
-                    const double* row = values+physical*(physical+1)/2+front.origin+first;
-                    for (int c=0; c<=r; ++c) {
-                        if (!std::isfinite(row[c])) {
-                            throw std::runtime_error("Nonfinite shared LDLT Schur update");
-                        }
-                    }
-                }
+                dense::rank_k_subtract_normalized(count,panel.rank,shared_columns.data(),
+                    values,front.origin+first,shared_scratch);
             } else if (factor.tiled_schur && active.size() >= 96 && panel.rank >= 8) {
                 if (factor.indexed_schur) {
                     dense::rank_k_ldlt_indexed_packed(
@@ -1002,7 +993,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             const auto eligible_count = static_cast<std::size_t>(eligible_end - active.begin());
             if (eligible_count == 0) { break; }
 
-            // Try a normalized positive scalar LDLT panel in private CSC
+            // Try a normalized signed scalar LDLT panel in private CSC
             // storage, using the same leading-block and rectangular kernels
             // as LLT. Commit only after full-column threshold validation.
             if (normalized_panels && factor.signed_batch_panels && factor.fast_pivoting &&
@@ -1018,25 +1009,20 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     trial_columns.resize(k);
                     trial_inverse.resize(k);
                     trial_d.resize(k);
+                    trial_signs.resize(k);
                     for (int j=0; j<k; ++j) {
                         trial_columns[j]=trial_csc.data()+static_cast<std::size_t>(j)*m;
                     }
-                    for (int r=0; r<m; ++r) {
-                        for (int j=0; j<k && j<=r; ++j) {
-                            trial_columns[j][r-j]=at(active[r],active[j]);
-                        }
-                    }
-                    double minimum;
-                    bool valid=dense::factor_pivot_block(k,trial_columns.data(),
-                        trial_inverse.data(),minimum)==-1;
+                    dense::extract_packed_panel(m,k,trial_columns.data(),values,front.origin+active.front());
+                    bool valid=dense::factor_normalized_panel(m,k,trial_columns.data(),
+                        trial_inverse.data(),trial_d.data(),trial_signs.data(),factor.rank_tolerance);
                     if (valid) {
-                        dense::solve_panel(m,k,trial_columns.data(),trial_inverse.data());
-                        // C(:,j)*C(j,j) is the current pivot column;
-                        // D_j=C(j,j)^2. Validate every active row.
+
+                        // Absolute current coupling is |W(:,j)*W(j,j)|;
+                        // |D_j|=W(j,j)^2. Validate every active row.
                         for (int j=0; j<k && valid; ++j) {
                             const double root=trial_columns[j][0];
-                            const double d=root*root;
-                            trial_d[j]=d;
+                            const double d=std::abs(trial_d[j]);
                             double maximum=d;
                             valid=std::isfinite(d) && d>factor.rank_tolerance;
                             for (int r=j+1; r<m && valid; ++r) {
@@ -1099,21 +1085,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         }
                         const auto schur_started=profile ? Clock::now() : Clock::time_point{};
                         if (count>0) {
-                            if (count>=512 && k>=8) {
-                                dense::rank_k_subtract_packed6(count,k,shared_columns.data(),
-                                    values,front.origin+first,shared_scratch);
-                            } else {
-                                dense::rank_k_subtract(count,k,shared_columns.data(),
-                                    values,front.origin+first);
-                            }
-                            for (int r=0;r<count;++r) {
-                                const double* row=&at(first+r,first);
-                                for (int c=0;c<=r;++c) {
-                                    if (!std::isfinite(row[c])) {
-                                        throw std::runtime_error("Nonfinite speculative LDLT Schur update");
-                                    }
-                                }
-                            }
+                            dense::rank_k_subtract_normalized(count,k,shared_columns.data(),
+                                values,front.origin+first,shared_scratch,trial_signs.data());
                         }
                         if (profile) {
                             schur_s[owner]+=std::chrono::duration<double>(Clock::now()-schur_started).count();
@@ -1853,6 +1826,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     }
     for (int owner : symbolic.postorder) {
         factor.fast_path_pivots += fast_pivots[owner];
+        factor.normalized_panel_pivots += normalized_pivots[owner];
         factor.signed_batch_attempts += signed_attempts[owner];
         factor.signed_batch_pivots += signed_accepted[owner];
         if (factor.signed_batch_simd_rectangle) {
