@@ -12,6 +12,7 @@
 #include "blocked_ldlt.h"
 #include "dense_pivot.h"
 #include "dense.h"
+#include "dense_panel.h"
 #include "normalized_diagonal.h"
 
 #include <algorithm>
@@ -81,6 +82,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
     const int n = input.n;
     matrix = &input;
     blocks.clear();
+    normalized_panel_pivots=0;
     packed_blocks.clear();
     packed_lower_rows.clear();
     packed_lower_values.clear();
@@ -710,9 +712,38 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
     // The blocked symmetric path stores its factors as contiguous arrays,
     // avoiding per-pivot vector allocations and reducing scalar-pivot storage.
     if (!packed_blocks.empty()) {
-        for (const auto& block : packed_blocks) {
+        for (std::size_t bi=0;bi<packed_blocks.size();++bi) {
+            const auto& block=packed_blocks[bi];
             if (block.normalized) {
                 if (block.size==1) {
+                    // Dense panels share overlapping row-ID suffixes. Use
+                    // exactly the same grouped SIMD substitution as LLT,
+                    // without building a new row map or copying W columns.
+                    constexpr int limit=8;
+                    int width=1;
+                    while (width<limit && bi+width<packed_blocks.size()) {
+                        const auto& prev=packed_blocks[bi+width-1];
+                        const auto& next=packed_blocks[bi+width];
+                        if (!next.normalized || next.size!=1 || prev.lower_count==0 ||
+                            next.lower_count+1!=prev.lower_count ||
+                            next.lower_begin!=prev.lower_begin+1 ||
+                            next.rows[0]!=packed_lower_rows[prev.lower_begin]) { break; }
+                        ++width;
+                    }
+                    if (width>1) {
+                        const double* columns[limit];
+                        double diagonal[limit];
+                        for (int j=0;j<width;++j) {
+                            const auto& item=packed_blocks[bi+j];
+                            columns[j]=packed_lower_values.data()+item.value_begin;
+                            diagonal[j]=std::sqrt(std::abs(item.diagonal[0]));
+                        }
+                        dense::forward_normalized_panel(static_cast<int>(block.lower_count+1),width,
+                            block.rows[0],packed_lower_rows.data()+block.lower_begin,
+                            columns,diagonal,y.data());
+                        bi+=width-1;
+                        continue;
+                    }
                     const double root=std::sqrt(std::abs(block.diagonal[0]));
                     dense::forward_column(block.rows[0],static_cast<int>(block.lower_count),
                         packed_lower_rows.data()+block.lower_begin,
