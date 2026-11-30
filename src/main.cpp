@@ -91,7 +91,7 @@ int main(int argc, char** argv) {
             }
         }
         if (repeat < 1 || update_block < 1 || update_block > 256 ||
-            (ordering != "nd" && ordering != "natural")) {
+            !mf::valid_ordering(ordering)) {
             throw std::runtime_error("Invalid repeat, update block, or ordering method");
         }
         if (!std::isfinite(reference_s) || reference_s < 0.0) {
@@ -137,12 +137,7 @@ int main(int argc, char** argv) {
         const auto start  = Clock::now();
         const auto matrix = mf::Matrix::read_market(argv[1]);
         const auto loaded = Clock::now();
-        std::vector<int> order(matrix.n);
-        if (ordering == "nd") {
-            order = mf::nested_dissection(matrix, thread_count);
-        } else {
-            std::iota(order.begin(), order.end(), 0);
-        }
+        auto order=mf::compute_ordering(matrix,thread_count,ordering);
         const auto ordered  = Clock::now();
         const auto permuted = matrix.permute(order);
         const auto prepared = Clock::now();
