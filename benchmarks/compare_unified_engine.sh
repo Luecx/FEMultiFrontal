@@ -100,7 +100,7 @@ run() {
         args+=(--update-block 128)
     else
         args+=(--ldlt-block-size 64 --ldlt-supernode-size 96
-               --ldlt-signed-batch-width 63 --ldlt-signed-batch-subpanel 8)
+              )
     fi
     FEMF_LDLT_PROFILE=1 taskset -c "$CPU" "$bin" "$OUT/$matrix.mtx" "${args[@]}"
 }
@@ -194,7 +194,7 @@ for matrix, mode in [("haken","symmetric"),("spd","spd"),("spd","symmetric")]:
     print(f"Paired median ({metric}): {st.median(pairs):.5f}x")
     print(f"Paired geommean: {st.geometric_mean(pairs):.5f}x")
     for key in ["normalized_attempts","normalized_accepted","normalized_pivots",
-                "signed_batch_pivots","normalized_schur_flops",
+                "normalized_schur_flops",
                 "rank_estimate","nullity_estimate","inertia_positive",
                 "inertia_negative","inertia_zero","pivots_2x2","delayed_candidates"]:
         if not all(key in r for r in case):
