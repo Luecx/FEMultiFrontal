@@ -12,6 +12,7 @@
 #include "pivot_factor.h"
 #include "memory.h"
 #include "dense.h"
+#include "normalized_diagonal.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
 #include "ldlt_schur.h"
@@ -1039,7 +1040,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     if (valid) {
                         ++normalized_accepted[owner];
                         normalized_pivots[owner]+=k;
-                        // Store unit-lower LDLT factors with shared dense row suffixes.
+                        // Store normalized W directly, or unit-lower L for compatibility.
                         int first_shared=-1;
                         std::size_t shared_begin=0;
                         for (int j=0; j<k; ++j) {
@@ -1047,11 +1048,12 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             block.size=1;
                             block.rows[0]=front.rows[active[j]];
                             block.diagonal[0]=trial_d[j];
+                            block.normalized=factor.normalized_storage;
                             block.lower_begin=recorded_rows.size();
                             block.value_begin=recorded_values.size();
                             const double root=trial_columns[j][0];
                             for (int r=j+1; r<m; ++r) {
-                                const double l=trial_columns[j][r-j]/root;
+                                const double l=block.normalized ? trial_columns[j][r-j] : trial_columns[j][r-j]/root;
                                 if (l!=0.0) {
                                     if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
                                     recorded_values.push_back(l);
@@ -1067,7 +1069,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                 block.lower_begin=shared_begin+static_cast<std::size_t>(j+1-first_shared);
                             } else if (serial) {
                                 for (int r=j+1;r<m;++r) {
-                                    if (trial_columns[j][r-j]/root!=0.0) {
+                                    if ((block.normalized ? trial_columns[j][r-j] : trial_columns[j][r-j]/root)!=0.0) {
                                         recorded_rows.push_back(front.rows[active[r]]);
                                     }
                                 }
@@ -1209,6 +1211,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         block.size=1;
                         block.rows[0]=front.rows[active[j]];
                         block.diagonal[0]=d;
+                        block.normalized=factor.normalized_storage;
+                        const double storage_root=block.normalized ? std::sqrt(std::abs(d)) : 1.0;
                         block.lower_begin=recorded_rows.size();
                         block.value_begin=recorded_values.size();
                         const int rank=panel.rank;
@@ -1221,7 +1225,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             panel.left[base+active[r]]=multiplier;
                             if (multiplier != 0.0) {
                                 if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
-                                recorded_values.push_back(multiplier);
+                                recorded_values.push_back(block.normalized ? multiplier*storage_root : multiplier);
                             }
                         };
 #if defined(__AVX2__) && defined(__FMA__)
@@ -1574,6 +1578,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     block.diagonal[2*p+q] = current(pivots[p],pivots[q]);
                 }
             }
+            dense::NormalizedDiagonal storage_block;
+            block.normalized=factor.normalized_storage &&
+                dense::normalized_diagonal(count,block.diagonal,storage_block);
             const double scale = count == 1 ? std::abs(block.diagonal[0]) :
                 std::max({std::abs(block.diagonal[0]),
                           std::abs(block.diagonal[1]), std::abs(block.diagonal[3])});
@@ -1610,8 +1617,14 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     panel.left[base+r] = lower[0];
                     if (count == 2) { panel.left[base+width+r] = lower[1]; }
                     recorded_rows.push_back(front.rows[r]);
-                    recorded_values.push_back(lower[0]);
-                    if (count == 2) { recorded_values.push_back(lower[1]); }
+                    if (block.normalized) {
+                        const auto& b=storage_block.b;
+                        recorded_values.push_back(lower[0]*b[0]+lower[1]*b[2]);
+                        if (count==2) { recorded_values.push_back(lower[0]*b[1]+lower[1]*b[3]); }
+                    } else {
+                        recorded_values.push_back(lower[0]);
+                        if (count==2) { recorded_values.push_back(lower[1]); }
+                    }
                 }
             }
             panel.rank += count;
