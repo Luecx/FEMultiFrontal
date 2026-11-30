@@ -147,8 +147,8 @@ int run_pivot_driver(int argc, char** argv) {
     if (ldlt_supernode_size < 0 || ldlt_supernode_size > 256) {
         throw std::runtime_error("--ldlt-supernode-size must be 0 or in [1,256]");
     }
-    if (ordering != "natural" && ordering != "nd") {
-        throw std::runtime_error("Invalid ordering; expected nd or natural");
+    if (!valid_ordering(ordering)) {
+        throw std::runtime_error("Invalid native ordering");
     }
 
     // Select storage before import: a GENERAL numerical operator is never folded
@@ -158,9 +158,7 @@ int run_pivot_driver(int argc, char** argv) {
                                     GeneralMatrix::read_market(argv[1]);
     const auto loaded = Clock::now();
     auto graph = matrix.ordering_graph();
-    std::vector<int> order(matrix.n);
-    if (ordering == "nd") { order = nested_dissection(graph, threads); }
-    else { std::iota(order.begin(), order.end(), 0); }
+    auto order = compute_ordering(graph,threads,ordering);
     const auto ordered = Clock::now();
     const auto permuted = matrix.permute(order, order);
     const auto symbolic = Symbolic::analyze(permuted.ordering_graph(), threads);
@@ -175,6 +173,10 @@ int run_pivot_driver(int argc, char** argv) {
               << " permutation_symbolic_s=" << elapsed(ordered, analyzed) << '\n'
               << "scaling=sqrt_row_column_max rank_tolerance=" << rank_tolerance
               << " pivot_tolerance=" << pivot_tolerance << " rank_method=threshold_front_pivots\n";
+    std::cout << "factor_nnz=" << symbolic.row.size()
+              << " max_front=" << symbolic.max_front
+              << " factor_flops=" << symbolic.factor_flops
+              << " factor_storage_mib=" << symbolic.row.size()*(sizeof(int)+sizeof(double))/1048576.0 << '\n';
     if (analyze_only) { return 0; }
 
     // Build the same nonconstant manufactured load in original matrix coordinates

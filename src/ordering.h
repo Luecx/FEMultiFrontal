@@ -26,6 +26,8 @@ namespace mf {
 // Indistinguishable unknowns are detected from the pattern and stay adjacent.
 // Independent subdomains are ordered concurrently when threads exceeds one.
 std::vector<int> nested_dissection(const Matrix& matrix, int threads = 1);
+bool valid_ordering(const std::string& name);
+std::vector<int> compute_ordering(const Matrix& matrix, int threads, const std::string& name);
 
 
 

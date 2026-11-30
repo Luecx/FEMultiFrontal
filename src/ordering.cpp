@@ -72,6 +72,31 @@ constexpr double kMaxPart      = 0.6;
 // Subgraphs below this size are dissected inside the task of their parent
 constexpr int kTaskSize = 2000;
 
+struct OrderingOptions {
+    double similarity=kSimilarity, max_part=kMaxPart;
+    int leaf=kLeafSize, tries=kInitialTries, intermediate=kIntermediateRuns;
+    int passes=kRefinePasses, stall=kStallMoves, coarse=kCoarsenTo;
+    std::uint64_t seed=0;
+    bool normalized_matching=false, balanced_score=false, weighted_leaf=false;
+    bool separator_degree=false;
+};
+OrderingOptions options_for(const std::string& name) {
+    OrderingOptions o;
+    if (name=="nd") {}
+    else if (name=="nd-seed") { o.seed=0x9e3779b97f4a7c15ULL; }
+    else if (name=="nd-leaf48") { o.leaf=48; }
+    else if (name=="nd-leaf240") { o.leaf=240; }
+    else if (name=="nd-search") { o.tries=24; o.intermediate=6; o.passes=16; o.stall=800; }
+    else if (name=="nd-balanced") { o.max_part=0.53; o.balanced_score=true; }
+    else if (name=="nd-loose") { o.max_part=0.70; }
+    else if (name=="nd-normalized") { o.normalized_matching=true; }
+    else if (name=="nd-exact") { o.similarity=1.0; }
+    else if (name=="nd-weighted-leaf") { o.weighted_leaf=true; }
+    else if (name=="nd-separator-degree") { o.separator_degree=true; }
+    else { throw std::runtime_error("Unknown native ordering: "+name); }
+    return o;
+}
+
 // Mix 64-bit values into well-distributed hashes and pseudo-random numbers
 std::uint64_t mix(std::uint64_t x) {
     x += 0x9e3779b97f4a7c15ULL;
@@ -209,6 +234,7 @@ struct NestedDissection {
 
     // Threads available for independent subdomain tasks
     int threads = 1;
+    OrderingOptions options;
 
     // Recursive dissection and its separator computation. Part labels are 0
     // and 1 for the two parts and 2 for separator vertices.
@@ -270,7 +296,7 @@ void NestedDissection::dissect(const Graph& g, const std::vector<int>& ids, int 
     const int n = g.size();
 
     // Order small subdomains directly with their separator halo
-    if (n <= kLeafSize) {
+    if (n <= options.leaf) {
         order_leaf(ids, first);
         return;
     }
@@ -314,7 +340,7 @@ void NestedDissection::dissect(const Graph& g, const std::vector<int>& ids, int 
     // inside separate() retain separator diversity without rebuilding the large
     // fine-graph hierarchy for several complete independent trials.
     const std::uint64_t seed = mix(static_cast<std::uint64_t>(first) * 0x100000001b3ULL + n);
-    std::vector<signed char> where = separate(g, mix(seed));
+    std::vector<signed char> where = separate(g, mix(seed ^ options.seed));
 
     // Collect the separator and count both parts
     std::vector<int>   separator;
@@ -336,6 +362,20 @@ void NestedDissection::dissect(const Graph& g, const std::vector<int>& ids, int 
     split(g, ids, label, 2, parts, part_ids);
     const int left  = parts[0].size();
     const int right = parts[1].size();
+    if (options.separator_degree) {
+        // Original compressed-graph weighted degree proxy, not the exact
+        // filled separator graph. Preserve the separator as a contiguous block.
+        auto degree=[&](int v) {
+            std::int64_t d=0;
+            for (int e=graph.ptr[v];e<graph.ptr[v+1];++e) { d+=graph.vertex_weight[graph.adj[e]]; }
+            return d;
+        };
+        std::vector<std::pair<std::int64_t,int>> keys;
+        keys.reserve(separator.size());
+        for (int v:separator) { keys.emplace_back(degree(v),v); }
+        std::sort(keys.begin(),keys.end());
+        for (std::size_t i=0;i<keys.size();++i) { separator[i]=keys[i].second; }
+    }
     std::copy(separator.begin(), separator.end(), order.begin() + first + left + right);
     label = {};
     where = {};
@@ -374,12 +414,12 @@ void NestedDissection::dissect(const Graph& g, const std::vector<int>& ids, int 
 std::vector<signed char> NestedDissection::separate(const Graph& g, std::uint64_t seed) const {
     // Derive the balance limit from the total weight; coarse graphs keep it
     const int     total    = std::accumulate(g.vertex_weight.begin(), g.vertex_weight.end(), 0);
-    const int     max_part = std::max(static_cast<int>(kMaxPart * total), (total + 1) / 2);
+    const int     max_part = std::max(static_cast<int>(options.max_part * total), (total + 1) / 2);
     std::uint64_t rng      = seed;
 
     // Complete bisection: coarsen to a small graph and grow initial separators there
     auto bisect = [&](const Graph& h) {
-        const int coarsen_to = std::clamp(h.size() / 8, 40, kCoarsenTo);
+        const int coarsen_to = std::clamp(h.size() / 8, 40, options.coarse);
         return multilevel(h, rng, max_part, coarsen_to, 1 << 30, [&](const Graph& c) {
             return initial_separator(c, rng, max_part);
         });
@@ -388,15 +428,15 @@ std::vector<signed char> NestedDissection::separate(const Graph& g, std::uint64_
 
     // Large graphs: coarsen a few levels, bisect the intermediate graph several
     // times and refine only the lightest balanced separator back to g
-    const int coarsen_to = std::max(kCoarsenTo, g.size() / 30);
+    const int coarsen_to = std::max(options.coarse, g.size() / 30);
     return multilevel(g, rng, max_part, coarsen_to, 4, [&](const Graph& mid) {
         std::vector<signed char> best;
         std::array<int, 3>       best_state{};
-        for (int run = 0; run < kIntermediateRuns; ++run) {
+        for (int run = 0; run < options.intermediate; ++run) {
             std::vector<signed char> where = bisect(mid);
             std::array<int, 3>       weight{};
             for (int v = 0; v < mid.size(); ++v) { weight[where[v]] += mid.vertex_weight[v]; }
-            const std::array<int, 3> state{std::max(0, std::max(weight[0], weight[1]) - max_part), weight[2], 0};
+            const std::array<int, 3> state{std::max(0, std::max(weight[0], weight[1]) - max_part), weight[2], options.balanced_score?std::abs(weight[0]-weight[1]):0};
             if (best.empty() || state < best_state) {
                 best       = std::move(where);
                 best_state = state;
@@ -508,13 +548,18 @@ Graph NestedDissection::coarsen(const Graph& g, std::vector<int>& map, int max_v
         for (int v = first; v < last; ++v) {
             if (match[v] != -1) { continue; }
             int best   = v;
-            int weight = 0;
+            double weight = 0;
             for (int e = g.ptr[v]; e < g.ptr[v + 1]; ++e) {
                 const int u = g.adj[e];
-                if (match[u] == -1 && g.edge_weight[e] > weight &&
+                const double score=options.normalized_matching ?
+                    static_cast<double>(g.edge_weight[e]) /
+                    std::sqrt(static_cast<double>(g.vertex_weight[v])*g.vertex_weight[u] *
+                        std::max(1,g.ptr[v+1]-g.ptr[v])*static_cast<double>(std::max(1,g.ptr[u+1]-g.ptr[u]))) :
+                    g.edge_weight[e];
+                if (match[u] == -1 && score > weight &&
                     g.vertex_weight[v] + g.vertex_weight[u] <= max_vertex) {
                     best   = u;
-                    weight = g.edge_weight[e];
+                    weight = score;
                 }
             }
             match[v]    = best;
@@ -592,7 +637,7 @@ std::vector<signed char> NestedDissection::initial_separator(const Graph& g, std
     std::vector<char>        queued(n);
     std::vector<int>         queue;
     queue.reserve(n);
-    for (int attempt = 0; attempt < kInitialTries; ++attempt) {
+    for (int attempt = 0; attempt < options.tries; ++attempt) {
         // Grow part zero breadth-first until it holds half of the weight. A
         // drained queue restarts from the next unvisited vertex.
         std::fill(where.begin(), where.end(), 1);
@@ -647,7 +692,7 @@ std::vector<signed char> NestedDissection::initial_separator(const Graph& g, std
         for (int v = 0; v < n; ++v) { weight[where[v]] += g.vertex_weight[v]; }
         const int excess      = std::max(0, std::max(weight[0], weight[1]) - max_part);
         const int best_excess = std::max(0, std::max(best_weight[0], best_weight[1]) - max_part);
-        if (best.empty() || excess < best_excess || (excess == best_excess && weight[2] < best_weight[2])) {
+        if (best.empty() || excess < best_excess || (excess == best_excess && (weight[2] < best_weight[2] || (options.balanced_score && weight[2]==best_weight[2] && std::abs(weight[0]-weight[1])<std::abs(best_weight[0]-best_weight[1]))))) {
             best        = where;
             best_weight = weight;
         }
@@ -718,7 +763,7 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
     std::vector<std::pair<int, signed char>> log;
     int to   = weight[0] < weight[1] ? 1 : 0;
     int idle = 0;
-    for (int pass = 0; pass < 2 * kRefinePasses && !separator.empty(); ++pass) {
+    for (int pass = 0; pass < 2 * options.passes && !separator.empty(); ++pass) {
         // Alternate the destination and insert the current separator vertices
         to = 1 - to;
         const int from = 1 - to;
@@ -767,7 +812,7 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
                 best       = current;
                 best_moves = log.size();
                 stall      = 0;
-            } else if (++stall > kStallMoves) {
+            } else if (++stall > options.stall) {
                 break;
             }
         }
@@ -929,8 +974,15 @@ void NestedDissection::order_leaf(const std::vector<int>& ids, int first) {
     std::vector<std::uint64_t> clique(words);
     for (int step = 0; step < size; ++step) {
         int best = -1;
+        auto score=[&](int i) -> double {
+            if (!options.weighted_leaf) { return degree[i]; }
+            // Estimated scalar work for eliminating this entire compressed
+            // vertex; accounts for its own remaining internal members.
+            const double d=degree[i], w=weight[i];
+            return w*d*(d+1.0)+d*w*(w-1.0)+w*(w-1.0)*(w+1.0)/3.0;
+        };
         for (int i = 0; i < size; ++i) {
-            if (!eliminated[i] && (best == -1 || degree[i] < degree[best])) { best = i; }
+            if (!eliminated[i] && (best == -1 || score(i) < score(best))) { best = i; }
         }
         eliminated[best]          = 1;
         order[first + step]       = ids[best];
@@ -988,7 +1040,7 @@ void NestedDissection::order_leaf(const std::vector<int>& ids, int first) {
  * @param threads Number of OpenMP threads for independent subdomains.
  * @return Permutation with order[new] = original.
  */
-std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
+static std::vector<int> configured_nd(const Matrix& matrix, int threads, const OrderingOptions& options) {
     // Validate the execution mode before building any graph
     if (threads < 1) { throw std::runtime_error("Ordering thread count must be positive"); }
 #ifndef _OPENMP
@@ -1171,7 +1223,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         }
         const std::size_t shared = common + 2;
         const std::size_t joint  = (ptr[a + 1] - ptr[a] + 1) + (ptr[b + 1] - ptr[b] + 1) - shared;
-        if (static_cast<double>(shared) >= kSimilarity * static_cast<double>(joint)) {
+        if (static_cast<double>(shared) >= options.similarity * static_cast<double>(joint)) {
             representative[std::max(a, c)] = std::min(a, c);
         }
     }
@@ -1249,7 +1301,8 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         std::vector<int>(compressed, -1),
         std::vector<std::vector<int>>(threads),
         std::vector<std::array<std::vector<int>, 4>>(threads),
-        threads
+        threads,
+        options
     };
     std::vector<int> ids(compressed);
     std::iota(ids.begin(), ids.end(), 0);
@@ -1272,6 +1325,23 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         order.insert(order.end(), members.begin() + member_ptr[s], members.begin() + member_ptr[s + 1]);
     }
     return order;
+}
+
+std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
+    return configured_nd(matrix,threads,OrderingOptions{});
+}
+bool valid_ordering(const std::string& name) {
+    if (name=="natural") { return true; }
+    try { (void)options_for(name); return true; }
+    catch (const std::runtime_error&) { return false; }
+}
+std::vector<int> compute_ordering(const Matrix& matrix,int threads,const std::string& name) {
+    if (name=="natural") {
+        std::vector<int> order(matrix.n);
+        std::iota(order.begin(),order.end(),0);
+        return order;
+    }
+    return configured_nd(matrix,threads,options_for(name));
 }
 
 } // namespace mf
