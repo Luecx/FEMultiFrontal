@@ -12,6 +12,7 @@
  */
 #include "factor.h"
 #include "dense.h"
+#include "multifrontal_engine.h"
 #include "dense_panel.h"
 
 #include <algorithm>
@@ -413,65 +414,9 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
         }
     };
 
-    if constexpr (!Parallel) {
-        // Preserve the original increasing-column execution in the one-thread path
-        run_nodes(nullptr, n);
-    } else {
-#ifdef _OPENMP
-        // Coarsen subtrees; exact groups never cross these branching boundaries.
-        // Workspaces are allocated only when a task starts its own numerical work.
-        std::function<void(int, int)> visit;
-        visit = [&](int root, int depth) {
-            if (failed.load(std::memory_order_relaxed)) { return; }
-            try {
-                if (symbolic.subtree_work[root] <= 2e7 || symbolic.subtree_size[root] <= 256 || depth >= 64) {
-                    run_nodes(symbolic.postorder.data() + symbolic.subtree_begin[root], symbolic.subtree_size[root]);
-                    return;
-                }
-                std::vector<int> chain;
-                int head = root;
-                chain.push_back(head);
-                while (symbolic.first_child[head] != -1 &&
-                       symbolic.next_child[symbolic.first_child[head]] == -1) {
-                    head = symbolic.first_child[head];
-                    chain.push_back(head);
-                }
-#pragma omp taskgroup
-                {
-                    for (int child = symbolic.first_child[head]; child != -1; child = symbolic.next_child[child]) {
-#pragma omp task firstprivate(child, depth) shared(visit)
-                        visit(child, depth + 1);
-                    }
-                }
-                if (failed.load(std::memory_order_relaxed)) { return; }
-                std::reverse(chain.begin(), chain.end());
-                run_nodes(chain.data(), static_cast<int>(chain.size()));
-            } catch (...) {
-                // Exceptions cannot cross an OpenMP task boundary; rethrow after the team joins
-#pragma omp critical(mf_factor_failure)
-                {
-                    if (!failure) { failure = std::current_exception(); }
-                }
-                failed.store(true, std::memory_order_relaxed);
-            }
-        };
-#pragma omp parallel num_threads(threads)
-        {
-#pragma omp single
-            {
-                threads_used = omp_get_num_threads();
-#pragma omp taskgroup
-                {
-                    for (int root : symbolic.roots) {
-#pragma omp task firstprivate(root) shared(visit)
-                        visit(root, 0);
-                    }
-                }
-            }
-        }
-        if (failure) { std::rethrow_exception(failure); }
-        peak_contribution_bytes = parallel_peak.load(std::memory_order_relaxed);
-#endif
+    engine::traverse(symbolic,Parallel ? threads : 1,false,run_nodes,failed,failure,&threads_used);
+    if constexpr (Parallel) {
+        peak_contribution_bytes=parallel_peak.load(std::memory_order_relaxed);
     }
 }
 
