@@ -22,6 +22,10 @@ fi
 git -C "$ROOT" fetch origin
 A_TREE="$OUT/tree-A"
 B_TREE="$OUT/tree-B"
+if [[ -e "$A_TREE" || -e "$B_TREE" ]]; then
+    echo "Output worktree paths already exist; choose a fresh OUT" >&2
+    exit 1
+fi
 cleanup() {
     git -C "$ROOT" worktree remove --force "$A_TREE" 2>/dev/null || true
     git -C "$ROOT" worktree remove --force "$B_TREE" 2>/dev/null || true
@@ -55,7 +59,7 @@ if [[ "$CHECK_OPENMP" == 1 ]]; then
     (
         cd "$B_TREE"
         make clean
-        OMP_NUM_THREADS=4 make -j"$JOBS" WITH_OPENMP=1 all check CXXFLAGS="$FLAGS"
+        OMP_NUM_THREADS=4 make -j"$JOBS" WITH_OPENMP=1 all check CXXFLAGS="$FLAGS -fopenmp"
     ) 2>&1 | tee "$OUT/build-B-openmp.log"
 fi
 
