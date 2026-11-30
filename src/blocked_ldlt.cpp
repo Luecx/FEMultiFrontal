@@ -11,6 +11,7 @@
 #include "blocked_ldlt.h"
 #include "pivot_factor.h"
 #include "memory.h"
+#include "dense.h"
 #include "ldlt_schur.h"
 #include "ldlt_indexed_schur.h"
 #include "ldlt_extend_add.h"
@@ -898,10 +899,54 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         // A batch may leave the diagonal cache stale only when no pivot
         // selection can occur before this panel is flushed.
         bool batch_diagonal_stale = false;
+        std::vector<double> scaled_panel, shared_scratch;
+        std::vector<const double*> shared_columns;
         auto flush = [&] {
             if (panel.rank == 0) { return; }
             const auto t = profile ? Clock::now() : Clock::time_point{};
-            if (factor.tiled_schur && active.size() >= 96 && panel.rank >= 8) {
+            // Reuse the Cholesky Schur kernel for positive scalar LDLT
+            // panels with contiguous active indices. The stored factor and
+            // threshold pivot policy are unchanged.
+            bool shared_schur = factor.tiled_schur && factor.indexed_schur &&
+                active.size() >= 512 && panel.rank >= 8 &&
+                active.back()-active.front()+1 == static_cast<int>(active.size()) &&
+                owner_records.blocks.size() >= static_cast<std::size_t>(panel.rank);
+            const auto first_block = owner_records.blocks.size() -
+                (shared_schur ? static_cast<std::size_t>(panel.rank) : 0);
+            if (shared_schur) {
+                for (int p=0; p<panel.rank; ++p) {
+                    const auto& b = owner_records.blocks[first_block+p];
+                    if (b.size != 1 || !(b.diagonal[0] > 0.0)) {
+                        shared_schur = false;
+                        break;
+                    }
+                }
+            }
+            if (shared_schur) {
+                const int count = static_cast<int>(active.size());
+                const int first = active.front();
+                scaled_panel.resize(static_cast<std::size_t>(count)*panel.rank);
+                shared_columns.resize(panel.rank);
+                for (int p=0; p<panel.rank; ++p) {
+                    const double scale = std::sqrt(owner_records.blocks[first_block+p].diagonal[0]);
+                    const double* src = panel.left.data()+static_cast<std::size_t>(p)*width+first;
+                    double* dst = scaled_panel.data()+static_cast<std::size_t>(p)*count;
+                    shared_columns[p] = dst;
+                    for (int r=0; r<count; ++r) { dst[r] = src[r]*scale; }
+                }
+                dense::rank_k_subtract_packed6(count, panel.rank, shared_columns.data(),
+                    values, front.origin+first, shared_scratch);
+                // Preserve the general LDLT kernel's nonfinite-output contract.
+                for (int r=0; r<count; ++r) {
+                    const auto physical = static_cast<std::size_t>(front.origin+first+r);
+                    const double* row = values+physical*(physical+1)/2+front.origin+first;
+                    for (int c=0; c<=r; ++c) {
+                        if (!std::isfinite(row[c])) {
+                            throw std::runtime_error("Nonfinite shared LDLT Schur update");
+                        }
+                    }
+                }
+            } else if (factor.tiled_schur && active.size() >= 96 && panel.rank >= 8) {
                 if (factor.indexed_schur) {
                     dense::rank_k_ldlt_indexed_packed(
                         front.origin, width, active, panel.rank,
