@@ -32,29 +32,32 @@ namespace mf::dense {
  * to local front index one. Full tiles transpose four packed rows into factor
  * columns; diagonal and boundary strips use the same scalar additions.
  */
-void add_packed_panel(int size, int width, double* const* columns, const double* packed, int origin) {
+template<bool Add>
+static void transfer_packed_panel(int size, int width, double* const* columns, const double* packed, int origin) {
     // The first column is complete, and width-one fronts have no panel to add
-    if (width <= 1) { return; }
+    const int first=Add ? 1 : 0;
+    if (width <= first) { return; }
     auto scalar_rows = [&](int first, int last, int first_column) {
         for (int r = first; r < last; ++r) {
-            const std::size_t row = static_cast<std::size_t>(origin+r-1);
+            const std::size_t row = static_cast<std::size_t>(origin+r-first);
             const std::size_t base = row*(row+1)/2+origin;
             for (int j = first_column; j < width && j <= r; ++j) {
-                columns[j][r-j] += packed[base+j-1];
+                if constexpr (Add) { columns[j][r-j] += packed[base+j-first]; }
+                else { columns[j][r-j] = packed[base+j-first]; }
             }
         }
     };
-    int r = 1;
+    int r = first;
 #if defined(__AVX2__) && defined(__FMA__)
     // The first three rows intersect the small leading triangular block
-    scalar_rows(1,std::min(size,4),1);
+    scalar_rows(first,std::min(size,4),first);
     r = 4;
     auto tile = [&](int row, int column, int stored_columns) {
-        const std::size_t a = static_cast<std::size_t>(origin+row-1);
-        const __m256d x0 = _mm256_loadu_pd(packed+a*(a+1)/2+origin+column-1);
-        const __m256d x1 = _mm256_loadu_pd(packed+(a+1)*(a+2)/2+origin+column-1);
-        const __m256d x2 = _mm256_loadu_pd(packed+(a+2)*(a+3)/2+origin+column-1);
-        const __m256d x3 = _mm256_loadu_pd(packed+(a+3)*(a+4)/2+origin+column-1);
+        const std::size_t a = static_cast<std::size_t>(origin+row-first);
+        const __m256d x0 = _mm256_loadu_pd(packed+a*(a+1)/2+origin+column-first);
+        const __m256d x1 = _mm256_loadu_pd(packed+(a+1)*(a+2)/2+origin+column-first);
+        const __m256d x2 = _mm256_loadu_pd(packed+(a+2)*(a+3)/2+origin+column-first);
+        const __m256d x3 = _mm256_loadu_pd(packed+(a+3)*(a+4)/2+origin+column-first);
         const __m256d t0 = _mm256_unpacklo_pd(x0,x1);
         const __m256d t1 = _mm256_unpackhi_pd(x0,x1);
         const __m256d t2 = _mm256_unpacklo_pd(x2,x3);
@@ -67,11 +70,13 @@ void add_packed_panel(int size, int width, double* const* columns, const double*
         };
         for (int j = 0; j < stored_columns; ++j) {
             double* target = columns[column+j]+row-column-j;
-            _mm256_storeu_pd(target,_mm256_add_pd(_mm256_loadu_pd(target),values[j]));
+            if constexpr (Add) { _mm256_storeu_pd(target,_mm256_add_pd(_mm256_loadu_pd(target),values[j])); }
+            else { _mm256_storeu_pd(target,values[j]); }
         }
     };
     for (; r+4 <= size; r += 4) {
-        int j = 1;
+        int j = first;
+        if constexpr (Add) {
         if (width >= 4) {
             // Store columns 1..3; column four is read but handled by the next
             // block/diagonal strip. All four source entries exist for row>=4.
@@ -79,11 +84,21 @@ void add_packed_panel(int size, int width, double* const* columns, const double*
             j = 4;
             for (; j+4 <= width && j+3 <= r; j += 4) { tile(r,j,4); }
         }
+        } else {
+            for (; j+4<=width && j+3<=r; j+=4) { tile(r,j,4); }
+        }
         scalar_rows(r,r+4,j);
     }
 #endif
     // Portable path and incomplete output-row tiles retain scalar addressing
-    scalar_rows(r,size,1);
+    scalar_rows(r,size,first);
+}
+
+void add_packed_panel(int size,int width,double* const* columns,const double* packed,int origin) {
+    transfer_packed_panel<true>(size,width,columns,packed,origin);
+}
+void extract_packed_panel(int size,int width,double* const* columns,const double* packed,int origin) {
+    transfer_packed_panel<false>(size,width,columns,packed,origin);
 }
 
 /**
@@ -259,6 +274,44 @@ void solve_panel(int size, int width, double* const* columns, const double* inve
 #endif
     // Scalar remainder also implements the complete portable triangular solve
     scalar_rows(width,size,j,width);
+}
+
+// Signed square-root LDLT: factor the leading block in normalized form,
+// then reuse the existing rectangular solve with signed coefficients.
+bool factor_normalized_panel(int size,int width,double* const* columns,double* inverse,
+                             double* diagonal,double* signs,double rank_tolerance) {
+    for (int j=0;j<width;++j) {
+        double d=columns[j][0];
+        for (int p=0;p<j;++p) {
+            const double x=columns[p][j-p];
+            d-=(signs[p]*x)*x;
+        }
+        if (!std::isfinite(d) || !(std::abs(d)>rank_tolerance)) { return false; }
+        diagonal[j]=d;
+        signs[j]=d>0.0 ? 1.0 : -1.0;
+        columns[j][0]=std::sqrt(std::abs(d));
+        inverse[j]=signs[j]/columns[j][0];
+        for (int r=j+1;r<width;++r) {
+            double x=columns[j][r-j];
+            for (int p=0;p<j;++p) { x-=(signs[p]*columns[p][j-p])*columns[p][r-p]; }
+            columns[j][r-j]=x*inverse[j];
+            if (!std::isfinite(columns[j][r-j])) { return false; }
+        }
+    }
+    // TRSM reads leading coefficients but writes only the rectangular suffix.
+    // Apply J to those coefficients temporarily, then restore W.
+    for (int j=0;j<width;++j) {
+        if (signs[j]<0.0) {
+            for (int r=j+1;r<width;++r) { columns[j][r-j]=-columns[j][r-j]; }
+        }
+    }
+    solve_panel(size,width,columns,inverse);
+    for (int j=0;j<width;++j) {
+        if (signs[j]<0.0) {
+            for (int r=j+1;r<width;++r) { columns[j][r-j]=-columns[j][r-j]; }
+        }
+    }
+    return true;
 }
 
 /**
