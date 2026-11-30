@@ -469,6 +469,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> delays(n, 0), widths(n, 0), panels(n, 0), groups(n, 0);
     std::vector<std::size_t> fast_pivots(n, 0), fallback_searches(n, 0), relaxed_groups(n, 0);
     std::vector<std::size_t> signed_attempts(n, 0), signed_accepted(n, 0);
+    std::vector<std::size_t> normalized_attempts(n,0), normalized_accepted(n,0), normalized_pivots(n,0);
+    std::vector<double> normalized_schur_flops(n,0.0);
+    const bool normalized_panels = std::getenv("FEMF_LDLT_DISABLE_NORMALIZED_PANELS") == nullptr;
     std::vector<std::size_t> signed_skipped_diagonal_updates(factor.signed_batch_skip_diagonal_cache ? n : 0, 0);
     std::vector<std::size_t> signed_simd_entries(factor.signed_batch_simd_rectangle ? n : 0, 0);
     std::vector<std::size_t> signed_register_entries(factor.signed_batch_register_blocking ? n : 0, 0);
@@ -1002,7 +1005,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // Try a normalized positive scalar LDLT panel in private CSC
             // storage, using the same leading-block and rectangular kernels
             // as LLT. Commit only after full-column threshold validation.
-            if (factor.signed_batch_panels && factor.fast_pivoting &&
+            if (normalized_panels && factor.signed_batch_panels && factor.fast_pivoting &&
                 panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5 &&
                 active.back()-active.front()+1 == static_cast<int>(active.size())) {
                 const auto started_trial = profile ? Clock::now() : Clock::time_point{};
@@ -1010,6 +1013,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 const int k = std::min({static_cast<int>(eligible_count),
                     factor.signed_batch_width, factor.block_size-1});
                 if (k >= 4) {
+                    ++normalized_attempts[owner];
                     trial_csc.resize(static_cast<std::size_t>(m)*k);
                     trial_columns.resize(k);
                     trial_inverse.resize(k);
@@ -1046,6 +1050,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         }
                     }
                     if (valid) {
+                        ++normalized_accepted[owner];
+                        normalized_pivots[owner]+=k;
                         // Store unit-lower LDLT factors with shared dense row suffixes.
                         int first_shared=-1;
                         std::size_t shared_begin=0;
@@ -1087,6 +1093,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         for (int j=0;j<k;++j) { shared_columns[j]=trial_columns[j]+k-j; }
                         const int first=active.front()+k;
                         const int count=m-k;
+                        normalized_schur_flops[owner]+=static_cast<double>(count)*(count+1)*k;
                         if (profile) {
                             panel_build_s[owner]+=std::chrono::duration<double>(Clock::now()-started_trial).count();
                         }
@@ -1938,6 +1945,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             "front_contained_sources=%zu front_merged_sources=%zu "
             "pivot_major_cache_rows=%zu simd_cache_apply_quads=%zu "
             "segmented_extend_add_sources=%zu segmented_extend_add_rows=%zu "
+            "normalized_attempts=%zu normalized_accepted=%zu normalized_pivots=%zu normalized_schur_flops=%.0f "
             "(phase sums overlap with parallel work; subphases included in parent bins)\n",
             factor.grouped_fronts,factor.relaxed_groups,factor.fast_path_pivots,
             factor.fallback_searches,sum(assembly_s),sum(search_s),
@@ -1952,7 +1960,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             sum_count(pivot_major_cache_rows),
             sum_count(simd_cache_apply_quads),
             sum_count(segmented_extend_add_sources),
-            sum_count(segmented_extend_add_rows));
+            sum_count(segmented_extend_add_rows),sum_count(normalized_attempts),
+            sum_count(normalized_accepted),sum_count(normalized_pivots),sum(normalized_schur_flops));
     }
     factor.ready = true;
 }
