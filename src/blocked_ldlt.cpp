@@ -48,11 +48,8 @@ namespace {
 
 // A transient Schur contribution with one consuming parent. The origin
 // identifies the live tail for either direct inheritance or extend-add.
-struct BlockFront {
+struct BlockFront : engine::PackedContribution {
     std::vector<int> rows;
-    memory::Values values;
-    int origin = 0;
-    int stride = 0;
 };
 
 // One writer per front: scalar pivot headers and all multiplier entries are
@@ -431,32 +428,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // Relaxed merges admit only a few additional structural rows; branching
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
-    std::vector<int> group_first(n, -1);
-    std::vector<int> group_width(n, 0);
-    for (int first = 0; first < n; ++first) {
-        if (group_first[first] != -1) { continue; }
-        int head = first;
-        int count = 1;
-        group_first[head] = first;
-        while (count < max_supernode_size) {
-            const int parent = symbolic.parent[head];
-            if (parent == -1) { break; }
-            const bool exact = symbolic.reuse_child[parent] == head;
-            if (!exact) {
-                const bool unary = symbolic.first_child[parent] == head &&
-                                   symbolic.next_child[head] == -1;
-                const int current_size = static_cast<int>(symbolic.ptr[head+1]-symbolic.ptr[head]);
-                const int next_size = static_cast<int>(symbolic.ptr[parent+1]-symbolic.ptr[parent]);
-                const int extra = next_size - (current_size-1);
-                if (!factor.relaxed_supernodes || !unary ||
-                    extra > std::max(4,current_size/32)) { break; }
-            }
-            head = parent;
-            group_first[head] = first;
-            ++count;
-        }
-        group_width[head] = count;
-    }
+    const auto front_groups=engine::group_fronts(symbolic,max_supernode_size,factor.relaxed_supernodes);
+    const auto& group_first=front_groups.first;
+    const auto& group_width=front_groups.width;
 
     std::vector<BlockFront> contributions(n);
     std::vector<FrontPivotRecords> records(n);
@@ -619,8 +593,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // columns and child contributions are subsequently added into it.
             const auto zero_started = profile ? Clock::now() : Clock::time_point{};
             const auto width = static_cast<std::size_t>(front.rows.size());
-            front.values.assign(width * (width + 1) / 2, 0.0);
-            front.stride = static_cast<int>(width);
+            front.reset(static_cast<int>(width));
             if (profile) {
                 front_zero_s[owner] += std::chrono::duration<double>(
                     Clock::now()-zero_started).count();
@@ -630,8 +603,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         widths[owner] = width;
         double* const values = front.values.data();
         auto at = [&](int r, int c) -> double& {
-            const auto physical = static_cast<std::size_t>(front.origin + std::max(r,c));
-            return values[physical * (physical + 1) / 2 + front.origin + std::min(r,c)];
+            return values[engine::PackedContribution::offset(front.origin,std::max(r,c),std::min(r,c))];
         };
 
         // A worker's map is live only while assembling its current front;
