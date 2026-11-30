@@ -41,7 +41,7 @@ namespace mf {
  * traversal and final temporary destruction to Other. This reports measurement
  * overhead rather than subtracting an assumed timer cost from the result.
  */
-void Factor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
+void CholeskyFactor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
     // Validate execution settings before entering any OpenMP tasks
     if (threads < 1) { throw std::runtime_error("Thread count must be positive"); }
     if (threads > 1 && profile_enabled) {
@@ -98,7 +98,7 @@ void Factor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
  * @tparam Profile Enable wall-clock boundaries without changing arithmetic.
  */
 template<bool Profile, bool Parallel>
-void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
+void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
     // Compile phase boundaries out of the unprofiled specialization
     using Clock = std::chrono::steady_clock;
     Clock::time_point stamp{};
@@ -410,7 +410,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
  * tasks start only after the common separator has been solved. Serial and
  * parallel paths use the same scalar CSC factors.
  */
-std::vector<double> Factor::solve(const Symbolic& symbolic, const std::vector<double>& rhs) const {
+std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::vector<double>& rhs) const {
     // Validate factor and right-hand-side dimensions before substitution
     const int n = static_cast<int>(symbolic.parent.size());
     if (rhs.size() != static_cast<std::size_t>(n) || value.size() != symbolic.row.size()) {
