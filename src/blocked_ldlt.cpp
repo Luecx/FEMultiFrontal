@@ -368,6 +368,33 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<double> serial_trial_csc,serial_trial_inverse,serial_trial_d,serial_trial_signs;
     std::vector<const double*> serial_shared_columns;
     std::vector<double*> serial_trial_columns;
+    // Keep at most one dead front allocation per power-of-two capacity
+    // class, exclusively in serial traversal. Total retained free capacity
+    // is bounded by 32 MiB (classes starting at 256 KiB through 16 MiB).
+    constexpr std::size_t recycle_min=32768, recycle_max=2097152;
+    std::array<memory::Values,7> recycled_fronts;
+    auto recycle_front=[&](memory::Values& dead) {
+        if (!serial) { return; }
+        const auto cap=dead.capacity();
+        if (cap<recycle_min || cap>recycle_max) { return; }
+        std::size_t bin=0;
+        for (auto v=cap/recycle_min;v>1;v/=2) { ++bin; }
+        auto& slot=recycled_fronts[bin];
+        if (cap>slot.capacity()) {
+            dead.clear();
+            slot=std::move(dead);
+        }
+    };
+    auto reuse_front=[&](memory::Values& dst,std::size_t need) {
+        if (!serial || need<recycle_min/2 || need>recycle_max) { return; }
+        memory::Values* best=nullptr;
+        for (auto& slot : recycled_fronts) {
+            const auto cap=slot.capacity();
+            if (cap>=need && cap<=2*need &&
+                (!best || cap<best->capacity())) { best=&slot; }
+        }
+        if (best) { dst.swap(*best); }
+    };
     auto& failed=driver.failed;
 
     auto process = [&](int owner) {
@@ -458,6 +485,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // columns and child contributions are subsequently added into it.
             const auto zero_started = profile ? Clock::now() : Clock::time_point{};
             const auto width = static_cast<std::size_t>(front.rows.size());
+            reuse_front(front.values,width*(width+1)/2);
             front.reset(static_cast<int>(width));
             if (profile) {
                 front_zero_s[owner] += std::chrono::duration<double>(
@@ -537,6 +565,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 double* const to = values + tr * (tr + 1) / 2 + front.origin;
                 dense::extend_add_row(to,from,static_cast<int>(r),child_map.data(),segments);
             }
+            recycle_front(source.values);
             source = BlockFront{};
         }
 
@@ -1292,6 +1321,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             } else {
                 const auto copy_started = profile ? Clock::now() : Clock::time_point{};
                 output.stride = static_cast<int>(active.size());
+                reuse_front(output.values,active.size()*(active.size()+1)/2);
                 output.values.reserve(active.size() * (active.size()+1) / 2);
                 if (!active.empty()) {
                     // Active indices are sorted. For each output row, the
@@ -1343,6 +1373,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 }
             }
         }
+        // If ownership was transferred, front.values is empty; otherwise
+        // the front is dead after storing its contribution or final pivots.
+        recycle_front(front.values);
         if (profile) {
             contribution_s[owner] +=
                 std::chrono::duration<double>(Clock::now()-contribution_started).count();
