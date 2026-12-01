@@ -628,32 +628,59 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     // row. Every individual c still accumulates pivots in
                     // the original accepted order, including signed 2x2 D.
                     for (int c:active) { row[c]=at(r,c); }
+#if defined(__AVX2__) && defined(__FMA__)
+                    // Keep the candidate tile in registers across the entire
+                    // accepted rank. Every entry receives the same ordered
+                    // FMA sequence as in the pivot-major streaming path.
+                    auto update_tile = [&]<int V>(int c) {
+                        __m256d acc[V];
+                        for (int v=0;v<V;++v) {
+                            acc[v]=_mm256_loadu_pd(row+c+4*v);
+                        }
+                        for (int p=0;p<panel.rank;++p) {
+                            const auto base=static_cast<std::size_t>(p)*width;
+                            const __m256d alpha=_mm256_set1_pd(panel.left[base+r]);
+                            const double* right=panel.right.data()+base+c;
+                            for (int v=0;v<V;++v) {
+                                acc[v]=_mm256_fnmadd_pd(alpha,_mm256_loadu_pd(right+4*v),acc[v]);
+                            }
+                        }
+                        for (int v=0;v<V;++v) {
+                            _mm256_storeu_pd(row+c+4*v,acc[v]);
+                        }
+                    };
+                    std::size_t j=0;
+                    while (j<active.size()) {
+                        const int c=active[j];
+                        // Sorted unique active indices: equal span implies
+                        // no holes. Preserve the incumbent grouping of four.
+                        if (j+32<=active.size() && active[j+31]==c+31) {
+                            update_tile.template operator()<8>(c);
+                            j+=32;
+                        } else if (j+16<=active.size() && active[j+15]==c+15) {
+                            update_tile.template operator()<4>(c);
+                            j+=16;
+                        } else if (j+4<=active.size() && active[j+3]==c+3) {
+                            update_tile.template operator()<1>(c);
+                            j+=4;
+                        } else {
+                            double value=row[c];
+                            for (int p=0;p<panel.rank;++p) {
+                                const auto base=static_cast<std::size_t>(p)*width;
+                                value-=panel.left[base+r]*panel.right[base+c];
+                            }
+                            row[c]=value;
+                            ++j;
+                        }
+                    }
+#else
                     for (int p=0;p<panel.rank;++p) {
                         const auto base=static_cast<std::size_t>(p)*width;
                         const double alpha=panel.left[base+r];
                         const double* const right=panel.right.data()+base;
-                        std::size_t j=0;
-#if defined(__AVX2__) && defined(__FMA__)
-                        const __m256d va=_mm256_set1_pd(alpha);
-                        for (;j+4<=active.size();) {
-                            const int c=active[j];
-                            if (active[j+3]==c+3) {
-                                const __m256d old=_mm256_loadu_pd(row+c);
-                                const __m256d next=_mm256_fnmadd_pd(
-                                    va,_mm256_loadu_pd(right+c),old);
-                                _mm256_storeu_pd(row+c,next);
-                                j+=4;
-                            } else {
-                                row[c]-=alpha*right[c];
-                                ++j;
-                            }
-                        }
-#endif
-                        for (;j<active.size();++j) {
-                            const int c=active[j];
-                            row[c]-=alpha*right[c];
-                        }
+                        for (int c:active) { row[c]-=alpha*right[c]; }
                     }
+#endif
                     for (int c:active) {
                         if (!std::isfinite(row[c])) {
                             throw std::runtime_error("Nonfinite blocked LDLT candidate");
