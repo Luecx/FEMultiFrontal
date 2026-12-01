@@ -942,11 +942,38 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             block.normalized=true;
                             block.lower_begin=recorded_rows.size();
                             block.value_begin=recorded_values.size();
-                            for (int r=j+1; r<m; ++r) {
-                                const double l=trial_columns[j][r-j];
-                                if (l!=0.0) {
-                                    if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
-                                    recorded_values.push_back(l);
+                            // Dense normalized columns are common. Detect
+                            // explicit zeros in vector batches, then append the
+                            // whole contiguous suffix without scalar push_back.
+                            const double* begin=trial_columns[j]+1;
+                            const double* end=begin+(m-j-1);
+                            bool has_zero=false;
+                            const double* q=begin;
+#if defined(__AVX2__) && defined(__FMA__)
+                            const __m256d zero=_mm256_setzero_pd();
+                            for (;end-q>=4;q+=4) {
+                                if (_mm256_movemask_pd(_mm256_cmp_pd(
+                                        _mm256_loadu_pd(q),zero,_CMP_EQ_OQ))) {
+                                    has_zero=true;
+                                    break;
+                                }
+                            }
+#endif
+                            if (!has_zero) { has_zero=std::find(q,end,0.0)!=end; }
+                            if (!has_zero) {
+                                recorded_values.insert(recorded_values.end(),begin,end);
+                                if (!serial) {
+                                    for (int r=j+1;r<m;++r) {
+                                        recorded_rows.push_back(front.rows[active[r]]);
+                                    }
+                                }
+                            } else {
+                                for (int r=j+1; r<m; ++r) {
+                                    const double l=trial_columns[j][r-j];
+                                    if (l!=0.0) {
+                                        if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
+                                        recorded_values.push_back(l);
+                                    }
                                 }
                             }
                             block.lower_count=recorded_values.size()-block.value_begin;
