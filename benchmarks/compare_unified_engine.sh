@@ -2,9 +2,9 @@
 # Build exact revisions in separate worktrees and compare both symmetric modes.
 set -euo pipefail
 
-BASE=${BASE:-ac382bf17391412302086b9b2ba06b2f53393bdc}
+BASE=${BASE:-9ea231454040323a5c0f0dc993f2bdfeeeb2f76b}
 CAND=${CAND:-$(git rev-parse HEAD)}
-CPU=${CPU:-90}
+CPU=${CPU:-0}
 JOBS=${JOBS:-8}
 ROUNDS=${ROUNDS:-3}
 GRID=${GRID:-40}
