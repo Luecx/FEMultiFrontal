@@ -143,17 +143,51 @@ void rank_k_ldlt_indexed_packed(
             }
         }
 
-        // Handle the strictly triangular band and any incomplete panels.
-        // This remains exact for arbitrary active sets, including one active
-        // row, rank-1/2 panels and arbitrary inherited origins.
+        // Reuse the packed factors for the diagonal band and partial row
+        // tiles, including arbitrary active-column holes.
         for (int i=0;i<nr;++i) {
-            const int row=active[first+i];
-            for (int q=j;q<=first+i;++q) {
+            const double* ar=a_panel+i;
+            int q=j;
+            for (;q+4<=first+i+1;q+=4) {
                 const int col=active[q];
+                const bool contiguous=active[q+3]==col+3;
+                __m256d value;
+                if (contiguous) {
+                    value=_mm256_loadu_pd(target[i]+col);
+                } else {
+                    const __m128i ids=_mm_setr_epi32(
+                        active[q],active[q+1],active[q+2],active[q+3]);
+                    value=_mm256_i32gather_pd(target[i],ids,8);
+                }
+                const double* a=ar;
+                const double* b=b_data+static_cast<std::size_t>(q/NR)*rank*NR+q%NR;
+                for (int p=0;p<rank;++p) {
+                    value=_mm256_fnmadd_pd(_mm256_set1_pd(*a),_mm256_load_pd(b),value);
+                    a+=MR;
+                    b+=NR;
+                }
+                const __m256d finite=_mm256_cmp_pd(_mm256_andnot_pd(sign,value),maxval,_CMP_LE_OQ);
+                if (_mm256_movemask_pd(finite)!=15) {
+                    nonfinite.store(true,std::memory_order_relaxed);
+                    return;
+                }
+                if (contiguous) {
+                    _mm256_storeu_pd(target[i]+col,value);
+                } else {
+                    alignas(32) double tmp[4];
+                    _mm256_store_pd(tmp,value);
+                    for (int t=0;t<4;++t) { target[i][active[q+t]]=tmp[t]; }
+                }
+            }
+            for (;q<=first+i;++q) {
+                const int col=active[q];
+                const double* a=ar;
+                const double* b=b_data+static_cast<std::size_t>(q/NR)*rank*NR+q%NR;
                 double value=target[i][col];
                 for (int p=0;p<rank;++p) {
-                    const std::size_t offset=static_cast<std::size_t>(p)*dim;
-                    value-=left[offset+row]*right[offset+col];
+                    value-=*a * *b;
+                    a+=MR;
+                    b+=NR;
                 }
                 if (!std::isfinite(value)) {
                     nonfinite.store(true,std::memory_order_relaxed);
