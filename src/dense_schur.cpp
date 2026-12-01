@@ -106,9 +106,9 @@ static void rank_k_subtract_packed6_impl(
 
     // Accumulate six packed output rows with twelve independent vector FMA chains
     std::atomic<bool> invalid{false};
-    auto update_rows = [&](int tile) {
+    auto update_range = [&](int tile,int first_col,int end_col,bool finish_tail) {
         const int i = tile * 6;
-        int j = 0;
+        int j = first_col;
         if (i + 6 <= n) {
             double* target[6];
             for (int r = 0; r < 6; ++r) {
@@ -116,7 +116,7 @@ static void rank_k_subtract_packed6_impl(
                 target[r] = packed + row * (row + 1) / 2 + origin;
             }
             const double* a_panel = a_data + static_cast<std::size_t>(i / 6) * a_stride;
-            for (; j + 8 <= i; j += 8) {
+            for (; j + 8 <= i && j < end_col; j += 8) {
                 __m256d c00 = _mm256_loadu_pd(target[0] + j + 0);
                 __m256d c01 = _mm256_loadu_pd(target[0] + j + 4);
                 __m256d c10 = _mm256_loadu_pd(target[1] + j + 0);
@@ -184,6 +184,7 @@ static void rank_k_subtract_packed6_impl(
             }
         }
 
+        if (!finish_tail) { return; }
         // Complete diagonal bands and incomplete row panels using the original suffixes
         for (int r = i; r < i + 6 && r < n; ++r) {
             const std::size_t row = static_cast<std::size_t>(origin + r);
@@ -203,6 +204,8 @@ static void rank_k_subtract_packed6_impl(
         }
     };
 
+    auto update_rows = [&](int tile) { update_range(tile,0,n,true); };
+
     // Use the factorization's existing team. The implicit taskgroup retains the
     // panel workspace until every disjoint row tile has completed.
     const int tiles = (n + 5) / 6;
@@ -221,7 +224,36 @@ static void rank_k_subtract_packed6_impl(
     } else
 #endif
     {
-        for (int tile = 0; tile < tiles; ++tile) { update_rows(tile); }
+        if (n >= 1024 && k >= 16) {
+            // Reuse a B stripe over 96 output rows before moving across the
+            // triangle. Keep complete rank accumulation in the original 6x8
+            // microkernel. Limit the B stripe to about 128 KiB; the A stripe
+            // and output tile also need room in the private L2.
+            constexpr int row_tiles = 16;
+            const int col_block = std::clamp((16384/k)/8*8,64,256);
+            const int full_tiles = n/6;
+            for (int first=0; first<full_tiles; first+=row_tiles) {
+                const int last=std::min(first+row_tiles,full_tiles);
+                const int max_col=((last-1)*6/8)*8;
+                for (int c=0; c<max_col; c+=col_block) {
+                    const int end=std::min(c+col_block,max_col);
+                    for (int tile=first; tile<last; ++tile) {
+                        if (c+8<=tile*6) {
+                            update_range(tile,c,end,false);
+                        }
+                    }
+                }
+                // The diagonal band remains in original column order and
+                // is handled exactly once, including tiles with no full block.
+                for (int tile=first; tile<last; ++tile) {
+                    const int tail=(tile*6/8)*8;
+                    update_range(tile,tail,tail,true);
+                }
+            }
+            if (full_tiles<tiles) { update_rows(full_tiles); }
+        } else {
+            for (int tile = 0; tile < tiles; ++tile) { update_rows(tile); }
+        }
     }
 
     if constexpr (Checked) {
