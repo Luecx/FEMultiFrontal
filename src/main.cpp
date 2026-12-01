@@ -39,8 +39,7 @@ int main(int argc, char** argv) {
         // Parse the small standalone command line before opening the matrix
         if (argc < 2) {
             std::cerr << "Usage: mfsolve matrix.mtx [--repeat N] [--ordering nd|natural]"
-                         " [--update-block N]"
-                         ""
+                         " [--block-size N] [--supernode-size N]"
                          " [--threads N] [--thread-sweep]"
                          " [--huge-pages]"
                          " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n";
@@ -56,6 +55,7 @@ int main(int argc, char** argv) {
         std::string ordering     = "nd";
         bool        analyze_only = false;
         int         update_block = 128;
+        int         supernode_size = 0;
         double      reference_s  = 0.0;
         std::string profile_mode = "off";
         int         thread_count = 1;
@@ -73,6 +73,8 @@ int main(int argc, char** argv) {
                 analyze_only = true;
             } else if ((option == "--update-block" || option == "--block-size") && i + 1 < argc) {
                 update_block = std::stoi(argv[++i]);
+            } else if (option == "--supernode-size" && i + 1 < argc) {
+                supernode_size=std::stoi(argv[++i]);
             } else if (option == "--reference-seconds" && i + 1 < argc) {
                 reference_s = std::stod(argv[++i]);
             } else if (option == "--profile-factor" && i + 1 < argc) {
@@ -157,6 +159,7 @@ int main(int argc, char** argv) {
         mf::FactorOptions factor_options;
         factor_options.type=mf::Factorization::LLT;
         factor_options.block_size=update_block;
+        factor_options.supernode_size=supernode_size;
         factor.prefer_huge_pages = huge_pages;
         std::vector<double> totals;
         std::vector<double> normal_factor_times;
