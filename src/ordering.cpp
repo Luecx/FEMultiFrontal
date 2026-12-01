@@ -1254,11 +1254,26 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
 #endif
         for (int v = 0; v < compressed; ++v) {
             for (int e = graph.ptr[v]; e < graph.ptr[v + 1]; ++e) { mark[graph.adj[e]] = v; }
+            const int degree_v=graph.ptr[v+1]-graph.ptr[v];
             for (int e = graph.ptr[v]; e < graph.ptr[v + 1]; ++e) {
-                const int u      = graph.adj[e];
-                int       common = 0;
-                for (int f = graph.ptr[u]; f < graph.ptr[u + 1]; ++f) { common += mark[graph.adj[f]] == v; }
-                graph.edge_weight[e] = 1 + common;
+                const int u=graph.adj[e];
+                const int degree_u=graph.ptr[u+1]-graph.ptr[u];
+                // The compressed adjacency is symmetric and duplicate-free.
+                // Exactly one endpoint owns each edge pair: mark the larger
+                // neighborhood and scan the smaller, with a deterministic tie.
+                if (degree_u>degree_v || (degree_u==degree_v && u<v)) { continue; }
+                int common=0;
+                int reverse=-1;
+                for (int f=graph.ptr[u];f<graph.ptr[u+1];++f) {
+                    const int w=graph.adj[f];
+                    common+=mark[w]==v;
+                    if (w==v) { reverse=f; }
+                }
+                const int weight=1+common;
+                graph.edge_weight[e]=weight;
+                // Every directed entry is written by exactly one owner, even
+                // when the two endpoints reside on different OpenMP workers.
+                if (reverse!=-1) { graph.edge_weight[reverse]=weight; }
             }
         }
     }
