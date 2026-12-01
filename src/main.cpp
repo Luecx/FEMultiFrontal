@@ -40,7 +40,7 @@ int main(int argc, char** argv) {
         if (argc < 2) {
             std::cerr << "Usage: mfsolve matrix.mtx [--repeat N] [--ordering nd|natural]"
                          " [--update-block N]"
-                         " [--schur-kernel baseline|packed|compare]"
+                         ""
                          " [--threads N] [--thread-sweep]"
                          " [--huge-pages]"
                          " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n";
@@ -58,7 +58,6 @@ int main(int argc, char** argv) {
         int         update_block = 128;
         double      reference_s  = 0.0;
         std::string profile_mode = "off";
-        std::string schur_mode   = "packed";
         int         thread_count = 1;
         bool        thread_sweep = false;
         bool        huge_pages   = false;
@@ -72,14 +71,12 @@ int main(int argc, char** argv) {
                 ordering = argv[++i];
             } else if (option == "--analyze-only") {
                 analyze_only = true;
-            } else if (option == "--update-block" && i + 1 < argc) {
+            } else if ((option == "--update-block" || option == "--block-size") && i + 1 < argc) {
                 update_block = std::stoi(argv[++i]);
             } else if (option == "--reference-seconds" && i + 1 < argc) {
                 reference_s = std::stod(argv[++i]);
             } else if (option == "--profile-factor" && i + 1 < argc) {
                 profile_mode = argv[++i];
-            } else if (option == "--schur-kernel" && i + 1 < argc) {
-                schur_mode = argv[++i];
             } else if (option == "--threads" && i + 1 < argc) {
                 thread_count = std::stoi(argv[++i]);
             } else if (option == "--thread-sweep") {
@@ -100,18 +97,9 @@ int main(int argc, char** argv) {
         if (profile_mode != "off" && profile_mode != "on" && profile_mode != "alternate") {
             throw std::runtime_error("--profile-factor expects off, on, or alternate");
         }
-        if (schur_mode != "baseline" && schur_mode != "packed" && schur_mode != "compare") {
-            throw std::runtime_error("--schur-kernel expects baseline, packed, or compare");
-        }
-        if (schur_mode == "compare" && profile_mode == "alternate") {
-            throw std::runtime_error("Kernel comparison requires profiling consistently off or on");
-        }
         if (thread_count < 1) { throw std::runtime_error("--threads must be positive"); }
         if ((thread_sweep || thread_count > 1) && profile_mode != "off") {
             throw std::runtime_error("Phase profiling is serial; use --profile-factor off for multiple threads");
-        }
-        if (thread_sweep && schur_mode == "compare") {
-            throw std::runtime_error("Thread sweeps require a fixed Schur kernel");
         }
 #ifndef _OPENMP
         if (thread_sweep || thread_count > 1) {
@@ -126,7 +114,6 @@ int main(int argc, char** argv) {
         std::cout << "solver=scalar_multifrontal_cholesky threads=" << thread_count
                   << " thread_sweep=" << int(thread_sweep) << " supernodes=0\n";
         std::cout << "factor_profile_mode=" << profile_mode << '\n';
-        std::cout << "schur_kernel_mode=" << schur_mode << '\n';
 #if defined(__AVX2__) && defined(__FMA__)
         std::cout << "dense_backend=avx2_fma baseline_tile=4x8 packed_tile=6x8 transpose_dot=avx2_gather\n";
 #else
@@ -167,13 +154,13 @@ int main(int argc, char** argv) {
         std::vector<double> permuted_rhs(matrix.n);
         for (int i = 0; i < matrix.n; ++i) { permuted_rhs[i] = rhs[order[i]]; }
         mf::Factor factor;
-        factor.update_block_size = update_block;
+        mf::FactorOptions factor_options;
+        factor_options.type=mf::Factorization::LLT;
+        factor_options.block_size=update_block;
         factor.prefer_huge_pages = huge_pages;
         std::vector<double> totals;
         std::vector<double> normal_factor_times;
         std::vector<double> profiled_factor_times;
-        std::vector<double> kernel_factor_times[2];
-        std::vector<double> kernel_numeric_times[2];
         std::vector<int> thread_counts{thread_count};
         if (thread_sweep) {
             thread_counts.clear();
@@ -192,18 +179,15 @@ int main(int argc, char** argv) {
             factor.threads = thread_counts[thread_index];
             // Alternate in one process to compare identical matrices, orderings and factor capacity
             factor.profile_enabled = profile_mode == "on" || (profile_mode == "alternate" && trial % 2 == 1);
-            const bool packed_kernel = schur_mode == "packed" || (schur_mode == "compare" && trial % 2 == 1);
-            factor.schur_kernel = packed_kernel ? mf::Factor::SchurKernel::Packed : mf::Factor::SchurKernel::Baseline;
             const auto factor_start = Clock::now();
-            factor.factorize(permuted, symbolic);
+            factor_options.threads=thread_counts[thread_index];
+            factor.factorize(permuted, symbolic,factor_options);
             const auto factor_end = Clock::now();
-            const auto solution   = factor.solve(symbolic, permuted_rhs);
+            const auto solution   = factor.solve(permuted_rhs);
             const auto solve_end  = Clock::now();
             totals.push_back(seconds(factor_start, solve_end));
             auto& factor_times = factor.profile_enabled ? profiled_factor_times : normal_factor_times;
             factor_times.push_back(seconds(factor_start, factor_end));
-            kernel_factor_times[packed_kernel].push_back(seconds(factor_start, factor_end));
-            kernel_numeric_times[packed_kernel].push_back(totals.back());
             thread_factor_times[thread_index].push_back(seconds(factor_start, factor_end));
             thread_numeric_times[thread_index].push_back(totals.back());
 
@@ -232,7 +216,7 @@ int main(int argc, char** argv) {
                       << " peak_contribution_mib=" << factor.peak_contribution_bytes / 1048576.0
                       << " inherited_fronts=" << factor.inherited_fronts
                       << " minimum_pivot=" << factor.minimum_pivot
-                      << " schur_kernel=" << (packed_kernel ? "packed" : "baseline")
+                      << " schur_kernel=packed"
                       << " threads=" << factor.threads
                       << " threads_used=" << factor.threads_used
                       << " value_alignment=" << (reinterpret_cast<std::uintptr_t>(factor.value.data()) % 64)
@@ -273,14 +257,6 @@ int main(int argc, char** argv) {
             const double profiled = median_time(profiled_factor_times);
             std::cout << "unprofiled_median_factor_s=" << normal << " profiled_median_factor_s=" << profiled
                       << " profiling_time_ratio=" << profiled / normal << '\n';
-        }
-        if (!kernel_factor_times[0].empty() && !kernel_factor_times[1].empty()) {
-            const double baseline_factor = median_time(kernel_factor_times[0]);
-            const double packed_factor   = median_time(kernel_factor_times[1]);
-            std::cout << "baseline_median_factor_s=" << baseline_factor << " packed_median_factor_s=" << packed_factor
-                      << " kernel_factor_speedup=" << baseline_factor / packed_factor
-                      << " baseline_median_numeric_s=" << median_time(kernel_numeric_times[0])
-                      << " packed_median_numeric_s=" << median_time(kernel_numeric_times[1]) << '\n';
         }
         const double first_factor = median_time(thread_factor_times[0]);
         for (std::size_t index = 0; index < thread_counts.size(); ++index) {
