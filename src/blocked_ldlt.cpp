@@ -1273,22 +1273,38 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     const int first_active = active.front();
                     const bool contiguous =
                         static_cast<std::size_t>(active.back()-first_active+1) == active.size();
+                    // Build contiguous active-column runs once, not once per
+                    // output row. Delayed pivots typically introduce a few
+                    // holes into otherwise dense suffixes. Use bulk copies for
+                    // those runs without materializing or zeroing a second front.
+                    std::vector<std::size_t> run_ends;
+                    if (!contiguous) {
+                        for (std::size_t c=1;c<active.size();++c) {
+                            if (active[c]!=active[c-1]+1) { run_ends.push_back(c); }
+                        }
+                        run_ends.push_back(active.size());
+                    }
                     for (std::size_t r=0; r<active.size(); ++r) {
                         const std::size_t physical = static_cast<std::size_t>(
                             front.origin+active[r]);
                         const double* row = values +
                             physical*(physical+1)/2 + front.origin;
                         if (contiguous) {
-                            // One bulk copy per packed output row; input may
-                            // have a nonzero inherited front origin.
                             output.values.insert(
                                 output.values.end(), row+first_active,
                                 row+first_active+r+1);
                         } else {
-                            // Delayed-pivot holes: copy only the active entries
-                            // in canonical packed order; no dense-front repack.
-                            for (std::size_t c=0; c<=r; ++c) {
-                                output.values.push_back(row[active[c]]);
+                            std::size_t c=0;
+                            for (std::size_t run_end : run_ends) {
+                                const std::size_t end=std::min(run_end,r+1);
+                                const double* begin=row+active[c];
+                                if (end-c==1) {
+                                    output.values.push_back(*begin);
+                                } else {
+                                    output.values.insert(output.values.end(),begin,begin+(end-c));
+                                }
+                                c=end;
+                                if (c==r+1) { break; }
                             }
                         }
                     }
