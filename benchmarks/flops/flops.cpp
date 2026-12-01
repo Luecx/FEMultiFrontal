@@ -146,22 +146,25 @@ std::vector<int> parse_list(const std::string& str) {
     return result;
 }
 
+#include "microkernel.h"
+
 int main(int argc,char** argv) try {
     int repeats=5;
-    bool quick=false;
+    bool quick=false, micro=false;
     std::vector<int> custom_sizes, custom_ranks;
     int pitch_pad=0;
     uint64_t raw=0; bool raw_enabled=false;
     for(int i=1;i<argc;++i) {
         std::string opt=argv[i];
         if(opt=="--quick") quick=true;
+        else if(opt=="--micro") micro=true;
         else if(opt=="--repeat"&&i+1<argc) repeats=std::stoi(argv[++i]);
         else if(opt=="--sizes"&&i+1<argc) custom_sizes=parse_list(argv[++i]);
         else if(opt=="--ranks"&&i+1<argc) custom_ranks=parse_list(argv[++i]);
         else if(opt=="--pitch-pad"&&i+1<argc) pitch_pad=std::stoi(argv[++i]);
         else if(opt=="--peak"&&i+1<argc) peak=std::stod(argv[++i]);
         else if(opt=="--raw-fp"&&i+1<argc) { raw=std::stoull(argv[++i],nullptr,0); raw_enabled=true; }
-        else throw std::runtime_error("Usage: flops [--quick] [--repeat N] [--sizes N,...] [--ranks K,...] [--pitch-pad N] [--peak FLOP/cycle] [--raw-fp CONFIG]");
+        else throw std::runtime_error("Usage: flops [--micro] [--quick] [--repeat N] [--sizes N,...] [--ranks K,...] [--pitch-pad N] [--peak FLOP/cycle] [--raw-fp CONFIG]");
     }
     if(repeats<1||pitch_pad<0||pitch_pad>1024||!(peak>0)||!std::isfinite(peak)) throw std::runtime_error("Invalid settings");
     Counter cycles(PERF_TYPE_HARDWARE,PERF_COUNT_HW_CPU_CYCLES);
@@ -177,6 +180,15 @@ int main(int argc,char** argv) try {
     std::vector<Sample> samples;
     for(int r=0;r<repeats;++r) samples.push_back(measure(cycles,fp,[&]{register_fma(iterations);}));
     empirical=report("register_fma",0,12,iterations,96.0*iterations,samples);
+    if(micro) {
+        if(pitch_pad!=0) throw std::runtime_error("--micro does not support --pitch-pad");
+        const auto sizes=custom_sizes.empty()?std::vector<int>{512,1024,1537,2048,3405}:custom_sizes;
+        const auto ranks=custom_ranks.empty()?std::vector<int>{16,33,63,128}:custom_ranks;
+        run_micro<4,8>(cycles,fp,repeats,quick,sizes,ranks);
+        run_micro<6,8>(cycles,fp,repeats,quick,sizes,ranks);
+        run_micro<4,12>(cycles,fp,repeats,quick,sizes,ranks);
+        return 0;
+    }
     // Matrix initialization, warm-up, reference verification and resets outside timing.
     const std::vector<int> sizes=!custom_sizes.empty()?custom_sizes:quick?std::vector<int>{128,512,1024}:std::vector<int>{128,256,512,1024,2048,3405,4096};
     const std::vector<int> ranks=!custom_ranks.empty()?custom_ranks:quick?std::vector<int>{8,32,63}:std::vector<int>{8,16,32,48,63,64,96,128};
