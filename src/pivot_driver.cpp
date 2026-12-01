@@ -97,8 +97,8 @@ int run_pivot_driver(int argc, char** argv) {
     if ((!symmetric && matrix_type != "general") || repeat < 1 || threads < 1) {
         throw std::runtime_error("Expected matrix-type spd/symmetric/psd/general and positive repeat/threads");
     }
-    if (ldlt_block_size < 1 || ldlt_block_size > 256) {
-        throw std::runtime_error("--ldlt-block-size must be in [1,256]");
+    if (ldlt_block_size < 2 || ldlt_block_size > 256) {
+        throw std::runtime_error("--ldlt-block-size must be in [2,256]");
     }
     if (ldlt_supernode_size < 0 || ldlt_supernode_size > 256) {
         throw std::runtime_error("--ldlt-supernode-size must be 0 or in [1,256]");
