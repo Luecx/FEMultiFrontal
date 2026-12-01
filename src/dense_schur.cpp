@@ -184,16 +184,42 @@ static void rank_k_subtract_packed6_impl(
             }
         }
 
-        // Complete diagonal bands and incomplete row panels using the original suffixes
-        for (int r = i; r < i + 6 && r < n; ++r) {
-            const std::size_t row = static_cast<std::size_t>(origin + r);
-            double* target = packed + row * (row + 1) / 2 + origin;
-            for (int c = j; c <= r; ++c) {
-                double value = target[c];
+        // Complete diagonal bands and incomplete row panels directly from
+        // the packed factors. In particular, a partial last row tile must
+        // not scan the original rank-strided columns for its entire width.
+        const double* a_panel=a_data+static_cast<std::size_t>(tile)*a_stride;
+        for (int r=i;r<i+6 && r<n;++r) {
+            const std::size_t row=static_cast<std::size_t>(origin+r);
+            double* target=packed+row*(row+1)/2+origin;
+            const double* ar=a_panel+(r-i);
+            int c=j;
+            for (;c+4<=r+1;c+=4) {
+                const double* a=ar;
+                const double* b=b_data+static_cast<std::size_t>(c/8)*b_stride+c%8;
+                __m256d value=_mm256_loadu_pd(target+c);
                 for (int p=0;p<k;++p) {
-                    double x=columns[p][r];
-                    if constexpr (Checked) { if (signs) { x*=signs[p]; } }
-                    value-=x*columns[p][c];
+                    value=_mm256_fnmadd_pd(_mm256_set1_pd(*a),_mm256_load_pd(b),value);
+                    a+=6;
+                    b+=8;
+                }
+                if constexpr (Checked) {
+                    const auto signbit=_mm256_set1_pd(-0.0);
+                    const auto limit=_mm256_set1_pd(std::numeric_limits<double>::max());
+                    if (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd(signbit,value),limit,_CMP_LE_OQ))!=15) {
+                        invalid.store(true,std::memory_order_relaxed);
+                        return;
+                    }
+                }
+                _mm256_storeu_pd(target+c,value);
+            }
+            for (;c<=r;++c) {
+                const double* a=ar;
+                const double* b=b_data+static_cast<std::size_t>(c/8)*b_stride+c%8;
+                double value=target[c];
+                for (int p=0;p<k;++p) {
+                    value-=*a * *b;
+                    a+=6;
+                    b+=8;
                 }
                 if constexpr (Checked) {
                     if (!std::isfinite(value)) { invalid.store(true,std::memory_order_relaxed); return; }

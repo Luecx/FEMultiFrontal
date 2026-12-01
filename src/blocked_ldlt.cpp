@@ -628,32 +628,59 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     // row. Every individual c still accumulates pivots in
                     // the original accepted order, including signed 2x2 D.
                     for (int c:active) { row[c]=at(r,c); }
+#if defined(__AVX2__) && defined(__FMA__)
+                    // Keep the candidate tile in registers across the entire
+                    // accepted rank. Every entry receives the same ordered
+                    // FMA sequence as in the pivot-major streaming path.
+                    auto update_tile = [&]<int V>(int c) {
+                        __m256d acc[V];
+                        for (int v=0;v<V;++v) {
+                            acc[v]=_mm256_loadu_pd(row+c+4*v);
+                        }
+                        for (int p=0;p<panel.rank;++p) {
+                            const auto base=static_cast<std::size_t>(p)*width;
+                            const __m256d alpha=_mm256_set1_pd(panel.left[base+r]);
+                            const double* right=panel.right.data()+base+c;
+                            for (int v=0;v<V;++v) {
+                                acc[v]=_mm256_fnmadd_pd(alpha,_mm256_loadu_pd(right+4*v),acc[v]);
+                            }
+                        }
+                        for (int v=0;v<V;++v) {
+                            _mm256_storeu_pd(row+c+4*v,acc[v]);
+                        }
+                    };
+                    std::size_t j=0;
+                    while (j<active.size()) {
+                        const int c=active[j];
+                        // Sorted unique active indices: equal span implies
+                        // no holes. Preserve the incumbent grouping of four.
+                        if (j+32<=active.size() && active[j+31]==c+31) {
+                            update_tile.template operator()<8>(c);
+                            j+=32;
+                        } else if (j+16<=active.size() && active[j+15]==c+15) {
+                            update_tile.template operator()<4>(c);
+                            j+=16;
+                        } else if (j+4<=active.size() && active[j+3]==c+3) {
+                            update_tile.template operator()<1>(c);
+                            j+=4;
+                        } else {
+                            double value=row[c];
+                            for (int p=0;p<panel.rank;++p) {
+                                const auto base=static_cast<std::size_t>(p)*width;
+                                value-=panel.left[base+r]*panel.right[base+c];
+                            }
+                            row[c]=value;
+                            ++j;
+                        }
+                    }
+#else
                     for (int p=0;p<panel.rank;++p) {
                         const auto base=static_cast<std::size_t>(p)*width;
                         const double alpha=panel.left[base+r];
                         const double* const right=panel.right.data()+base;
-                        std::size_t j=0;
-#if defined(__AVX2__) && defined(__FMA__)
-                        const __m256d va=_mm256_set1_pd(alpha);
-                        for (;j+4<=active.size();) {
-                            const int c=active[j];
-                            if (active[j+3]==c+3) {
-                                const __m256d old=_mm256_loadu_pd(row+c);
-                                const __m256d next=_mm256_fnmadd_pd(
-                                    va,_mm256_loadu_pd(right+c),old);
-                                _mm256_storeu_pd(row+c,next);
-                                j+=4;
-                            } else {
-                                row[c]-=alpha*right[c];
-                                ++j;
-                            }
-                        }
-#endif
-                        for (;j<active.size();++j) {
-                            const int c=active[j];
-                            row[c]-=alpha*right[c];
-                        }
+                        for (int c:active) { row[c]-=alpha*right[c]; }
                     }
+#endif
                     for (int c:active) {
                         if (!std::isfinite(row[c])) {
                             throw std::runtime_error("Nonfinite blocked LDLT candidate");
@@ -915,11 +942,38 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             block.normalized=true;
                             block.lower_begin=recorded_rows.size();
                             block.value_begin=recorded_values.size();
-                            for (int r=j+1; r<m; ++r) {
-                                const double l=trial_columns[j][r-j];
-                                if (l!=0.0) {
-                                    if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
-                                    recorded_values.push_back(l);
+                            // Dense normalized columns are common. Detect
+                            // explicit zeros in vector batches, then append the
+                            // whole contiguous suffix without scalar push_back.
+                            const double* begin=trial_columns[j]+1;
+                            const double* end=begin+(m-j-1);
+                            bool has_zero=false;
+                            const double* q=begin;
+#if defined(__AVX2__) && defined(__FMA__)
+                            const __m256d zero=_mm256_setzero_pd();
+                            for (;end-q>=4;q+=4) {
+                                if (_mm256_movemask_pd(_mm256_cmp_pd(
+                                        _mm256_loadu_pd(q),zero,_CMP_EQ_OQ))) {
+                                    has_zero=true;
+                                    break;
+                                }
+                            }
+#endif
+                            if (!has_zero) { has_zero=std::find(q,end,0.0)!=end; }
+                            if (!has_zero) {
+                                recorded_values.insert(recorded_values.end(),begin,end);
+                                if (!serial) {
+                                    for (int r=j+1;r<m;++r) {
+                                        recorded_rows.push_back(front.rows[active[r]]);
+                                    }
+                                }
+                            } else {
+                                for (int r=j+1; r<m; ++r) {
+                                    const double l=trial_columns[j][r-j];
+                                    if (l!=0.0) {
+                                        if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
+                                        recorded_values.push_back(l);
+                                    }
                                 }
                             }
                             block.lower_count=recorded_values.size()-block.value_begin;
@@ -1246,22 +1300,38 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     const int first_active = active.front();
                     const bool contiguous =
                         static_cast<std::size_t>(active.back()-first_active+1) == active.size();
+                    // Build contiguous active-column runs once, not once per
+                    // output row. Delayed pivots typically introduce a few
+                    // holes into otherwise dense suffixes. Use bulk copies for
+                    // those runs without materializing or zeroing a second front.
+                    std::vector<std::size_t> run_ends;
+                    if (!contiguous) {
+                        for (std::size_t c=1;c<active.size();++c) {
+                            if (active[c]!=active[c-1]+1) { run_ends.push_back(c); }
+                        }
+                        run_ends.push_back(active.size());
+                    }
                     for (std::size_t r=0; r<active.size(); ++r) {
                         const std::size_t physical = static_cast<std::size_t>(
                             front.origin+active[r]);
                         const double* row = values +
                             physical*(physical+1)/2 + front.origin;
                         if (contiguous) {
-                            // One bulk copy per packed output row; input may
-                            // have a nonzero inherited front origin.
                             output.values.insert(
                                 output.values.end(), row+first_active,
                                 row+first_active+r+1);
                         } else {
-                            // Delayed-pivot holes: copy only the active entries
-                            // in canonical packed order; no dense-front repack.
-                            for (std::size_t c=0; c<=r; ++c) {
-                                output.values.push_back(row[active[c]]);
+                            std::size_t c=0;
+                            for (std::size_t run_end : run_ends) {
+                                const std::size_t end=std::min(run_end,r+1);
+                                const double* begin=row+active[c];
+                                if (end-c==1) {
+                                    output.values.push_back(*begin);
+                                } else {
+                                    output.values.insert(output.values.end(),begin,begin+(end-c));
+                                }
+                                c=end;
+                                if (c==r+1) { break; }
                             }
                         }
                     }
