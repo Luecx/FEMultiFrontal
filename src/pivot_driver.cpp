@@ -108,10 +108,20 @@ int run_pivot_driver(int argc, char** argv) {
     // Select storage before import: a GENERAL numerical operator is never folded
     using Clock = std::chrono::steady_clock;
     const auto start = Clock::now();
-    const auto matrix = symmetric ? GeneralMatrix::from_symmetric(Matrix::read_market(argv[1])) :
-                                    GeneralMatrix::read_market(argv[1]);
+    // The symmetric importer has already validated and canonicalized
+    // the lower triangle. Reuse that exact structural graph rather than
+    // expanding it and globally sorting both halves again.
+    Matrix graph;
+    const auto matrix = [&]() {
+        if (symmetric) {
+            graph=Matrix::read_market(argv[1]);
+            auto full=GeneralMatrix::from_symmetric(graph);
+            return full;
+        }
+        return GeneralMatrix::read_market(argv[1]);
+    }();
     const auto loaded = Clock::now();
-    auto graph = matrix.ordering_graph();
+    if (!symmetric) { graph=matrix.ordering_graph(); }
     const auto graph_built = Clock::now();
     std::vector<int> order(matrix.n);
     if (ordering == "nd") { order = nested_dissection(graph, threads); }
@@ -119,7 +129,25 @@ int run_pivot_driver(int argc, char** argv) {
     const auto ordered = Clock::now();
     const auto permuted = matrix.permute(order, order);
     const auto permuted_at = Clock::now();
-    const auto symbolic_graph = permuted.ordering_graph();
+    const auto symbolic_graph = [&]() {
+        if (!symmetric) { return permuted.ordering_graph(); }
+        // P A P^T remains symmetric, with sorted full CSC columns.
+        // Its lower triangle is exactly the structural union. Symbolic
+        // analysis reads only ptr/row, never numerical values.
+        Matrix lower;
+        lower.n=permuted.n;
+        lower.ptr.reserve(static_cast<std::size_t>(lower.n)+1);
+        lower.row.reserve(graph.row.size());
+        lower.ptr.push_back(0);
+        for (int c=0;c<lower.n;++c) {
+            const auto begin=permuted.row.begin()+permuted.ptr[c];
+            const auto end=permuted.row.begin()+permuted.ptr[c+1];
+            const auto first=std::lower_bound(begin,end,c);
+            lower.row.insert(lower.row.end(),first,end);
+            lower.ptr.push_back(lower.row.size());
+        }
+        return lower;
+    }();
     const auto symbolic_graph_at = Clock::now();
     const auto symbolic = Symbolic::analyze(symbolic_graph, threads);
     const auto analyzed = Clock::now();
