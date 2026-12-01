@@ -36,9 +36,6 @@ struct CholeskyFactor {
     // algorithm compile out all clock reads rather than timing empty scopes.
     enum ProfilePhase { Memory, Assembly, PivotCorrection, Elimination, SchurUpdate, Other, PhaseCount };
 
-    // The packed mode retains the baseline for small fronts and low update ranks
-    enum class SchurKernel { Baseline, Packed };
-
     // Numerical columns are initialized by their owning worker before use
     memory::UninitializedValues value;
 
@@ -52,7 +49,6 @@ struct CholeskyFactor {
     // Maximum exact pivot group and Schur update rank, independent of thread
     // count. The common default is 128; explicit widths lie in [1,256].
     int         update_block_size = 128;
-    SchurKernel schur_kernel      = SchurKernel::Packed;
 
     // One OpenMP team serves subtree tasks and large Schur tiles. Profiling
     // remains serial because overlapping thread intervals are not wall phases.
@@ -93,7 +89,12 @@ private:
 // available internally for benchmark diagnostics and existing clients.
 class Factor : public CholeskyFactor {
 public:
-    using CholeskyFactor::factorize;
+    void factorize(const Matrix& matrix,const Symbolic& symbolic) {
+        plan_=nullptr;
+        CholeskyFactor::factorize(matrix,symbolic);
+        mode_=Factorization::LLT;
+        plan_=&symbolic;
+    }
     using CholeskyFactor::solve;
 
     // Input and symbolic plan must outlive solve. Symmetric lower CSC is
@@ -109,7 +110,6 @@ private:
     Factorization mode_=Factorization::LLT;
     const Symbolic* plan_=nullptr;
     GeneralMatrix expanded_;
-    Matrix lower_;
     PivotFactor pivot_;
 public:
     Factor()=default;
