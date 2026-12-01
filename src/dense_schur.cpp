@@ -78,17 +78,13 @@ static void rank_k_subtract_packed6_impl(
     double* b_data = a_data + a_size;
 
     // Pack A and B in the exact rank-major layout consumed by the microkernel
-    bool positive=true;
-    if constexpr (Checked) {
-        if (signs) { for (int p=0;p<k;++p) { positive=positive && signs[p]>0.0; } }
-    }
     for (std::size_t panel = 0; panel < a_count; ++panel) {
         const int base  = static_cast<int>(panel * 6);
         const int count = std::min(6, n - base);
         for (int p = 0; p < k; ++p) {
             double* target=a_data+panel*a_stride+p*6;
             if constexpr (Checked) {
-                if (!positive && signs && signs[p]<0.0) {
+                if (signs && signs[p]<0.0) {
                     for (int r=0;r<count;++r) { target[r]=-columns[p][base+r]; }
                 } else { std::copy_n(columns[p]+base,count,target); }
             } else { std::copy_n(columns[p]+base,count,target); }
@@ -163,14 +159,12 @@ static void rank_k_subtract_packed6_impl(
                 if constexpr (Checked) {
                     const auto signbit=_mm256_set1_pd(-0.0);
                     const auto limit=_mm256_set1_pd(std::numeric_limits<double>::max());
-                    // Combine all lane predicates before a single movemask.
                     auto finite=[&](__m256d x) {
-                        return _mm256_cmp_pd(_mm256_andnot_pd(signbit,x),limit,_CMP_LE_OQ);
+                        return _mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd(signbit,x),limit,_CMP_LE_OQ))==15;
                     };
-                    const auto f0=_mm256_and_pd(_mm256_and_pd(finite(c00),finite(c01)),_mm256_and_pd(finite(c10),finite(c11)));
-                    const auto f1=_mm256_and_pd(_mm256_and_pd(finite(c20),finite(c21)),_mm256_and_pd(finite(c30),finite(c31)));
-                    const auto f2=_mm256_and_pd(_mm256_and_pd(finite(c40),finite(c41)),_mm256_and_pd(finite(c50),finite(c51)));
-                    if (_mm256_movemask_pd(_mm256_and_pd(_mm256_and_pd(f0,f1),f2))!=15) {
+                    if (!(finite(c00)&&finite(c01)&&finite(c10)&&finite(c11)&&
+                          finite(c20)&&finite(c21)&&finite(c30)&&finite(c31)&&
+                          finite(c40)&&finite(c41)&&finite(c50)&&finite(c51))) {
                         invalid.store(true,std::memory_order_relaxed);
                         return;
                     }
@@ -198,7 +192,7 @@ static void rank_k_subtract_packed6_impl(
                 double value = target[c];
                 for (int p=0;p<k;++p) {
                     double x=columns[p][r];
-                    if constexpr (Checked) { if (!positive && signs) { x*=signs[p]; } }
+                    if constexpr (Checked) { if (signs) { x*=signs[p]; } }
                     value-=x*columns[p][c];
                 }
                 if constexpr (Checked) {
