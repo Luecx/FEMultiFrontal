@@ -310,7 +310,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // Relaxed merges admit only a few additional structural rows; branching
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
-    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,factor.relaxed_supernodes);
+    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,true);
     const auto& front_groups=driver.groups;
     const auto& group_first=front_groups.first;
     const auto& group_width=front_groups.width;
