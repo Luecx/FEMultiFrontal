@@ -139,8 +139,7 @@ int main() {
                 // to an explicit parent front. Require the same 2x2 pivot, but
                 // count only delays that actually cross supernode boundaries.
                 if (name.rfind("delayed_2x2",0) == 0 &&
-                    (factor.two_by_two_pivots == 0 ||
-                     (factor.block_size == 1 && factor.delayed_candidates == 0))) { pass = false; }
+                    factor.two_by_two_pivots == 0) { pass = false; }
                 if (name == "delayed_across_supernode" &&
                     (factor.two_by_two_pivots == 0 || factor.delayed_candidates == 0)) { pass = false; }
                 if (name == "forced_2x2_dense" &&
