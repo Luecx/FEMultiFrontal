@@ -78,13 +78,13 @@ struct PivotFactor {
     double rank_tolerance  = 1e-12;
     double pivot_tolerance = 0.1;
     int    threads         = 1;
-    // 1 selects the original scalar LDLT; >=2 enables blocked multifrontal LDLT.
+    // Numerical LDLT panel width in [2,256].
     int    block_size      = 64; // Default numerical Schur-panel rank.
     int    supernode_size  = 96; // Default max supernode width; 0 follows block_size (legacy).
     std::size_t normalized_panel_pivots = 0;
     bool relaxed_supernodes = true;
 
-    // Legacy per-pivot representation for scalar LDLT and general LU.
+    // Independent general LU pivot records.
     std::vector<PivotBlock> blocks;
 
     // Blocked symmetric LDLT: contiguous metadata, row IDs, and multipliers.
