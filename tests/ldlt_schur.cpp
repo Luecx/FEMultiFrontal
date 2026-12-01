@@ -18,11 +18,12 @@
 #include <string>
 #include <vector>
 
-static void check(int dim, int rank, int origin, int layout, bool parallel_run) {
+static void check(int dim, int rank, int origin, int layout, bool parallel_run, int padding=0) {
 #ifndef _OPENMP
     (void)parallel_run;
 #endif
     const int allocated = origin + dim + 7;
+    const int pitch=dim+padding;
     std::vector<int> active;
     for (int i = 0; i < dim; ++i) {
         if ((layout == 1 && i%13 == 2) ||
@@ -30,11 +31,11 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
             (layout == 3 && i%37 == 3)) { continue; }
         active.push_back(i);
     }
-    std::vector<double> left(static_cast<std::size_t>(rank)*dim);
-    std::vector<double> right(static_cast<std::size_t>(rank)*dim);
+    std::vector<double> left(static_cast<std::size_t>(rank)*pitch,std::numeric_limits<double>::quiet_NaN());
+    std::vector<double> right(static_cast<std::size_t>(rank)*pitch,std::numeric_limits<double>::quiet_NaN());
     for (int p = 0; p < rank; ++p) {
         for (int i = 0; i < dim; ++i) {
-            const auto index = static_cast<std::size_t>(p)*dim+i;
+            const auto index = static_cast<std::size_t>(p)*pitch+i;
             left[index] = std::sin(0.13*i+0.17*p)*0.3;
             right[index] = std::cos(0.07*i-0.11*p)*(p%2 == 0 ? 0.4 : -0.6);
         }
@@ -47,7 +48,7 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
             if (col > row) { break; }
             double v = expected[offset+col];
             for (int p = 0; p < rank; ++p) {
-                const auto base = static_cast<std::size_t>(p)*dim;
+                const auto base = static_cast<std::size_t>(p)*pitch;
                 v -= left[base+row]*right[base+col];
             }
             expected[offset+col] = v;
@@ -61,10 +62,10 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
         auto update = [&] {
             if (variant==0) {
                 mf::dense::rank_k_ldlt_tiled(
-                    origin,dim,active,rank,left.data(),right.data(),actual.data());
+                    origin,pitch,active,rank,left.data(),right.data(),actual.data());
             } else {
                 mf::dense::rank_k_ldlt_indexed_packed(
-                    origin,dim,active,rank,left.data(),right.data(),actual.data());
+                    origin,pitch,active,rank,left.data(),right.data(),actual.data());
             }
         };
 #ifdef _OPENMP
@@ -88,20 +89,21 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
     }
 }
 
-static void check_normalized(int m,int k,int origin) {
+static void check_normalized(int m,int k,int origin,int padding=0) {
+    const int pitch=m+padding;
     // Construct an exact signed factor with alternating positive/negative
     // pivots, then assemble its leading columns plus a nonzero trailing S.
     const int dim=m+origin+3;
     std::vector<double> packed(static_cast<std::size_t>(dim)*(dim+1)/2,7.0);
     std::vector<double> w(static_cast<std::size_t>(m)*k,0.0), signs(k);
-    std::vector<double> storage(static_cast<std::size_t>(m)*k), inverse(k), d(k), found(k), scratch;
+    std::vector<double> storage(static_cast<std::size_t>(pitch)*k,std::numeric_limits<double>::quiet_NaN()), inverse(k), d(k), found(k), scratch;
     std::vector<double*> cols(k);
     std::vector<const double*> suffix(k);
     for (int j=0;j<k;++j) {
         signs[j]=(j%2) ? -1.0 : 1.0;
         w[static_cast<std::size_t>(j)*m+j]=2.0+0.01*j;
         for (int r=j+1;r<m;++r) { w[static_cast<std::size_t>(j)*m+r]=0.1*std::sin(r+j*0.3); }
-        cols[j]=storage.data()+static_cast<std::size_t>(j)*m;
+        cols[j]=storage.data()+static_cast<std::size_t>(j)*pitch;
     }
     auto at=[&](int r,int c)->double& {
         const auto row=static_cast<std::size_t>(origin+r);
@@ -207,7 +209,11 @@ int main() {
         // active set and a high enough rank, then exercise irregular holes.
         check(1025,64,19,0,true);
         check(1025,64,19,1,true);
-        std::cout << "PASS: " << cases+2 << " tiled and indexed packed LDLT Schur cases\n";
+        check(512,32,19,1,false,8);
+        check(1024,64,19,3,true,8);
+        check_normalized(513,63,7,8);
+        check_normalized(512,64,0,9);
+        std::cout << "PASS: " << cases+4 << " tiled and indexed packed LDLT Schur cases\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';
