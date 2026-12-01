@@ -378,7 +378,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         const auto cap=dead.capacity();
         if (cap<recycle_min || cap>recycle_max) { return; }
         std::size_t bin=0;
-        for (auto v=cap/recycle_min;v>1;v/=2) { ++bin; }
+        for (auto v=(cap-1)/recycle_min;v>0;v/=2) { ++bin; }
         auto& slot=recycled_fronts[bin];
         if (cap>slot.capacity()) {
             dead.clear();
