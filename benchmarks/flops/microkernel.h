@@ -334,7 +334,7 @@ void run_micro(Counter& cycles,Counter& fp,int repeats,bool quick,
     for(int k:ranks) {
         // Repeated hot L1 tile. Stage 1 starts from zero and escapes registers;
         // stages 2/3 load and store the same rectangular C tile.
-        std::vector<double> a(size_t(R)*k,0.001),b(size_t(C)*k,0.002),
+        std::vector<double> a(static_cast<std::size_t>(R)*k,0.001),b(static_cast<std::size_t>(C)*k,0.002),
                             c(R*C,1.0);
         double* rows[R];
         for(int r=0;r<R;++r) rows[r]=c.data()+r*C;
