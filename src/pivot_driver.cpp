@@ -127,7 +127,7 @@ int run_pivot_driver(int argc, char** argv) {
     if (ordering == "nd") { order = nested_dissection(graph, threads); }
     else { std::iota(order.begin(), order.end(), 0); }
     const auto ordered = Clock::now();
-    const auto permuted = matrix.permute(order, order);
+    const auto permuted = symmetric ? matrix.permute_symmetric(order) : matrix.permute(order, order);
     const auto permuted_at = Clock::now();
     const auto symbolic_graph = [&]() {
         if (!symmetric) { return permuted.ordering_graph(); }
