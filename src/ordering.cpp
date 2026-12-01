@@ -213,6 +213,25 @@ struct NestedDissection {
     // Threads available for independent subdomain tasks
     int threads = 1;
 
+    // Serial-only inclusive function timings. Initial separator includes
+    // its refinement calls; initial_refine identifies that overlap.
+    enum Phase { Coarsen, Initial, InitialRefine, Refine, Split, Leaf, PhaseCount };
+    struct PhaseStat { double seconds=0; std::size_t calls=0; };
+    mutable std::array<PhaseStat,PhaseCount> phase_stats{};
+    bool detail_profile=false;
+    struct PhaseScope {
+        PhaseStat* stat;
+        std::chrono::steady_clock::time_point start;
+        explicit PhaseScope(PhaseStat* s):stat(s),start(s?std::chrono::steady_clock::now():std::chrono::steady_clock::time_point{}) {}
+        ~PhaseScope() {
+            if (stat) {
+                stat->seconds+=std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count();
+                ++stat->calls;
+            }
+        }
+    };
+    PhaseStat* stat(Phase p) const { return detail_profile ? &phase_stats[p] : nullptr; }
+
     // Recursive dissection and its separator computation. Part labels are 0
     // and 1 for the two parts and 2 for separator vertices.
     void                     dissect(const Graph& g, const std::vector<int>& ids, int first);
@@ -483,6 +502,7 @@ std::vector<signed char> NestedDissection::multilevel(
  *         vertex count sufficiently. The rejected adjacency is never assembled.
  */
 Graph NestedDissection::coarsen(const Graph& g, std::vector<int>& map, int max_vertex, std::uint64_t& rng) const {
+    const PhaseScope scope(stat(Coarsen));
     const int n = g.size();
 
     // Reuse scratch owned by the executing worker. No reference survives a
@@ -586,6 +606,7 @@ Graph NestedDissection::coarsen(const Graph& g, std::vector<int>& map, int max_v
  * @return Part label per vertex: 0 and 1 for the parts, 2 for the separator.
  */
 std::vector<signed char> NestedDissection::initial_separator(const Graph& g, std::uint64_t& rng, int max_part) const {
+    const PhaseScope scope(stat(Initial));
     const int n     = g.size();
     const int total = std::accumulate(g.vertex_weight.begin(), g.vertex_weight.end(), 0);
 
@@ -645,7 +666,10 @@ std::vector<signed char> NestedDissection::initial_separator(const Graph& g, std
         }
 
         // Refine the grown separator and keep the lightest balanced result
-        refine(g, where, max_part);
+        {
+            const PhaseScope scope(stat(InitialRefine));
+            refine(g, where, max_part);
+        }
         std::array<int, 3> weight{};
         for (int v = 0; v < n; ++v) { weight[where[v]] += g.vertex_weight[v]; }
         const int excess      = std::max(0, std::max(weight[0], weight[1]) - max_part);
@@ -685,6 +709,7 @@ std::vector<signed char> NestedDissection::initial_separator(const Graph& g, std
  * @param max_part Maximum weight of either part.
  */
 void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, int max_part) const {
+    const PhaseScope scope(stat(Refine));
     const int               n  = g.size();
     const std::vector<int>& vw = g.vertex_weight;
 
@@ -823,6 +848,7 @@ void NestedDissection::split(const Graph&                   g,
                              int                            count,
                              std::vector<Graph>&            parts,
                              std::vector<std::vector<int>>& part_ids) const {
+    const PhaseScope scope(stat(Split));
     // Assign local numbers and vertex data in parent order
     const int n = g.size();
     parts.assign(count, Graph{});
@@ -868,6 +894,7 @@ void NestedDissection::split(const Graph&                   g,
  * @param first First output position owned by the subdomain.
  */
 void NestedDissection::order_leaf(const std::vector<int>& ids, int first) {
+    const PhaseScope scope(stat(Leaf));
     // Number subdomain vertices first and append their halo
     int thread = 0;
 #ifdef _OPENMP
@@ -1274,6 +1301,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         std::vector<std::array<std::vector<int>, 4>>(threads),
         threads
     };
+    nd.detail_profile=profile && threads==1;
     std::vector<int> ids(compressed);
     std::iota(ids.begin(), ids.end(), 0);
 #ifdef _OPENMP
@@ -1289,6 +1317,13 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
 #endif
 
     phase("dissection");
+    if (nd.detail_profile) {
+        constexpr const char* names[]={"coarsen","initial_inclusive","initial_refine","refine_inclusive","split","leaf"};
+        for (int p=0;p<NestedDissection::PhaseCount;++p) {
+            const auto& st=nd.phase_stats[p];
+            std::fprintf(stderr,"FEMF_DISSECTION_PHASE phase=%s seconds=%.9f calls=%zu\n",names[p],st.seconds,st.calls);
+        }
+    }
     // Expand every supervariable into its consecutive scalar members
     std::vector<int> order;
     order.reserve(n);
