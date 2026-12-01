@@ -16,6 +16,7 @@
 #include <limits>
 #include <numeric>
 #include <stdexcept>
+#include <sstream>
 #include <string>
 #include <vector>
 
@@ -131,24 +132,44 @@ double report(const std::string& name,int n,int k,uint64_t calls,double flops,
     return fpc;
 }
 
+std::vector<int> parse_list(const std::string& str) {
+    std::vector<int> result;
+    std::istringstream input(str);
+    std::string token;
+    while(std::getline(input,token,',')) {
+        size_t used=0;
+        int n=std::stoi(token,&used);
+        if(used!=token.size() || n<1 || n>16384) throw std::runtime_error("Invalid list entry: "+token);
+        result.push_back(n);
+    }
+    if(result.empty()) throw std::runtime_error("Empty size/rank list");
+    return result;
+}
+
 int main(int argc,char** argv) try {
     int repeats=5;
     bool quick=false;
+    std::vector<int> custom_sizes, custom_ranks;
+    int pitch_pad=0;
     uint64_t raw=0; bool raw_enabled=false;
     for(int i=1;i<argc;++i) {
         std::string opt=argv[i];
         if(opt=="--quick") quick=true;
         else if(opt=="--repeat"&&i+1<argc) repeats=std::stoi(argv[++i]);
+        else if(opt=="--sizes"&&i+1<argc) custom_sizes=parse_list(argv[++i]);
+        else if(opt=="--ranks"&&i+1<argc) custom_ranks=parse_list(argv[++i]);
+        else if(opt=="--pitch-pad"&&i+1<argc) pitch_pad=std::stoi(argv[++i]);
         else if(opt=="--peak"&&i+1<argc) peak=std::stod(argv[++i]);
         else if(opt=="--raw-fp"&&i+1<argc) { raw=std::stoull(argv[++i],nullptr,0); raw_enabled=true; }
-        else throw std::runtime_error("Usage: flops [--quick] [--repeat N] [--peak FLOP/cycle] [--raw-fp CONFIG]");
+        else throw std::runtime_error("Usage: flops [--quick] [--repeat N] [--sizes N,...] [--ranks K,...] [--pitch-pad N] [--peak FLOP/cycle] [--raw-fp CONFIG]");
     }
-    if(repeats<1||!(peak>0)||!std::isfinite(peak)) throw std::runtime_error("Invalid settings");
+    if(repeats<1||pitch_pad<0||pitch_pad>1024||!(peak>0)||!std::isfinite(peak)) throw std::runtime_error("Invalid settings");
     Counter cycles(PERF_TYPE_HARDWARE,PERF_COUNT_HW_CPU_CYCLES);
     if(cycles.fd<0) std::cerr<<"Core cycle counter unavailable: "<<std::strerror(errno)
         <<"; reporting wall-time GFLOP/s only (no guessed clock).\n";
     Counter fp(raw_enabled?PERF_TYPE_RAW:~uint32_t(0),raw);
     if(raw_enabled&&fp.fd<0) std::cerr<<"Raw FP counter unavailable: "<<std::strerror(errno)<<'\n';
+    std::cerr<<"factor_pitch_pad="<<pitch_pad<<'\n';
     std::cout<<std::setprecision(10)<<std::unitbuf;
     std::cout<<"kernel,n,k,calls,useful_flops,seconds,cycles,hardware_fp_events,hw_events_per_flop,effective_ghz,gflops,flops_per_cycle,percent_theoretical,percent_register_peak\n";
     const uint64_t iterations=quick?2000000:20000000;
@@ -157,19 +178,20 @@ int main(int argc,char** argv) try {
     for(int r=0;r<repeats;++r) samples.push_back(measure(cycles,fp,[&]{register_fma(iterations);}));
     empirical=report("register_fma",0,12,iterations,96.0*iterations,samples);
     // Matrix initialization, warm-up, reference verification and resets outside timing.
-    const std::vector<int> sizes=quick?std::vector<int>{128,512,1024}:std::vector<int>{128,256,512,1024,2048,3405,4096};
-    const std::vector<int> ranks=quick?std::vector<int>{8,32,63}:std::vector<int>{8,16,32,48,63,64,96,128};
+    const std::vector<int> sizes=!custom_sizes.empty()?custom_sizes:quick?std::vector<int>{128,512,1024}:std::vector<int>{128,256,512,1024,2048,3405,4096};
+    const std::vector<int> ranks=!custom_ranks.empty()?custom_ranks:quick?std::vector<int>{8,32,63}:std::vector<int>{8,16,32,48,63,64,96,128};
     for(int n:sizes) for(int k:ranks) {
-        std::vector<double> w(size_t(n)*k),signed_w(w.size()),sign(k),scratch;
+        const int pitch=n+pitch_pad;
+        std::vector<double> w(size_t(pitch)*k),signed_w(w.size()),sign(k),scratch;
         std::vector<const double*> columns(k);
         std::vector<int> active(n);
         std::iota(active.begin(),active.end(),0);
         for(int p=0;p<k;++p) {
             sign[p]=(p%5==0?-1.0:1.0);
-            columns[p]=w.data()+size_t(p)*n;
+            columns[p]=w.data()+size_t(p)*pitch;
             for(int i=0;i<n;++i) {
-                w[size_t(p)*n+i]=0.001*std::sin(0.13*i+0.17*p);
-                signed_w[size_t(p)*n+i]=sign[p]*w[size_t(p)*n+i];
+                w[size_t(p)*pitch+i]=0.001*std::sin(0.13*i+0.17*p);
+                signed_w[size_t(p)*pitch+i]=sign[p]*w[size_t(p)*pitch+i];
             }
         }
         const int origin=7;
@@ -188,7 +210,7 @@ int main(int argc,char** argv) try {
                 case 1: mf::dense::rank_k_subtract_packed6(n,k,columns.data(),c.data(),origin,scratch); break;
                 case 2: mf::dense::rank_k_subtract_normalized(n,k,columns.data(),c.data(),origin,scratch,nullptr); break;
                 case 3: mf::dense::rank_k_subtract_normalized(n,k,columns.data(),c.data(),origin,scratch,sign.data()); break;
-                case 4: mf::dense::rank_k_ldlt_indexed_packed(origin,n,active,k,w.data(),signed_w.data(),c.data(),&scratch); break;
+                case 4: mf::dense::rank_k_ldlt_indexed_packed(origin,pitch,active,k,w.data(),signed_w.data(),c.data(),&scratch); break;
                 }
             };
             std::fill(c.begin(),c.end(),1.0); kernel();
@@ -196,7 +218,7 @@ int main(int argc,char** argv) try {
             for(size_t ir: {size_t(0),active.size()/2,active.size()-1}) {
                 int row=active[ir],col=active[ir/2];
                 double expected=1.0;
-                for(int p=0;p<k;++p) expected-=w[size_t(p)*n+row]*w[size_t(p)*n+col]*(variant>=3?sign[p]:1.0);
+                for(int p=0;p<k;++p) expected-=w[size_t(p)*pitch+row]*w[size_t(p)*pitch+col]*(variant>=3?sign[p]:1.0);
                 size_t rr=origin+row;
                 if(std::abs(c[rr*(rr+1)/2+origin+col]-expected)>1e-11)
                     throw std::runtime_error("Kernel reference mismatch");
