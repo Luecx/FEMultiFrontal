@@ -645,24 +645,24 @@ std::vector<signed char> NestedDissection::initial_separator(const Graph& g, std
         }
 
         // Turn the lighter boundary layer into the initial vertex separator
+        // The growing queue's membership flags are no longer needed.
+        // Record boundary membership during the weight pass and reuse it
+        // after choosing the lighter side. Moving vertices of that side
+        // cannot change their adjacency to the untouched opposite side.
         std::array<int, 2> boundary{};
         for (int v = 0; v < n; ++v) {
+            queued[v]=0;
             for (int e = g.ptr[v]; e < g.ptr[v + 1]; ++e) {
                 if (where[g.adj[e]] != where[v]) {
                     boundary[where[v]] += g.vertex_weight[v];
+                    queued[v]=1;
                     break;
                 }
             }
         }
         const int side = boundary[0] <= boundary[1] ? 0 : 1;
         for (int v = 0; v < n; ++v) {
-            if (where[v] != side) { continue; }
-            for (int e = g.ptr[v]; e < g.ptr[v + 1]; ++e) {
-                if (where[g.adj[e]] == 1 - side) {
-                    where[v] = 2;
-                    break;
-                }
-            }
+            if (where[v]==side && queued[v]) { where[v]=2; }
         }
 
         // Refine the grown separator and keep the lightest balanced result
@@ -782,11 +782,17 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
                 where[u]      = 2;
                 weight[from] -= vw[u];
                 weight[2]    += vw[u];
+                // Heap updates do not modify where. Compute u's new gain
+                // during the same adjacency traversal, retaining the exact
+                // update and insertion order of the original heap operations.
+                int new_gain=vw[u];
                 for (int f = g.ptr[u]; f < g.ptr[u + 1]; ++f) {
                     const int x = g.adj[f];
-                    if (where[x] == 2 && heap.contains(x)) { heap.change(x, vw[u]); }
+                    const auto part=where[x];
+                    if (part==2 && heap.contains(x)) { heap.change(x, vw[u]); }
+                    else if (part==from) { new_gain-=vw[x]; }
                 }
-                if (locked[u] != pass) { heap.insert(u, gain(u, to)); }
+                if (locked[u] != pass) { heap.insert(u, new_gain); }
             }
 
             // Remember the best state of the pass and stop after a long stall
