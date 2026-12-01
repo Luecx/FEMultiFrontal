@@ -192,6 +192,11 @@ int main() {
                 if (k<=m) { check_normalized(m,k,0); check_normalized(m,k,7); }
             }
         }
+        // Serial cache-blocked Schur path: exact threshold, partial row
+        // tiles, nonzero origins, and a narrower rank-dependent B stripe.
+        check_normalized(1040,16,0);
+        check_normalized(1092,63,7);
+        check_normalized(1153,129,19);
         int cases = 0;
         for (int dim : {0,1,2,3,4,7,8,9,15,16,31,32,33,65,127,257}) {
             for (int rank : {1,2,8,32}) {
