@@ -81,27 +81,7 @@ struct PivotFactor {
     // 1 selects the original scalar LDLT; >=2 enables blocked multifrontal LDLT.
     int    block_size      = 64; // Default numerical Schur-panel rank.
     int    supernode_size  = 96; // Default max supernode width; 0 follows block_size (legacy).
-    // Independent performance switches permit exact A/B comparisons.
-    // The general LU and scalar LDLT paths are unaffected.
-    bool fast_pivoting = true;
-    bool tiled_schur = true;
-    bool indexed_schur = true; // Experimental packed 4x8 SIMD kernel; disable for A/B.
-    bool fast_contribution_copy = true; // Optimized packed outgoing triangle; false runs exact original.
-    bool fast_front_prepare = true; // Merge sorted frontal row patterns; false uses original sort/unique.
-    bool cached_pivot_rows = true; // Incrementally updated lookahead rows and diagonals.
-    bool pivot_major_cache_refresh = true; // Rank-major SIMD rebuild of the lookahead cache.
-    bool simd_cache_apply = true; // AVX2 contiguous-run updates for retained candidate rows.
-    bool segmented_extend_add = true; // Contiguous-run child-to-parent packed assembly.
-    bool normalized_storage = true; // Persist W instead of L for packed symmetric pivots.
-    bool normalized_panels = true; // Shared signed CSC panel; disable for legacy ablations.
     std::size_t normalized_panel_pivots = 0;
-    bool signed_batch_panels = true; // Stable signed 1x1 LDLT batch with exact threshold checks.
-    bool signed_batch_skip_diagonal_cache = true; // Skip batch diagonal maintenance if a flush is mandatory.
-    bool signed_batch_simd_rectangle = true; // AVX2/FMA rectangular batch workspace updates.
-    bool signed_batch_register_blocking = true; // Four-row AVX2 rectangle kernel, requires SIMD rectangle.
-    bool signed_batch_simd_columns = true; // Packed pivot column threshold and multiplier SIMD.
-    int signed_batch_subpanel = 8; // 1: incumbent rank-one updates; >1: deferred rectangular rank-k.
-    int signed_batch_width = 63; // Max speculative pivots per dense working panel (up to block_size-1).
     bool relaxed_supernodes = true;
 
     // Legacy per-pivot representation for scalar LDLT and general LU.
@@ -122,13 +102,6 @@ struct PivotFactor {
     std::size_t grouped_fronts     = 0;
     std::size_t fast_path_pivots   = 0;
     std::size_t fallback_searches  = 0;
-    std::size_t signed_batch_attempts = 0; // Number of narrow batch trials.
-    std::size_t signed_batch_skipped_diagonal_updates = 0; // Avoided scalar diagonal corrections.
-    std::size_t signed_batch_simd_entries = 0; // Workspace entries updated by explicit SIMD.
-    std::size_t signed_batch_register_block_entries = 0; // Subset of SIMD entries in 4x4 tiles.
-    std::size_t signed_batch_simd_column_entries = 0; // Accepted coupling entries normalized by SIMD.
-    std::size_t signed_batch_blocked_entries = 0; // Scalar-equivalent deferred rank-one corrections.
-    std::size_t signed_batch_pivots = 0; // Threshold-accepted signed 1x1 pivots.
     std::size_t relaxed_groups     = 0;
     double minimum_pivot          = 0.0;
 

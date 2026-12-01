@@ -1,0 +1,26 @@
+#pragma once
+#include <cstddef>
+
+namespace mf {
+enum class Factorization { LLT, LDLT, LU };
+
+struct FactorOptions {
+    Factorization type=Factorization::LDLT;
+    int threads=1;
+    int block_size=0;     // automatic: LLT 128, LDLT 64
+    int supernode_size=0; // automatic: LLT follows block size, LDLT 96
+    double rank_tolerance=1e-12;
+    double pivot_tolerance=0.1;
+};
+
+struct FactorStatistics {
+    int rank=0;
+    int positive_directions=0;
+    int negative_directions=0;
+    int two_by_two_pivots=0;
+    std::size_t delayed_candidates=0;
+    std::size_t maximum_front=0;
+    std::size_t fronts=0;
+    double minimum_pivot=0.0;
+};
+} // namespace mf

@@ -41,7 +41,7 @@ namespace mf {
  * traversal and final temporary destruction to Other. This reports measurement
  * overhead rather than subtracting an assumed timer cost from the result.
  */
-void Factor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
+void CholeskyFactor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
     // Validate execution settings before entering any OpenMP tasks
     if (threads < 1) { throw std::runtime_error("Thread count must be positive"); }
     if (threads > 1 && profile_enabled) {
@@ -98,7 +98,7 @@ void Factor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
  * @tparam Profile Enable wall-clock boundaries without changing arithmetic.
  */
 template<bool Profile, bool Parallel>
-void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
+void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
     // Compile phase boundaries out of the unprofiled specialization
     using Clock = std::chrono::steady_clock;
     Clock::time_point stamp{};
@@ -116,7 +116,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
         throw std::runtime_error("Schur update block size must be in [1, 256]");
     }
     const int n          = matrix.n;
-    const int block_size = update_block_size;
+    const int block_size = supernode_size>0 ? std::min(update_block_size,supernode_size) : update_block_size;
     engine::MultifrontalEngine<> driver(symbolic,block_size,false);
     const auto& front_groups=driver.groups;
     const auto& front_first=front_groups.first;
@@ -410,7 +410,7 @@ void Factor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
  * tasks start only after the common separator has been solved. Serial and
  * parallel paths use the same scalar CSC factors.
  */
-std::vector<double> Factor::solve(const Symbolic& symbolic, const std::vector<double>& rhs) const {
+std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::vector<double>& rhs) const {
     // Validate factor and right-hand-side dimensions before substitution
     const int n = static_cast<int>(symbolic.parent.size());
     if (rhs.size() != static_cast<std::size_t>(n) || value.size() != symbolic.row.size()) {
@@ -566,6 +566,81 @@ std::vector<double> Factor::solve(const Symbolic& symbolic, const std::vector<do
     }
     for (int c = n - 1; c >= 0; --c) { backward(c); }
     return x;
+}
+
+namespace {
+void validate_options(const FactorOptions& o) {
+    if (o.threads<1 || o.block_size<0 || o.block_size>256 ||
+        o.supernode_size<0 || o.supernode_size>256 ||
+        (o.type==Factorization::LDLT && o.block_size==1)) {
+        throw std::runtime_error("Invalid factor options");
+    }
+}
+}
+
+void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const FactorOptions& options) {
+    plan_=nullptr;
+    validate_options(options);
+    if (options.type==Factorization::LLT) {
+        threads=options.threads;
+        update_block_size=options.block_size ? options.block_size : 128;
+        supernode_size=options.supernode_size;
+        CholeskyFactor::factorize(matrix,symbolic);
+    } else {
+        expanded_=GeneralMatrix::from_symmetric(matrix);
+        pivot_.kind=options.type==Factorization::LU ? PivotFactor::Kind::General : PivotFactor::Kind::Symmetric;
+        pivot_.threads=options.threads;
+        pivot_.block_size=options.block_size ? options.block_size : 64;
+        pivot_.supernode_size=options.supernode_size ? options.supernode_size : 96;
+        pivot_.rank_tolerance=options.rank_tolerance;
+        pivot_.pivot_tolerance=options.pivot_tolerance;
+        pivot_.factorize(expanded_,symbolic);
+    }
+    mode_=options.type;
+    plan_=&symbolic;
+}
+
+void Factor::factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,const FactorOptions& options) {
+    plan_=nullptr;
+    validate_options(options);
+    if (options.type==Factorization::LLT) {
+        throw std::runtime_error("LLT expects a symmetric lower CSC Matrix");
+    }
+    pivot_.kind=options.type==Factorization::LU ? PivotFactor::Kind::General : PivotFactor::Kind::Symmetric;
+    pivot_.threads=options.threads;
+    pivot_.block_size=options.block_size ? options.block_size : 64;
+    pivot_.supernode_size=options.supernode_size ? options.supernode_size : 96;
+    pivot_.rank_tolerance=options.rank_tolerance;
+    pivot_.pivot_tolerance=options.pivot_tolerance;
+    pivot_.factorize(matrix,symbolic);
+    mode_=options.type;
+    plan_=&symbolic;
+}
+
+std::vector<double> Factor::solve(const std::vector<double>& rhs) const {
+    if (!plan_) { throw std::runtime_error("Factor is not ready"); }
+    return mode_==Factorization::LLT ? CholeskyFactor::solve(*plan_,rhs) : pivot_.solve(rhs);
+}
+
+FactorStatistics Factor::statistics() const {
+    if (!plan_) { throw std::runtime_error("Factor is not ready"); }
+    FactorStatistics s;
+    if (mode_==Factorization::LLT) {
+        s.rank=s.positive_directions=static_cast<int>(plan_->parent.size());
+        s.maximum_front=plan_->max_front;
+        s.fronts=assembled_fronts;
+        s.minimum_pivot=minimum_pivot;
+    } else {
+        s.rank=pivot_.rank;
+        s.positive_directions=pivot_.positive_directions;
+        s.negative_directions=pivot_.negative_directions;
+        s.two_by_two_pivots=pivot_.two_by_two_pivots;
+        s.delayed_candidates=pivot_.delayed_candidates;
+        s.maximum_front=pivot_.maximum_front;
+        s.fronts=pivot_.grouped_fronts;
+        s.minimum_pivot=pivot_.minimum_pivot;
+    }
+    return s;
 }
 
 } // namespace mf

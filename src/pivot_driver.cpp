@@ -77,21 +77,7 @@ int run_pivot_driver(int argc, char** argv) {
     const PivotFactor defaults;
     int ldlt_block_size = defaults.block_size;
     int ldlt_supernode_size = defaults.supernode_size;
-    bool fast_pivoting = true, tiled_schur = true, relaxed_supernodes = true;
-    bool cached_pivot_rows = true;
-    bool pivot_major_cache_refresh = defaults.pivot_major_cache_refresh;
-    bool simd_cache_apply = defaults.simd_cache_apply;
-    bool segmented_extend_add = defaults.segmented_extend_add;
-    bool signed_batch_panels = defaults.signed_batch_panels;
-    bool signed_batch_skip_diagonal_cache = defaults.signed_batch_skip_diagonal_cache;
-    bool signed_batch_simd_rectangle = defaults.signed_batch_simd_rectangle;
-    bool signed_batch_register_blocking = defaults.signed_batch_register_blocking;
-    bool signed_batch_simd_columns = defaults.signed_batch_simd_columns;
-    int signed_batch_width = defaults.signed_batch_width;
-    int signed_batch_subpanel = defaults.signed_batch_subpanel;
-    bool indexed_schur = true;
-    bool fast_contribution_copy = true;
-    bool fast_front_prepare = true;
+    bool relaxed_supernodes = true;
     bool analyze_only = false;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
@@ -103,39 +89,9 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--pivot-tolerance" && i + 1 < argc) { pivot_tolerance = std::stod(argv[++i]); }
         else if (option == "--ldlt-block-size" && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
         else if (option == "--ldlt-supernode-size" && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
-        else if (option == "--ldlt-legacy-pivot-order") { fast_pivoting = false; }
-        else if (option == "--ldlt-no-tiled-schur") { tiled_schur = false; }
-        else if (option == "--ldlt-no-indexed-schur") { indexed_schur = false; }
-        else if (option == "--ldlt-no-fast-contribution-copy") { fast_contribution_copy = false; }
-        else if (option == "--ldlt-no-fast-front-prepare") { fast_front_prepare = false; }
-        else if (option == "--ldlt-no-pivot-cache") { cached_pivot_rows = false; }
-        else if (option == "--ldlt-pivot-major-cache-refresh") { pivot_major_cache_refresh = true; }
-        else if (option == "--ldlt-simd-cache-apply") { simd_cache_apply = true; }
-        else if (option == "--ldlt-segmented-extend-add") { segmented_extend_add = true; }
-        else if (option == "--ldlt-signed-batch-panels") { signed_batch_panels = true; }
-        else if (option == "--ldlt-signed-batch-skip-diagonal-cache") { signed_batch_skip_diagonal_cache = true; }
-        else if (option == "--ldlt-signed-batch-simd-rectangle") { signed_batch_simd_rectangle = true; }
-        else if (option == "--ldlt-signed-batch-register-blocking") { signed_batch_register_blocking = true; }
-        else if (option == "--ldlt-signed-batch-simd-columns") { signed_batch_simd_columns = true; }
-        else if (option == "--ldlt-no-pivot-major-cache-refresh") { pivot_major_cache_refresh = false; }
-        else if (option == "--ldlt-no-simd-cache-apply") { simd_cache_apply = false; }
-        else if (option == "--ldlt-no-segmented-extend-add") { segmented_extend_add = false; }
-        else if (option == "--ldlt-no-signed-batch-panels") { signed_batch_panels = false; }
-        else if (option == "--ldlt-no-signed-batch-skip-diagonal-cache") { signed_batch_skip_diagonal_cache = false; }
-        else if (option == "--ldlt-no-signed-batch-simd-rectangle") { signed_batch_simd_rectangle = false; }
-        else if (option == "--ldlt-no-signed-batch-register-blocking") { signed_batch_register_blocking = false; }
-        else if (option == "--ldlt-no-signed-batch-simd-columns") { signed_batch_simd_columns = false; }
-        else if (option == "--ldlt-signed-batch-subpanel" && i + 1 < argc) { signed_batch_subpanel = std::stoi(argv[++i]); }
-        else if (option == "--ldlt-signed-batch-width" && i + 1 < argc) { signed_batch_width = std::stoi(argv[++i]); }
         else if (option == "--ldlt-no-relaxed-supernodes") { relaxed_supernodes = false; }
         else if (option == "--analyze-only") { analyze_only = true; }
         else { throw std::runtime_error("Unsupported or incomplete pivoted-mode option: " + option); }
-    }
-    if (signed_batch_subpanel < 1 || signed_batch_subpanel > 256) {
-        throw std::runtime_error("--ldlt-signed-batch-subpanel must be in [1,256]");
-    }
-    if (signed_batch_width < 4 || signed_batch_width > 256) {
-        throw std::runtime_error("--ldlt-signed-batch-width must be in [4,256]");
     }
     const bool symmetric = matrix_type == "symmetric" || matrix_type == "psd";
     if ((!symmetric && matrix_type != "general") || repeat < 1 || threads < 1) {
@@ -190,22 +146,6 @@ int run_pivot_driver(int argc, char** argv) {
     factor.threads = threads;
     factor.block_size = ldlt_block_size;
     factor.supernode_size = ldlt_supernode_size;
-    factor.fast_pivoting = fast_pivoting;
-    factor.tiled_schur = tiled_schur;
-    factor.indexed_schur = indexed_schur;
-    factor.fast_contribution_copy = fast_contribution_copy;
-    factor.fast_front_prepare = fast_front_prepare;
-    factor.cached_pivot_rows = cached_pivot_rows;
-    factor.pivot_major_cache_refresh = pivot_major_cache_refresh;
-    factor.simd_cache_apply = simd_cache_apply;
-    factor.segmented_extend_add = segmented_extend_add;
-    factor.signed_batch_panels = signed_batch_panels;
-    factor.signed_batch_skip_diagonal_cache = signed_batch_skip_diagonal_cache;
-    factor.signed_batch_simd_rectangle = signed_batch_simd_rectangle;
-    factor.signed_batch_register_blocking = signed_batch_register_blocking;
-    factor.signed_batch_simd_columns = signed_batch_simd_columns;
-    factor.signed_batch_width = signed_batch_width;
-    factor.signed_batch_subpanel = signed_batch_subpanel;
     factor.relaxed_supernodes = relaxed_supernodes;
     std::vector<double> totals;
     for (int trial = 0; trial < repeat; ++trial) {
@@ -260,23 +200,7 @@ int run_pivot_driver(int argc, char** argv) {
         std::cout << "ldlt_block_size=" << ldlt_block_size
                   << " ldlt_supernode_size="
                   << (ldlt_supernode_size == 0 ? ldlt_block_size : ldlt_supernode_size)
-                  << " pivot_major_cache_refresh=" << int(pivot_major_cache_refresh)
-                  << " simd_cache_apply=" << int(simd_cache_apply)
-                  << " signed_batch_panels=" << int(signed_batch_panels)
-                  << " signed_batch_width=" << signed_batch_width
-                  << " signed_batch_subpanel=" << signed_batch_subpanel
-                  << " signed_batch_blocked_entries=" << factor.signed_batch_blocked_entries
-                  << " signed_batch_attempts=" << factor.signed_batch_attempts
-                  << " signed_batch_skip_diagonal_cache=" << int(signed_batch_skip_diagonal_cache)
-                  << " signed_batch_skipped_diagonal_updates=" << factor.signed_batch_skipped_diagonal_updates
-                  << " signed_batch_simd_rectangle=" << int(signed_batch_simd_rectangle)
-                  << " signed_batch_simd_entries=" << factor.signed_batch_simd_entries
-                  << " signed_batch_register_blocking=" << int(signed_batch_register_blocking)
-                  << " signed_batch_register_block_entries=" << factor.signed_batch_register_block_entries
-                  << " signed_batch_simd_columns=" << int(signed_batch_simd_columns)
-                  << " signed_batch_simd_column_entries=" << factor.signed_batch_simd_column_entries
-                  << " signed_batch_pivots=" << factor.signed_batch_pivots
-                  << " segmented_extend_add=" << int(segmented_extend_add)
+                  << " normalized_pivots=" << factor.normalized_panel_pivots
                   << " blocked_panels=" << factor.blocked_panels
                   << " supernodes=" << factor.grouped_fronts
                   << " relaxed_groups=" << factor.relaxed_groups
