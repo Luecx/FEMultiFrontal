@@ -359,7 +359,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
             for (int local = 0; local < width; ++local) {
                 update_columns.push_back(panel_columns[local] + width - local);
             }
-            if (schur_kernel == SchurKernel::Packed && trailing >= 512 && width >= 8) {
+            if (trailing >= 512 && width >= 8) {
                 dense::rank_k_subtract_packed6(trailing, width, update_columns.data(),
                                               update.data(), buffer.origin, schur_scratch);
             } else {
