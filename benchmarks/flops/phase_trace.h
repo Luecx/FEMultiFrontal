@@ -6,6 +6,7 @@
 #include <unistd.h>
 #include <array>
 #include <chrono>
+#include <cerrno>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -22,7 +23,7 @@ enum Phase { Other, FrontPrepare, RowUnion, FrontZero, PositionMap, OriginalAsse
     Schur, Contribution, ContributionCopy, ContributionMove, Finalize,
     Memory, Assembly, Elimination, TRSM, Count };
 inline constexpr const char* names[] = {"other","front_prepare","row_union","front_zero",
-    "position_map","original_assembly","extend_add","front_setup","trial_allocate",
+    "position_map","original_assembly","extend_add","front_setup","panel_prepare",
     "panel_extract","panel_factor","threshold","factor_store","scalar_panel",
     "pivot_search","cache_refresh","cache_apply","bookkeeping","schur","contribution",
     "contribution_copy","contribution_move","finalize","memory","assembly","elimination","trsm"};
