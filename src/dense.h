@@ -20,17 +20,7 @@ void rank_one_subtract(int n, const double* x, double* packed, int origin = 0);
 // previously eliminated leading rows/columns of an inherited packed matrix.
 void rank_k_subtract(int n, int k, const double* const* columns, double* packed, int origin);
 
-// Alternative register tile and packed input panels for measured kernel comparisons.
-// The packed variant borrows caller-owned scratch and includes panel construction.
-void rank_k_subtract_wide(int n, int k, const double* const* columns, double* packed, int origin);
-void rank_k_subtract_packed(
-    int                  n,
-    int                  k,
-    const double* const* columns,
-    double*              packed,
-    int                  origin,
-    std::vector<double>& scratch
-);
+// Packed six-row kernel for large fronts.
 void rank_k_subtract_packed6(
     int                  n,
     int                  k,

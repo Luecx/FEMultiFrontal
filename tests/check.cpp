@@ -35,6 +35,46 @@
  */
 int main(int, char** argv) {
     try {
+        // Public API: exercise both symmetric modes, LU, mode changes, and
+        // solve readiness after a failed factorization.
+        {
+            mf::Matrix a;
+            a.n=3;
+            a.ptr={0,2,4,5};
+            a.row={0,1,1,2,2};
+            a.value={4,1,3,1,2};
+            const auto plan=mf::Symbolic::analyze(a);
+            const auto full=mf::GeneralMatrix::from_symmetric(a);
+            const std::vector<double> exact={1,-2,3};
+            const auto rhs=a.multiply(exact);
+            mf::Factor f;
+            mf::FactorOptions o;
+            for (auto mode : {mf::Factorization::LLT,mf::Factorization::LDLT,mf::Factorization::LU,mf::Factorization::LLT}) {
+                o.type=mode;
+                if (mode==mf::Factorization::LU) { f.factorize(full,plan,o); }
+                else { f.factorize(a,plan,o); }
+                const auto x=f.solve(rhs);
+                const auto stats=f.statistics();
+                if (stats.rank!=3) { throw std::runtime_error("Unified API rank mismatch"); }
+                if (mode!=mf::Factorization::LU &&
+                    (stats.positive_directions!=3 || stats.negative_directions!=0)) {
+                    throw std::runtime_error("Unified API inertia mismatch");
+                }
+                for (int i=0;i<3;++i) {
+                    if (std::abs(x[i]-exact[i])>1e-12) {
+                        throw std::runtime_error("Unified API solution mismatch");
+                    }
+                }
+            }
+            o.block_size=-1;
+            bool rejected=false;
+            try { f.factorize(a,plan,o); } catch (const std::runtime_error&) { rejected=true; }
+            if (!rejected) { throw std::runtime_error("Unified API accepted invalid options"); }
+            rejected=false;
+            try { f.solve(rhs); } catch (const std::runtime_error&) { rejected=true; }
+            if (!rejected) { throw std::runtime_error("Unified API accepted solve after failure"); }
+            std::cout << "PASS: unified factor API and mode changes\n";
+        }
         // Cache-line alignment and optional page advice must preserve owned values
         for (std::size_t count : {std::size_t(1), std::size_t(17), std::size_t(300000)}) {
             mf::memory::Values values(count, 3.0);
@@ -447,8 +487,7 @@ int main(int, char** argv) {
             for (int i = 0; i < matrix.n; ++i) { exact[i] = std::cos(0.17 * i); }
             const auto rhs = matrix.multiply(exact);
             mf::Factor factor;
-            for (auto kernel : {mf::Factor::SchurKernel::Baseline, mf::Factor::SchurKernel::Packed}) {
-                factor.schur_kernel = kernel;
+            {
                 factor.factorize(matrix, symbolic);
                 const auto x = factor.solve(symbolic, rhs);
                 for (int i = 0; i < matrix.n; ++i) {
@@ -479,12 +518,10 @@ int main(int, char** argv) {
                         }
                     }
                     std::vector<double> scratch;
-                    for (int variant = 0; variant < 4; ++variant) {
+                    for (int variant = 0; variant < 2; ++variant) {
                         std::fill(actual.begin(), actual.end(), 2.0);
                         if (variant == 0) { mf::dense::rank_k_subtract(n, k, pointers.data(), actual.data(), origin); }
-                        if (variant == 1) { mf::dense::rank_k_subtract_wide(n, k, pointers.data(), actual.data(), origin); }
-                        if (variant == 2) { mf::dense::rank_k_subtract_packed(n, k, pointers.data(), actual.data(), origin, scratch); }
-                        if (variant == 3) { mf::dense::rank_k_subtract_packed6(n, k, pointers.data(), actual.data(), origin, scratch); }
+                        if (variant == 1) { mf::dense::rank_k_subtract_packed6(n, k, pointers.data(), actual.data(), origin, scratch); }
                         for (std::size_t i = 0; i < actual.size(); ++i) {
                             if (std::abs(actual[i] - expected[i]) > 1e-12) {
                                 throw std::runtime_error("Batched dense kernel mismatch");

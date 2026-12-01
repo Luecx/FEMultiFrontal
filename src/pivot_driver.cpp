@@ -8,7 +8,7 @@
  * passed through the symmetric importer.
  */
 #include "pivot_driver.h"
-#include "pivot_factor.h"
+#include "factor.h"
 #include "ordering.h"
 
 #include <algorithm>
@@ -74,10 +74,8 @@ int run_pivot_driver(int argc, char** argv) {
     int threads = 1;
     double rank_tolerance = 1e-12;
     double pivot_tolerance = 0.1;
-    const PivotFactor defaults;
-    int ldlt_block_size = defaults.block_size;
-    int ldlt_supernode_size = defaults.supernode_size;
-    bool relaxed_supernodes = true;
+    int ldlt_block_size = 64;
+    int ldlt_supernode_size = 96;
     bool analyze_only = false;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
@@ -87,9 +85,8 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--threads" && i + 1 < argc) { threads = std::stoi(argv[++i]); }
         else if (option == "--rank-tolerance" && i + 1 < argc) { rank_tolerance = std::stod(argv[++i]); }
         else if (option == "--pivot-tolerance" && i + 1 < argc) { pivot_tolerance = std::stod(argv[++i]); }
-        else if (option == "--ldlt-block-size" && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
-        else if (option == "--ldlt-supernode-size" && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
-        else if (option == "--ldlt-no-relaxed-supernodes") { relaxed_supernodes = false; }
+        else if ((option == "--ldlt-block-size" || option == "--block-size") && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
+        else if ((option == "--ldlt-supernode-size" || option == "--supernode-size") && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
         else if (option == "--analyze-only") { analyze_only = true; }
         else { throw std::runtime_error("Unsupported or incomplete pivoted-mode option: " + option); }
     }
@@ -139,22 +136,24 @@ int run_pivot_driver(int argc, char** argv) {
     const auto rhs = matrix.multiply(exact);
     std::vector<double> permuted_rhs(matrix.n);
     for (int i = 0; i < matrix.n; ++i) { permuted_rhs[i] = rhs[order[i]]; }
-    PivotFactor factor;
-    factor.kind = symmetric ? PivotFactor::Kind::Symmetric : PivotFactor::Kind::General;
-    factor.rank_tolerance = rank_tolerance;
-    factor.pivot_tolerance = pivot_tolerance;
-    factor.threads = threads;
-    factor.block_size = ldlt_block_size;
-    factor.supernode_size = ldlt_supernode_size;
-    factor.relaxed_supernodes = relaxed_supernodes;
+    Factor factor;
+    FactorOptions options;
+    options.type=symmetric ? Factorization::LDLT : Factorization::LU;
+    options.rank_tolerance=rank_tolerance;
+    options.pivot_tolerance=pivot_tolerance;
+    options.threads=threads;
+    options.block_size=ldlt_block_size;
+    options.supernode_size=ldlt_supernode_size;
+    FactorStatistics stats;
     std::vector<double> totals;
     for (int trial = 0; trial < repeat; ++trial) {
         const auto begin = Clock::now();
         const double cpu_begin = process_cpu_seconds();
-        factor.factorize(permuted, symbolic);
+        factor.factorize(permuted, symbolic,options);
         const double cpu_factored = process_cpu_seconds();
         const auto factored = Clock::now();
-        if (matrix_type == "psd" && factor.negative_directions != 0) {
+        stats=factor.statistics();
+        if (matrix_type == "psd" && stats.negative_directions != 0) {
             throw std::runtime_error("The declared PSD matrix has negative pivot directions");
         }
         const double cpu_solve_begin = process_cpu_seconds();
@@ -180,13 +179,13 @@ int run_pivot_driver(int argc, char** argv) {
                   << " factor_cpu_s=" << cpu_factored-cpu_begin
                   << " solve_cpu_s=" << cpu_solved-cpu_solve_begin
                   << " numeric_cpu_s=" << (cpu_factored-cpu_begin)+(cpu_solved-cpu_solve_begin)
-                  << " rank_estimate=" << factor.rank << " nullity_estimate=" << matrix.n - factor.rank
-                  << " solution_unique=" << int(factor.rank == matrix.n) << " max_front=" << factor.maximum_front
-                  << " delayed_candidates=" << factor.delayed_candidates << " pivots_2x2=" << factor.two_by_two_pivots
+                  << " rank_estimate=" << stats.rank << " nullity_estimate=" << matrix.n - stats.rank
+                  << " solution_unique=" << int(stats.rank == matrix.n) << " max_front=" << stats.maximum_front
+                  << " delayed_candidates=" << stats.delayed_candidates << " pivots_2x2=" << stats.two_by_two_pivots
                   << " relative_residual=" << relative;
         if (symmetric) {
-            std::cout << " inertia_positive=" << factor.positive_directions << " inertia_negative=" << factor.negative_directions
-                      << " inertia_zero=" << matrix.n - factor.rank;
+            std::cout << " inertia_positive=" << stats.positive_directions << " inertia_negative=" << stats.negative_directions
+                      << " inertia_zero=" << matrix.n - stats.rank;
         }
         std::cout << '\n';
         if (!std::isfinite(relative) || relative > std::max(1e-8, 100.0 * rank_tolerance)) {
@@ -199,13 +198,13 @@ int run_pivot_driver(int argc, char** argv) {
     if (symmetric) {
         std::cout << "ldlt_block_size=" << ldlt_block_size
                   << " ldlt_supernode_size="
-                  << (ldlt_supernode_size == 0 ? ldlt_block_size : ldlt_supernode_size)
-                  << " normalized_pivots=" << factor.normalized_panel_pivots
-                  << " blocked_panels=" << factor.blocked_panels
-                  << " supernodes=" << factor.grouped_fronts
-                  << " relaxed_groups=" << factor.relaxed_groups
-                  << " fast_pivots=" << factor.fast_path_pivots
-                  << " fallback_searches=" << factor.fallback_searches << '\n';
+                  << (ldlt_supernode_size == 0 ? 96 : ldlt_supernode_size)
+                  << " normalized_pivots=" << stats.normalized_panel_pivots
+                  << " blocked_panels=" << stats.blocked_panels
+                  << " supernodes=" << stats.fronts
+                  << " relaxed_groups=" << stats.relaxed_groups
+                  << " fast_pivots=" << stats.fast_path_pivots
+                  << " fallback_searches=" << stats.fallback_searches << '\n';
     }
     std::cout << "median_numeric_s=" << median << '\n';
     return 0;
