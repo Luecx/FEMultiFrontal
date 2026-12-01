@@ -82,7 +82,6 @@ struct PivotFactor {
     int    block_size      = 64; // Default numerical Schur-panel rank.
     int    supernode_size  = 96; // Default max supernode width; 0 follows block_size (legacy).
     std::size_t normalized_panel_pivots = 0;
-    bool relaxed_supernodes = true;
 
     // Independent general LU pivot records.
     std::vector<PivotBlock> blocks;
