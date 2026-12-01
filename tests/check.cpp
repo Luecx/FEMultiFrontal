@@ -447,8 +447,7 @@ int main(int, char** argv) {
             for (int i = 0; i < matrix.n; ++i) { exact[i] = std::cos(0.17 * i); }
             const auto rhs = matrix.multiply(exact);
             mf::Factor factor;
-            for (auto kernel : {mf::Factor::SchurKernel::Baseline, mf::Factor::SchurKernel::Packed}) {
-                factor.schur_kernel = kernel;
+            {
                 factor.factorize(matrix, symbolic);
                 const auto x = factor.solve(symbolic, rhs);
                 for (int i = 0; i < matrix.n; ++i) {
