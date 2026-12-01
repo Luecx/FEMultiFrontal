@@ -974,9 +974,23 @@ void NestedDissection::order_leaf(const std::vector<int>& ids, int first) {
                 const int u = w * 64 + std::countr_zero(bits);
                 if (u >= size) { break; }
                 std::uint64_t* target = rows.data() + static_cast<std::size_t>(u) * words;
-                for (int k = 0; k < words; ++k) { target[k] |= clique[k]; }
+                // u was adjacent to best, which just ceased to be live.
+                // All other old live neighbors remain; only newly introduced
+                // clique bits add weight. The clique includes u itself, which
+                // was not in target and must not contribute to its own degree.
+                int delta=-weight[best]-weight[u];
+                for (int k=0;k<words;++k) {
+                    const std::uint64_t added=clique[k] & ~target[k];
+                    target[k] |= clique[k];
+                    if (unit_weights) { delta+=std::popcount(added); }
+                    else {
+                        for (auto bits=added;bits;bits&=bits-1) {
+                            delta+=weight[k*64+std::countr_zero(bits)];
+                        }
+                    }
+                }
                 target[u / 64] &= ~(std::uint64_t(1) << (u % 64));
-                degree[u] = degree_of(u);
+                degree[u]+=delta;
             }
         }
     }
