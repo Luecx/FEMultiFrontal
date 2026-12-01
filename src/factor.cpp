@@ -639,6 +639,11 @@ FactorStatistics Factor::statistics() const {
         s.maximum_front=pivot_.maximum_front;
         s.fronts=pivot_.grouped_fronts;
         s.minimum_pivot=pivot_.minimum_pivot;
+        s.normalized_panel_pivots=pivot_.normalized_panel_pivots;
+        s.blocked_panels=pivot_.blocked_panels;
+        s.relaxed_groups=pivot_.relaxed_groups;
+        s.fast_path_pivots=pivot_.fast_path_pivots;
+        s.fallback_searches=pivot_.fallback_searches;
     }
     return s;
 }
