@@ -15,6 +15,7 @@
 #include <chrono>
 #include <cmath>
 #include <ctime>
+#include <cstdint>
 #if defined(_WIN32)
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -111,12 +112,16 @@ int run_pivot_driver(int argc, char** argv) {
                                     GeneralMatrix::read_market(argv[1]);
     const auto loaded = Clock::now();
     auto graph = matrix.ordering_graph();
+    const auto graph_built = Clock::now();
     std::vector<int> order(matrix.n);
     if (ordering == "nd") { order = nested_dissection(graph, threads); }
     else { std::iota(order.begin(), order.end(), 0); }
     const auto ordered = Clock::now();
     const auto permuted = matrix.permute(order, order);
-    const auto symbolic = Symbolic::analyze(permuted.ordering_graph(), threads);
+    const auto permuted_at = Clock::now();
+    const auto symbolic_graph = permuted.ordering_graph();
+    const auto symbolic_graph_at = Clock::now();
+    const auto symbolic = Symbolic::analyze(symbolic_graph, threads);
     const auto analyzed = Clock::now();
     auto elapsed = [](Clock::time_point begin, Clock::time_point end) {
         return std::chrono::duration<double>(end - begin).count();
@@ -126,9 +131,38 @@ int run_pivot_driver(int argc, char** argv) {
               << "matrix_n=" << matrix.n << " full_nnz=" << matrix.row.size() << " ordering=" << ordering << '\n'
               << "load_s=" << elapsed(start, loaded) << " graph_ordering_s=" << elapsed(loaded, ordered)
               << " permutation_symbolic_s=" << elapsed(ordered, analyzed) << '\n'
+              << "graph_build_s=" << elapsed(loaded, graph_built)
+              << " ordering_s=" << elapsed(graph_built, ordered)
+              << " matrix_permute_s=" << elapsed(ordered, permuted_at)
+              << " permuted_graph_s=" << elapsed(permuted_at, symbolic_graph_at)
+              << " symbolic_s=" << elapsed(symbolic_graph_at, analyzed)
+              << " preparation_s=" << elapsed(loaded, analyzed) << '\n'
+              << "symbolic_nnz=" << symbolic.row.size()
+              << " symbolic_max_front=" << symbolic.max_front
+              << " symbolic_flops=" << symbolic.factor_flops << '\n'
               << "scaling=sqrt_row_column_max rank_tolerance=" << rank_tolerance
               << " pivot_tolerance=" << pivot_tolerance << " rank_method=threshold_front_pivots\n";
-    if (analyze_only) { return 0; }
+    if (analyze_only) {
+        // Hash structural output outside preparation timing, so equal fill
+        // counts alone cannot conceal changed permutations or frontal rows.
+        std::uint64_t hash=14695981039346656037ull;
+        auto mix_range=[&](const auto& range) {
+            for (const auto x : range) {
+                hash^=static_cast<std::uint64_t>(x);
+                hash*=1099511628211ull;
+            }
+        };
+        mix_range(order);
+        mix_range(permuted.ptr);
+        mix_range(permuted.row);
+        mix_range(symbolic.ptr);
+        mix_range(symbolic.row);
+        mix_range(symbolic.parent);
+        mix_range(symbolic.reuse_child);
+        mix_range(symbolic.postorder);
+        std::cout << "preparation_hash=" << hash << '\n';
+        return 0;
+    }
 
     // Build the same nonconstant manufactured load in original matrix coordinates
     std::vector<double> exact(matrix.n);
