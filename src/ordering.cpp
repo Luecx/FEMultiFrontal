@@ -120,7 +120,8 @@ struct GainHeap {
     // Construction and membership
     void resize(int n) {
         items.clear();
-        key.assign(n, 0);
+        // Keys are initialized by insert before any heap access.
+        key.resize(n);
         position.assign(n, -1);
     }
     void clear() {
@@ -150,8 +151,10 @@ struct GainHeap {
         if (p < static_cast<int>(items.size())) {
             items[p]       = last;
             position[last] = p;
-            sift_up(p);
-            sift_down(position[last]);
+            // A replacement can violate the heap in only one direction.
+            // Retain the original strict comparison and tie behavior.
+            if (p>0 && key[items[(p-1)/2]]<key[last]) { sift_up(p); }
+            else { sift_down(p); }
         }
     }
 
@@ -219,6 +222,15 @@ struct NestedDissection {
     struct PhaseStat { double seconds=0; std::size_t calls=0; };
     mutable std::array<PhaseStat,PhaseCount> phase_stats{};
     bool detail_profile=false;
+
+    // Refinement is nonrecursive and contains no task scheduling point.
+    // Reuse storage per executing worker across all levels and initial tries.
+    struct RefineWorkspace {
+        GainHeap heap;
+        std::vector<int> separator, next, locked, listed;
+        std::vector<std::pair<int,signed char>> log;
+    };
+    mutable std::vector<RefineWorkspace> refine_workspace;
     struct PhaseScope {
         PhaseStat* stat;
         std::chrono::steady_clock::time_point start;
@@ -713,9 +725,15 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
     const int               n  = g.size();
     const std::vector<int>& vw = g.vertex_weight;
 
+    int worker=0;
+#ifdef _OPENMP
+    if (threads>1) { worker=omp_get_thread_num(); }
+#endif
+    auto& work=refine_workspace[worker];
+    auto& separator=work.separator;
+    separator.clear();
     // Accumulate the part weights and collect the initial separator
     std::array<int, 3> weight{};
-    std::vector<int>   separator;
     for (int v = 0; v < n; ++v) {
         weight[where[v]] += vw[v];
         if (where[v] == 2) { separator.push_back(v); }
@@ -739,11 +757,13 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
         return value;
     };
 
-    GainHeap heap;
+    auto& heap=work.heap;
     heap.resize(n);
-    std::vector<int>                         locked(n, -1);
-    std::vector<int>                         listed(n, -1);
-    std::vector<std::pair<int, signed char>> log;
+    auto& locked=work.locked;
+    auto& listed=work.listed;
+    auto& log=work.log;
+    locked.assign(n,-1);
+    listed.assign(n,-1);
     int to   = weight[0] < weight[1] ? 1 : 0;
     int idle = 0;
     for (int pass = 0; pass < 2 * kRefinePasses && !separator.empty(); ++pass) {
@@ -811,7 +831,8 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
         }
 
         // Collect the new separator from the old one and the retained moves
-        std::vector<int> next;
+        auto& next=work.next;
+        next.clear();
         next.reserve(separator.size());
         auto keep = [&](int v) {
             if (where[v] == 2 && listed[v] != pass) {
@@ -821,7 +842,7 @@ void NestedDissection::refine(const Graph& g, std::vector<signed char>& where, i
         };
         for (int v : separator) { keep(v); }
         for (const auto& [v, previous] : log) { keep(v); }
-        separator = std::move(next);
+        separator.swap(next);
 
         // Stop after both directions failed to improve
         if (best < start) { idle = 0; } else if (++idle >= 2) { break; }
@@ -1316,6 +1337,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         threads
     };
     nd.detail_profile=profile && threads==1;
+    nd.refine_workspace.resize(threads);
     std::vector<int> ids(compressed);
     std::iota(ids.begin(), ids.end(), 0);
 #ifdef _OPENMP
