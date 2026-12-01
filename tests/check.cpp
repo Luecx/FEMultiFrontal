@@ -35,6 +35,38 @@
  */
 int main(int, char** argv) {
     try {
+        // Symmetric linear permutation must preserve exact numerical CSC,
+        // including absent diagonals, isolated vertices and signed entries.
+        for (int n : {1,2,17,127,1021}) {
+            mf::Matrix lower;
+            lower.n=n;
+            lower.ptr.push_back(0);
+            for (int c=0;c<n;++c) {
+                for (int r=c;r<n;++r) {
+                    const auto h=static_cast<std::uint64_t>(r+1)*2654435761ull
+                        ^ static_cast<std::uint64_t>(c+1)*2246822519ull;
+                    if ((r==c && c%3!=0) || (r>c && c%11!=0 && r%11!=0 && h%23==0)) {
+                        lower.row.push_back(r);
+                        lower.value.push_back(static_cast<double>((r+3)*(c+1)%101-50));
+                    }
+                }
+                lower.ptr.push_back(lower.row.size());
+            }
+            const auto full=mf::GeneralMatrix::from_symmetric(lower);
+            std::vector<int> order(n);
+            std::iota(order.begin(),order.end(),0);
+            for (int trial=0;trial<3;++trial) {
+                if (trial==1) { std::reverse(order.begin(),order.end()); }
+                if (trial==2) { order=mf::nested_dissection(lower); }
+                const auto reference=full.permute(order,order);
+                const auto actual=full.permute_symmetric(order);
+                if (reference.ptr!=actual.ptr || reference.row!=actual.row ||
+                    reference.value!=actual.value) {
+                    throw std::runtime_error("Linear symmetric permutation mismatch");
+                }
+            }
+        }
+        std::cout << "PASS: exact linear symmetric permutation\n";
         // Public API: exercise both symmetric modes, LU, mode changes, and
         // solve readiness after a failed factorization.
         {

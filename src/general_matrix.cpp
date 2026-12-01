@@ -205,6 +205,43 @@ GeneralMatrix GeneralMatrix::permute(const std::vector<int>& rows, const std::ve
 }
 
 /**
+ * Permute an exactly symmetric full CSC matrix without sorting any column.
+ * Traverse old rows in new row order using symmetry to read them as columns.
+ * Each destination column then receives strictly increasing new row IDs.
+ * Column lengths are invariant under the simultaneous row/column permutation.
+ */
+GeneralMatrix GeneralMatrix::permute_symmetric(const std::vector<int>& order) const {
+    if (order.size()!=static_cast<std::size_t>(n)) {
+        throw std::runtime_error("Symmetric permutation dimension mismatch");
+    }
+    std::vector<int> inverse(n,-1);
+    GeneralMatrix result;
+    result.n=n;
+    result.ptr.resize(static_cast<std::size_t>(n)+1,0);
+    for (int i=0;i<n;++i) {
+        const int old=order[i];
+        if (old<0 || old>=n || inverse[old]!=-1) {
+            throw std::runtime_error("Invalid symmetric permutation");
+        }
+        inverse[old]=i;
+        result.ptr[i+1]=result.ptr[i]+ptr[old+1]-ptr[old];
+    }
+    result.row.resize(row.size());
+    result.value.resize(value.size());
+    auto next=result.ptr;
+    for (int r=0;r<n;++r) {
+        const int old=order[r];
+        for (std::size_t p=ptr[old];p<ptr[old+1];++p) {
+            const int c=inverse[row[p]];
+            const auto q=next[c]++;
+            result.row[q]=r;
+            result.value[q]=value[p];
+        }
+    }
+    return result;
+}
+
+/**
  * Construct the symmetric structural union for ordering and a frontal tree.
  *
  * Unit-valued graph entries describe adjacency only. The numerical A remains
