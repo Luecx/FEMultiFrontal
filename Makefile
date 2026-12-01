@@ -23,7 +23,7 @@ LIB_OBJECTS := $(LIB_SOURCES:src/%.cpp=$(BUILD_DIR)/%.o)
 TEST_OBJECTS := $(BUILD_DIR)/tests/check.o $(BUILD_DIR)/tests/robustness.o $(BUILD_DIR)/tests/pivot_update.o $(BUILD_DIR)/tests/ldlt_schur.o $(BUILD_DIR)/tests/ldlt_extend_add.o
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/main.o $(TEST_OBJECTS)
 
-.PHONY: all check test clean
+.PHONY: all check test clean flops
 all: $(BUILD_DIR)/mfsolve
 
 $(BUILD_DIR)/mfsolve: $(LIB_OBJECTS) $(BUILD_DIR)/main.o
@@ -59,9 +59,18 @@ check: $(BUILD_DIR)/tests/check $(BUILD_DIR)/tests/robustness $(BUILD_DIR)/tests
 	./$(BUILD_DIR)/tests/ldlt_schur
 	./$(BUILD_DIR)/tests/ldlt_extend_add
 
+flops: $(BUILD_DIR)/benchmarks/flops
+
+$(BUILD_DIR)/benchmarks/flops: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/flops.o
+	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
+$(BUILD_DIR)/benchmarks/flops.o: benchmarks/flops/flops.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
 test: check
 
 clean:
 	$(RM) -r build
 
--include $(OBJECTS:.o=.d)
+-include $(OBJECTS:.o=.d) $(BUILD_DIR)/benchmarks/flops.d
