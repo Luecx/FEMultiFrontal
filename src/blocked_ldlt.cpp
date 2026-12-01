@@ -806,7 +806,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 batch_diagonal_stale=true;
             } else if (active.size() >= 96 && panel.rank >= 8) {
                 dense::rank_k_ldlt_indexed_packed(front.origin,width,active,panel.rank,
-                    panel.left.data(),panel.right.data(),values);
+                    panel.left.data(),panel.right.data(),values,&shared_scratch);
             } else {
                 rank_k_update(front.origin, width, active, panel, values);
             }
@@ -969,7 +969,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                     }
                                 }
                                 dense::rank_k_ldlt_indexed_packed(front.origin,width,active,k,
-                                    scaled_panel.data(),signed_panel.data(),values);
+                                    scaled_panel.data(),signed_panel.data(),values,&shared_scratch);
                             }
                         }
                         if (profile) {
