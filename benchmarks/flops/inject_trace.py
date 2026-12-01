@@ -55,6 +55,6 @@ if "int pitch = 0;" in s:
 else:
     pitch = "dim"
 patch("blocked_ldlt.cpp", [
-    ("    if (panel.rank == 0) { return; }",
-     f"    flop_trace::Scope trace(\"ldlt_small\",static_cast<int>(active.size()),panel.rank,origin,{pitch});\n    if (panel.rank == 0) {{ return; }}"),
+    ("\n    if (panel.rank == 0) { return; }",
+     f"\n    flop_trace::Scope trace(\"ldlt_small\",static_cast<int>(active.size()),panel.rank,origin,{pitch});\n    if (panel.rank == 0) {{ return; }}"),
 ])
