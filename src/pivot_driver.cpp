@@ -77,7 +77,6 @@ int run_pivot_driver(int argc, char** argv) {
     const PivotFactor defaults;
     int ldlt_block_size = defaults.block_size;
     int ldlt_supernode_size = defaults.supernode_size;
-    bool relaxed_supernodes = true;
     bool analyze_only = false;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
@@ -87,9 +86,8 @@ int run_pivot_driver(int argc, char** argv) {
         else if (option == "--threads" && i + 1 < argc) { threads = std::stoi(argv[++i]); }
         else if (option == "--rank-tolerance" && i + 1 < argc) { rank_tolerance = std::stod(argv[++i]); }
         else if (option == "--pivot-tolerance" && i + 1 < argc) { pivot_tolerance = std::stod(argv[++i]); }
-        else if (option == "--ldlt-block-size" && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
-        else if (option == "--ldlt-supernode-size" && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
-        else if (option == "--ldlt-no-relaxed-supernodes") { relaxed_supernodes = false; }
+        else if ((option == "--ldlt-block-size" || option == "--block-size") && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
+        else if ((option == "--ldlt-supernode-size" || option == "--supernode-size") && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
         else if (option == "--analyze-only") { analyze_only = true; }
         else { throw std::runtime_error("Unsupported or incomplete pivoted-mode option: " + option); }
     }
@@ -146,7 +144,6 @@ int run_pivot_driver(int argc, char** argv) {
     factor.threads = threads;
     factor.block_size = ldlt_block_size;
     factor.supernode_size = ldlt_supernode_size;
-    factor.relaxed_supernodes = relaxed_supernodes;
     std::vector<double> totals;
     for (int trial = 0; trial < repeat; ++trial) {
         const auto begin = Clock::now();
