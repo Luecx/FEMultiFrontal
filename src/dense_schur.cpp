@@ -67,10 +67,10 @@ static void rank_k_subtract_packed6_impl(
     }
 
     // Reserve one aligned workspace for both panel layouts, rounding the B start to 64 bytes
-    const std::size_t a_count  = (static_cast<std::size_t>(n) + 5) / 6;
-    const std::size_t b_count  = (static_cast<std::size_t>(n) + 7) / 8;
-    const std::size_t a_stride = static_cast<std::size_t>(k) * 6;
-    const std::size_t b_stride = static_cast<std::size_t>(k) * 8;
+    const std::size_t a_count  = (static_cast<std::size_t>(n) + 3) / 4;
+    const std::size_t b_count  = (static_cast<std::size_t>(n) + 11) / 12;
+    const std::size_t a_stride = static_cast<std::size_t>(k) * 4;
+    const std::size_t b_stride = static_cast<std::size_t>(k) * 12;
     const std::size_t a_size   = (a_count * a_stride + 7) / 8 * 8;
     scratch.resize(a_size + b_count * b_stride + 8);
     const std::uintptr_t address = reinterpret_cast<std::uintptr_t>(scratch.data());
@@ -79,10 +79,10 @@ static void rank_k_subtract_packed6_impl(
 
     // Pack A and B in the exact rank-major layout consumed by the microkernel
     for (std::size_t panel = 0; panel < a_count; ++panel) {
-        const int base  = static_cast<int>(panel * 6);
-        const int count = std::min(6, n - base);
+        const int base  = static_cast<int>(panel * 4);
+        const int count = std::min(4, n - base);
         for (int p = 0; p < k; ++p) {
-            double* target=a_data+panel*a_stride+p*6;
+            double* target=a_data+panel*a_stride+p*4;
             if constexpr (Checked) {
                 if (signs && signs[p]<0.0) {
                     for (int r=0;r<count;++r) { target[r]=-columns[p][base+r]; }
@@ -91,70 +91,71 @@ static void rank_k_subtract_packed6_impl(
         }
     }
     for (std::size_t panel = 0; panel < b_count; ++panel) {
-        const int base  = static_cast<int>(panel * 8);
-        const int count = std::min(8, n - base);
+        const int base  = static_cast<int>(panel * 12);
+        const int count = std::min(12, n - base);
         for (int p = 0; p < k; ++p) {
-            double* target = b_data + panel * b_stride + p * 8;
-            if (count == 8) {
+            double* target = b_data + panel * b_stride + p * 12;
+            if (count == 12) {
                 _mm256_store_pd(target, _mm256_loadu_pd(columns[p] + base));
                 _mm256_store_pd(target + 4, _mm256_loadu_pd(columns[p] + base + 4));
+                _mm256_store_pd(target + 8, _mm256_loadu_pd(columns[p] + base + 8));
             } else {
                 std::copy_n(columns[p] + base, count, target);
             }
         }
     }
 
-    // Accumulate six packed output rows with twelve independent vector FMA chains
+    // Experimental 4x12 tile: twelve accumulators, three B vectors and
+    // one broadcast. The public packed6 wrapper is retained for compatibility.
     std::atomic<bool> invalid{false};
     auto update_rows = [&](int tile) {
-        const int i = tile * 6;
+        const int i = tile * 4;
         int j = 0;
-        if (i + 6 <= n) {
-            double* target[6];
-            for (int r = 0; r < 6; ++r) {
+        if (i + 4 <= n) {
+            double* target[4];
+            for (int r = 0; r < 4; ++r) {
                 const std::size_t row = static_cast<std::size_t>(origin + i + r);
                 target[r] = packed + row * (row + 1) / 2 + origin;
             }
-            const double* a_panel = a_data + static_cast<std::size_t>(i / 6) * a_stride;
-            for (; j + 8 <= i; j += 8) {
+            const double* a_panel = a_data + static_cast<std::size_t>(i / 4) * a_stride;
+            for (; j + 12 <= i; j += 12) {
                 __m256d c00 = _mm256_loadu_pd(target[0] + j + 0);
                 __m256d c01 = _mm256_loadu_pd(target[0] + j + 4);
+                __m256d c02 = _mm256_loadu_pd(target[0] + j + 8);
                 __m256d c10 = _mm256_loadu_pd(target[1] + j + 0);
                 __m256d c11 = _mm256_loadu_pd(target[1] + j + 4);
+                __m256d c12 = _mm256_loadu_pd(target[1] + j + 8);
                 __m256d c20 = _mm256_loadu_pd(target[2] + j + 0);
                 __m256d c21 = _mm256_loadu_pd(target[2] + j + 4);
+                __m256d c22 = _mm256_loadu_pd(target[2] + j + 8);
                 __m256d c30 = _mm256_loadu_pd(target[3] + j + 0);
                 __m256d c31 = _mm256_loadu_pd(target[3] + j + 4);
-                __m256d c40 = _mm256_loadu_pd(target[4] + j + 0);
-                __m256d c41 = _mm256_loadu_pd(target[4] + j + 4);
-                __m256d c50 = _mm256_loadu_pd(target[5] + j + 0);
-                __m256d c51 = _mm256_loadu_pd(target[5] + j + 4);
+                __m256d c32 = _mm256_loadu_pd(target[3] + j + 8);
                 const double* a = a_panel;
-                const double* b = b_data + static_cast<std::size_t>(j / 8) * b_stride;
+                const double* b = b_data + static_cast<std::size_t>(j / 12) * b_stride;
                 for (int p = 0; p < k; ++p) {
                     const __m256d b0 = _mm256_load_pd(b);
                     const __m256d b1 = _mm256_load_pd(b + 4);
+                    const __m256d b2 = _mm256_load_pd(b + 8);
                     __m256d scale;
                     scale = _mm256_set1_pd(a[0]);
                     c00 = _mm256_fnmadd_pd(scale, b0, c00);
                     c01 = _mm256_fnmadd_pd(scale, b1, c01);
+                    c02 = _mm256_fnmadd_pd(scale, b2, c02);
                     scale = _mm256_set1_pd(a[1]);
                     c10 = _mm256_fnmadd_pd(scale, b0, c10);
                     c11 = _mm256_fnmadd_pd(scale, b1, c11);
+                    c12 = _mm256_fnmadd_pd(scale, b2, c12);
                     scale = _mm256_set1_pd(a[2]);
                     c20 = _mm256_fnmadd_pd(scale, b0, c20);
                     c21 = _mm256_fnmadd_pd(scale, b1, c21);
+                    c22 = _mm256_fnmadd_pd(scale, b2, c22);
                     scale = _mm256_set1_pd(a[3]);
                     c30 = _mm256_fnmadd_pd(scale, b0, c30);
                     c31 = _mm256_fnmadd_pd(scale, b1, c31);
-                    scale = _mm256_set1_pd(a[4]);
-                    c40 = _mm256_fnmadd_pd(scale, b0, c40);
-                    c41 = _mm256_fnmadd_pd(scale, b1, c41);
-                    scale = _mm256_set1_pd(a[5]);
-                    c50 = _mm256_fnmadd_pd(scale, b0, c50);
-                    c51 = _mm256_fnmadd_pd(scale, b1, c51);
-                    a += 6;
-                    b += 8;
+                    c32 = _mm256_fnmadd_pd(scale, b2, c32);
+                    a += 4;
+                    b += 12;
                 }
                 if constexpr (Checked) {
                     const auto signbit=_mm256_set1_pd(-0.0);
@@ -162,30 +163,31 @@ static void rank_k_subtract_packed6_impl(
                     auto finite=[&](__m256d x) {
                         return _mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd(signbit,x),limit,_CMP_LE_OQ))==15;
                     };
-                    if (!(finite(c00)&&finite(c01)&&finite(c10)&&finite(c11)&&
-                          finite(c20)&&finite(c21)&&finite(c30)&&finite(c31)&&
-                          finite(c40)&&finite(c41)&&finite(c50)&&finite(c51))) {
+                    if (!(finite(c00)&&finite(c01)&&finite(c02)&&
+                          finite(c10)&&finite(c11)&&finite(c12)&&
+                          finite(c20)&&finite(c21)&&finite(c22)&&
+                          finite(c30)&&finite(c31)&&finite(c32))) {
                         invalid.store(true,std::memory_order_relaxed);
                         return;
                     }
                 }
                 _mm256_storeu_pd(target[0] + j + 0, c00);
                 _mm256_storeu_pd(target[0] + j + 4, c01);
+                _mm256_storeu_pd(target[0] + j + 8, c02);
                 _mm256_storeu_pd(target[1] + j + 0, c10);
                 _mm256_storeu_pd(target[1] + j + 4, c11);
+                _mm256_storeu_pd(target[1] + j + 8, c12);
                 _mm256_storeu_pd(target[2] + j + 0, c20);
                 _mm256_storeu_pd(target[2] + j + 4, c21);
+                _mm256_storeu_pd(target[2] + j + 8, c22);
                 _mm256_storeu_pd(target[3] + j + 0, c30);
                 _mm256_storeu_pd(target[3] + j + 4, c31);
-                _mm256_storeu_pd(target[4] + j + 0, c40);
-                _mm256_storeu_pd(target[4] + j + 4, c41);
-                _mm256_storeu_pd(target[5] + j + 0, c50);
-                _mm256_storeu_pd(target[5] + j + 4, c51);
+                _mm256_storeu_pd(target[3] + j + 8, c32);
             }
         }
 
         // Complete diagonal bands and incomplete row panels using the original suffixes
-        for (int r = i; r < i + 6 && r < n; ++r) {
+        for (int r = i; r < i + 4 && r < n; ++r) {
             const std::size_t row = static_cast<std::size_t>(origin + r);
             double* target = packed + row * (row + 1) / 2 + origin;
             for (int c = j; c <= r; ++c) {
@@ -205,7 +207,7 @@ static void rank_k_subtract_packed6_impl(
 
     // Use the factorization's existing team. The implicit taskgroup retains the
     // panel workspace until every disjoint row tile has completed.
-    const int tiles = (n + 5) / 6;
+    const int tiles = (n + 3) / 4;
 #ifdef _OPENMP
     if (omp_in_parallel() && omp_get_num_threads() > 1 && static_cast<double>(n) * n * k >= 5e7) {
         // Row work grows linearly down the triangle. Square-root boundaries
