@@ -207,6 +207,13 @@ int main() {
                 }
             }
         }
+        // Cover all indexed row/column tails, with holes and guard entries.
+        for (int dim=144;dim<160;++dim) {
+            for (int layout=0;layout<4;++layout) {
+                check(dim,33,19,layout,false);
+                ++cases;
+            }
+        }
         // Cross the intra-front parallel-work threshold with a contiguous
         // active set and a high enough rank, then exercise irregular holes.
         check(1025,64,19,0,true);
