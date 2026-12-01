@@ -33,6 +33,9 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <chrono>
+#include <cstdio>
+#include <cstdlib>
 #include <cstdint>
 #include <functional>
 #include <numeric>
@@ -997,6 +1000,18 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
     const int n = matrix.n;
     if (n == 0) { return {}; }
 
+    // Optional coarse phase profiling. No per-edge timing or task contention.
+    using OrderClock=std::chrono::steady_clock;
+    const bool profile=std::getenv("FEMF_ORDER_PROFILE")!=nullptr;
+    auto phase_start=OrderClock::now();
+    auto phase=[&](const char* name) {
+        if (!profile) { return; }
+        const auto now=OrderClock::now();
+        std::fprintf(stderr,"FEMF_ORDER_PHASE phase=%s seconds=%.9f\n",name,
+            std::chrono::duration<double>(now-phase_start).count());
+        phase_start=now;
+    };
+
     // Partition original columns among workers. Per-worker row cursors keep
     // scatter segments disjoint and preserve the serial ascending row order.
     // Both traversals use the same static partition within one team, including
@@ -1070,6 +1085,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         }
     }
 
+    phase("adjacency");
     // Hash every closed neighborhood and sort the unknowns into candidate runs
     std::vector<std::uint64_t> hash(n);
 #ifdef _OPENMP
@@ -1080,6 +1096,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         for (std::size_t p = ptr[v]; p < ptr[v + 1]; ++p) { h += mix(static_cast<std::uint64_t>(adj[p])); }
         hash[v] = h;
     }
+    phase("neighborhood_hash");
     std::vector<int> candidates(n);
     std::iota(candidates.begin(), candidates.end(), 0);
     auto less = [&](int a, int b) {
@@ -1117,6 +1134,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         std::sort(candidates.begin(), candidates.end(), less);
     }
 
+    phase("candidate_sort");
     // Verify closed-neighborhood equality inside every run. The first
     // unassigned member of a run is the smallest unknown of its group.
     std::vector<int> representative(n, -1);
@@ -1145,6 +1163,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         begin = end;
     }
 
+    phase("exact_compression");
     // Merge consecutive unknowns whose closed neighborhoods are nearly equal.
     // Exact numerical zeros removed at import make the patterns of one FE
     // node differ slightly; adjacent mesh nodes overlap far less, so a high
@@ -1176,6 +1195,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
         }
     }
 
+    phase("near_compression");
     // Number supervariables by their smallest member and list members ascending
     std::vector<int> super(n);
     std::vector<int> member_ptr{0};
@@ -1219,6 +1239,8 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
     }
     graph.edge_weight.assign(graph.adj.size(), 1);
 
+    phase("compressed_graph");
+    if (profile) { std::fprintf(stderr,"FEMF_ORDER_GRAPH vertices=%d compressed=%d edges=%zu\n",n,compressed,graph.adj.size()); }
     // Weight every edge by the number of common neighbors of its endpoints.
     // Unknowns of one mesh node share almost all neighbors, so heavy-edge
     // matching merges them first and the coarse graphs keep the mesh geometry.
@@ -1240,6 +1262,7 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
             }
         }
     }
+    phase("edge_weights");
     adj  = {};
     hash = {};
 
@@ -1265,12 +1288,14 @@ std::vector<int> nested_dissection(const Matrix& matrix, int threads) {
     nd.dissect(graph, ids, 0);
 #endif
 
+    phase("dissection");
     // Expand every supervariable into its consecutive scalar members
     std::vector<int> order;
     order.reserve(n);
     for (int s : nd.order) {
         order.insert(order.end(), members.begin() + member_ptr[s], members.begin() + member_ptr[s + 1]);
     }
+    phase("expansion");
     return order;
 }
 
