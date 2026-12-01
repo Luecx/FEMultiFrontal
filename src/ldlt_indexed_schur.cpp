@@ -30,7 +30,7 @@ namespace mf::dense {
 
 void rank_k_ldlt_indexed_packed(
     int origin, int dim, const std::vector<int>& active, int rank,
-    const double* left, const double* right, double* packed) {
+    const double* left, const double* right, double* packed, std::vector<double>* workspace) {
     if (rank <= 0 || active.empty()) { return; }
 #if !defined(__AVX2__) || !defined(__FMA__)
     rank_k_ldlt_tiled(origin, dim, active, rank, left, right, packed);
@@ -49,7 +49,9 @@ void rank_k_ldlt_indexed_packed(
     const int col_tiles = (count+NR-1)/NR;
     const std::size_t a_len = static_cast<std::size_t>(row_tiles)*rank*MR;
     const std::size_t b_len = static_cast<std::size_t>(col_tiles)*rank*NR;
-    std::vector<double> scratch(a_len+b_len+8);
+    std::vector<double> local;
+    auto& scratch=workspace ? *workspace : local;
+    scratch.resize(a_len+b_len+8);
     const auto addr = reinterpret_cast<std::uintptr_t>(scratch.data());
     double* b_data = scratch.data()+(((64-(addr&63))&63)/sizeof(double));
     double* a_data = b_data+b_len;
