@@ -77,29 +77,36 @@ static void rank_k_subtract_packed6_impl(
     double* a_data = scratch.data() + ((64 - (address & 63)) & 63) / sizeof(double);
     double* b_data = a_data + a_size;
 
-    // Pack A and B in the exact rank-major layout consumed by the microkernel
-    for (std::size_t panel = 0; panel < a_count; ++panel) {
-        const int base  = static_cast<int>(panel * 6);
-        const int count = std::min(6, n - base);
-        for (int p = 0; p < k; ++p) {
-            double* target=a_data+panel*a_stride+p*6;
-            if constexpr (Checked) {
-                if (signs && signs[p]<0.0) {
-                    for (int r=0;r<count;++r) { target[r]=-columns[p][base+r]; }
-                } else { std::copy_n(columns[p]+base,count,target); }
-            } else { std::copy_n(columns[p]+base,count,target); }
-        }
-    }
-    for (std::size_t panel = 0; panel < b_count; ++panel) {
-        const int base  = static_cast<int>(panel * 8);
-        const int count = std::min(8, n - base);
-        for (int p = 0; p < k; ++p) {
-            double* target = b_data + panel * b_stride + p * 8;
-            if (count == 8) {
-                _mm256_store_pd(target, _mm256_loadu_pd(columns[p] + base));
-                _mm256_store_pd(target + 4, _mm256_loadu_pd(columns[p] + base + 4));
-            } else {
-                std::copy_n(columns[p] + base, count, target);
+    // Pack a 48-row source stripe at a time (LCM of the two panel
+    // heights, doubled). Reuse each contiguous source stripe for both
+    // layouts before advancing to the next rank column. The destination
+    // format and signs are identical to the incumbent packer.
+    constexpr int stripe=48;
+    for (int first=0;first<n;first+=stripe) {
+        const int end=std::min(first+stripe,n);
+        for (int p=0;p<k;++p) {
+            const double* src=columns[p];
+            bool negative=false;
+            if constexpr (Checked) { negative=signs && signs[p]<0.0; }
+            const __m256d mask4=_mm256_set1_pd(negative?-0.0:0.0);
+            const __m128d mask2=_mm_set1_pd(negative?-0.0:0.0);
+            for (int i=first;i<end;i+=6) {
+                double* dst=a_data+static_cast<std::size_t>(i/6)*a_stride+p*6;
+                if (i+6<=end) {
+                    _mm256_storeu_pd(dst,_mm256_xor_pd(_mm256_loadu_pd(src+i),mask4));
+                    _mm_storeu_pd(dst+4,_mm_xor_pd(_mm_loadu_pd(src+i+4),mask2));
+                } else {
+                    for (int r=0;r<end-i;++r) { dst[r]=negative?-src[i+r]:src[i+r]; }
+                }
+            }
+            for (int i=first;i<end;i+=8) {
+                double* dst=b_data+static_cast<std::size_t>(i/8)*b_stride+p*8;
+                if (i+8<=end) {
+                    _mm256_store_pd(dst,_mm256_loadu_pd(src+i));
+                    _mm256_store_pd(dst+4,_mm256_loadu_pd(src+i+4));
+                } else {
+                    std::copy_n(src+i,end-i,dst);
+                }
             }
         }
     }
