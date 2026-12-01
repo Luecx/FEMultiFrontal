@@ -363,6 +363,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<std::size_t> front_contained_sources(profile ? n : 0,0);
     std::vector<std::size_t> front_merged_sources(profile ? n : 0,0);
     std::vector<std::vector<int>> worker_positions(factor.threads);
+    // Serial traversal cannot suspend for another front; parallel tasks retain private scratch.
+    std::vector<double> serial_scaled_panel,serial_signed_panel,serial_shared_signs,serial_schur_scratch;
+    std::vector<double> serial_trial_csc,serial_trial_inverse,serial_trial_d,serial_trial_signs;
+    std::vector<const double*> serial_shared_columns;
+    std::vector<double*> serial_trial_columns;
     auto& failed=driver.failed;
 
     auto process = [&](int owner) {
@@ -728,10 +733,20 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         // A batch may leave the diagonal cache stale only when no pivot
         // selection can occur before this panel is flushed.
         bool batch_diagonal_stale = false;
-        std::vector<double> scaled_panel, signed_panel, shared_signs, shared_scratch;
-        std::vector<const double*> shared_columns;
-        std::vector<double> trial_csc, trial_inverse, trial_d, trial_signs;
-        std::vector<double*> trial_columns;
+        std::vector<double> local_scaled_panel,local_signed_panel,local_shared_signs,local_schur_scratch;
+        std::vector<double> local_trial_csc,local_trial_inverse,local_trial_d,local_trial_signs;
+        std::vector<const double*> local_shared_columns;
+        std::vector<double*> local_trial_columns;
+        auto& scaled_panel=serial ? serial_scaled_panel : local_scaled_panel;
+        auto& signed_panel=serial ? serial_signed_panel : local_signed_panel;
+        auto& shared_signs=serial ? serial_shared_signs : local_shared_signs;
+        auto& shared_scratch=serial ? serial_schur_scratch : local_schur_scratch;
+        auto& trial_csc=serial ? serial_trial_csc : local_trial_csc;
+        auto& trial_inverse=serial ? serial_trial_inverse : local_trial_inverse;
+        auto& trial_d=serial ? serial_trial_d : local_trial_d;
+        auto& trial_signs=serial ? serial_trial_signs : local_trial_signs;
+        auto& shared_columns=serial ? serial_shared_columns : local_shared_columns;
+        auto& trial_columns=serial ? serial_trial_columns : local_trial_columns;
         auto flush = [&] {
             if (panel.rank == 0) { return; }
             const auto t = profile ? Clock::now() : Clock::time_point{};
