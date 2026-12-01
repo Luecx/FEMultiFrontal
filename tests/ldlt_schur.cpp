@@ -192,6 +192,10 @@ int main() {
                 if (k<=m) { check_normalized(m,k,0); check_normalized(m,k,7); }
             }
         }
+        // Exercise every remainder of the six-row tile and all four-lane
+        // diagonal tails with signed factors and an inherited packed origin.
+        for (int n=510;n<522;++n) { check_normalized(n+33,33,7); }
+        check_normalized(1024+63,63,19);
         int cases = 0;
         for (int dim : {0,1,2,3,4,7,8,9,15,16,31,32,33,65,127,257}) {
             for (int rank : {1,2,8,32}) {
