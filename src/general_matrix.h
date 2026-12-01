@@ -37,6 +37,10 @@ struct GeneralMatrix {
     // Row and column orders both use new-to-original indexing
     GeneralMatrix permute(const std::vector<int>& rows, const std::vector<int>& columns) const;
 
+    // Linear-time symmetric permutation. Requires exactly symmetric full CSC
+    // storage, as produced by from_symmetric; never use for general LU input.
+    GeneralMatrix permute_symmetric(const std::vector<int>& order) const;
+
     // Undirected union of structural A and A^T. Unit values are graph metadata,
     // not a symmetrization of the numerical operator used by LU.
     Matrix ordering_graph() const;
