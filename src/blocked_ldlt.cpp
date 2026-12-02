@@ -68,7 +68,12 @@ struct PivotPanel {
     std::vector<double> left;
     std::vector<double> right;
 
-    explicit PivotPanel(int width, int capacity) : dim(width) {
+    explicit PivotPanel(int width, int capacity) {
+        reset(width,capacity);
+    }
+    void reset(int width, int capacity) {
+        clear();
+        dim=width;
         left.reserve(static_cast<std::size_t>(width) * capacity);
         right.reserve(static_cast<std::size_t>(width) * capacity);
     }
@@ -368,12 +373,20 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<double> serial_trial_csc,serial_trial_inverse,serial_trial_d,serial_trial_signs;
     std::vector<const double*> serial_shared_columns;
     std::vector<double*> serial_trial_columns;
+    // Front-local scratch has no live consumers after process() returns.
+    // Reuse capacities in the serial traversal, retaining private storage
+    // for concurrent fronts and preserving every original initialization.
+    PivotPanel serial_panel(0,0);
+    std::vector<int> serial_members,serial_active,serial_cache_slot,serial_child_map;
+    std::vector<double> serial_diagonal,serial_cached_values;
     auto& failed=driver.failed;
 
     auto process = [&](int owner) {
         if (group_width[owner] == 0) { return; }
         const int bottom = group_first[owner];
-        std::vector<int> members;
+        std::vector<int> local_members;
+        auto& members=serial ? serial_members : local_members;
+        members.clear();
         members.reserve(group_width[owner]);
         for (int node = bottom;; node = symbolic.parent[node]) {
             members.push_back(node);
@@ -516,11 +529,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         const auto extend_started = profile ? Clock::now() : Clock::time_point{};
         // Extend-add completed child Schur blocks. A child's delayed variables
         // travel with its rows and can enlarge this symbolic supernode.
+        std::vector<int> local_child_map;
+        auto& child_map=serial ? serial_child_map : local_child_map;
         for (int child = symbolic.first_child[bottom]; child != -1;
              child = symbolic.next_child[child]) {
             if (inherited && child == reusable) { continue; }
             auto& source = contributions[child];
-            std::vector<int> child_map;
+            child_map.clear();
             child_map.reserve(source.rows.size());
             for (int id : source.rows) { child_map.push_back(locate(id)); }
             const dense::ExtendAddPlan segments =
@@ -546,23 +561,29 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             assembly_s[owner] += std::chrono::duration<double>(Clock::now()-started).count();
         }
         const auto setup_started = profile ? Clock::now() : Clock::time_point{};
-        std::vector<int> active(width);
+        std::vector<int> local_active;
+        auto& active=serial ? serial_active : local_active;
+        active.resize(width);
         std::iota(active.begin(), active.end(), 0);
-        PivotPanel panel(width, factor.block_size);
+        PivotPanel local_panel(0,0);
+        auto& panel=serial ? serial_panel : local_panel;
+        panel.reset(width,factor.block_size);
 
         // Incrementally maintain fully summed candidate diagonals. Keep up
         // to eight complete candidate rows as a tiny pivot workspace so the
         // threshold test does not re-evaluate rank-length dot products for
         // the same row on every accepted pivot.
         constexpr int cache_capacity = 8;
-        std::vector<double> diagonal;
-        std::vector<double> cached_values;
-        std::vector<int> cache_slot;
+        std::vector<double> local_diagonal,local_cached_values;
+        std::vector<int> local_cache_slot;
+        auto& diagonal=serial ? serial_diagonal : local_diagonal;
+        auto& cached_values=serial ? serial_cached_values : local_cached_values;
+        auto& cache_slot=serial ? serial_cache_slot : local_cache_slot;
         std::array<int,cache_capacity> cached_ids{};
         cached_ids.fill(-1);
         {
             diagonal.resize(width);
-            cached_values.resize(static_cast<std::size_t>(cache_capacity)*width);
+            cached_values.assign(static_cast<std::size_t>(cache_capacity)*width,0.0);
             cache_slot.assign(width,-1);
             for (int r=0;r<width;++r) { diagonal[r]=at(r,r); }
         }
