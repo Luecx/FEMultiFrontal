@@ -32,6 +32,8 @@ for v in A B; do
 done
 export OMP_NUM_THREADS=1 OMP_DYNAMIC=FALSE FEMF_LDLT_PROFILE=1
 unset FEMF_ORDER_PROFILE
+# This benchmark checks identical pivot counts: disable adaptive grouping.
+export FEMF_LDLT_ADAPTIVE_FRONT=0
 for model in haken bracket_master bracket_master_2 connector_2_quad; do
     src="$MATRIX_DIR/$model.mtx.zst"
     matrix="$scratch/$model.mtx"
