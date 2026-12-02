@@ -310,7 +310,20 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // Relaxed merges admit only a few additional structural rows; branching
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
-    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,true);
+    // Experimental local grouping policy; absent/zero preserves the
+    // fixed-width behavior. Keep the explicit maximum as a hard bound.
+    int small_front_cutoff=0;
+    if (const char* setting=std::getenv("FEMF_LDLT_ADAPTIVE_FRONT")) {
+        char* end=nullptr;
+        const long value=std::strtol(setting,&end,10);
+        if (end==setting || *end!='\0' || value<0 ||
+            value>std::numeric_limits<int>::max()) {
+            throw std::runtime_error("Invalid FEMF_LDLT_ADAPTIVE_FRONT");
+        }
+        small_front_cutoff=static_cast<int>(value);
+    }
+    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,true,
+                                                   small_front_cutoff);
     const auto& front_groups=driver.groups;
     const auto& group_first=front_groups.first;
     const auto& group_width=front_groups.width;
