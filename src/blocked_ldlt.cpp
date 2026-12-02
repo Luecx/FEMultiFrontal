@@ -310,9 +310,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // Relaxed merges admit only a few additional structural rows; branching
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
-    // Experimental local grouping policy; absent/zero preserves the
-    // fixed-width behavior. Keep the explicit maximum as a hard bound.
-    int small_front_cutoff=0;
+    // Limit narrow fronts to 32 pivots, retaining the requested maximum
+    // for wider fronts. Zero explicitly restores fixed-width grouping
+    // for comparisons. The requested supernode size remains a hard cap.
+    int small_front_cutoff=768;
     if (const char* setting=std::getenv("FEMF_LDLT_ADAPTIVE_FRONT")) {
         char* end=nullptr;
         const long value=std::strtol(setting,&end,10);
