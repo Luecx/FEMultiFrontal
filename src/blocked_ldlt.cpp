@@ -915,7 +915,34 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             const double d=std::abs(trial_d[j]);
                             double maximum=d;
                             bool stable=std::isfinite(d) && d>factor.rank_tolerance;
-                            for (int r=j+1;r<m && stable;++r) {
+                            int r=j+1;
+#if defined(__AVX2__) && defined(__FMA__)
+                            // Each coupling must satisfy the same threshold.
+                            // Validate four independent entries at a time,
+                            // preserving the scalar multiplication order and
+                            // explicitly rejecting NaN and infinity.
+                            if (stable && m-r>=4) {
+                                const __m256d sign=_mm256_set1_pd(-0.0);
+                                const __m256d roots=_mm256_set1_pd(root);
+                                const __m256d tau=_mm256_set1_pd(factor.pivot_tolerance);
+                                const __m256d limit=_mm256_set1_pd(d);
+                                const __m256d finite=_mm256_set1_pd(std::numeric_limits<double>::max());
+                                for (;r+4<=m;r+=4) {
+                                    const __m256d c=_mm256_loadu_pd(trial_columns[j]+r-j);
+                                    const __m256d coupling=_mm256_andnot_pd(sign,_mm256_mul_pd(c,roots));
+                                    const __m256d ok=_mm256_and_pd(
+                                        _mm256_and_pd(
+                                            _mm256_cmp_pd(_mm256_andnot_pd(sign,c),finite,_CMP_LE_OQ),
+                                            _mm256_cmp_pd(coupling,finite,_CMP_LE_OQ)),
+                                        _mm256_cmp_pd(_mm256_mul_pd(tau,coupling),limit,_CMP_LE_OQ));
+                                    if (_mm256_movemask_pd(ok)!=15) {
+                                        stable=false;
+                                        break;
+                                    }
+                                }
+                            }
+#endif
+                            for (;r<m && stable;++r) {
                                 const double c=trial_columns[j][r-j];
                                 const double coupling=c*root;
                                 stable=std::isfinite(coupling) &&
