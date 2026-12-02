@@ -696,7 +696,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             }
         };
         auto apply_new_pivots_to_cache = [&](int base_rank,int count) {
-                        for (int p=base_rank;p<base_rank+count;++p) {
+#if defined(__AVX2__) && defined(__FMA__)
+            const bool contiguous=!active.empty() &&
+                static_cast<std::size_t>(active.back()-active.front()+1)==active.size();
+#endif
+            for (int p=base_rank;p<base_rank+count;++p) {
                 const auto base=static_cast<std::size_t>(p)*width;
                 for (int r:active) {
                     diagonal[r]-=panel.left[base+r]*panel.right[base+r];
@@ -717,6 +721,46 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         const __m256d sign=_mm256_set1_pd(-0.0);
                         const __m256d limit=_mm256_set1_pd(
                             std::numeric_limits<double>::max());
+                        // A contiguous active range needs no index loads or
+                        // per-vector adjacency checks. Combine the finite
+                        // checks of four independent SIMD vectors.
+                        if (contiguous) {
+                            const int first=active.front();
+                            for (;j+16<=active.size();j+=16) {
+                                const int c=first+static_cast<int>(j);
+                                __m256d next[4];
+                                __m256d finite=_mm256_castsi256_pd(_mm256_set1_epi64x(-1));
+                                for (int v=0;v<4;++v) {
+                                    const int offset=c+4*v;
+                                    next[v]=_mm256_fnmadd_pd(alpha,
+                                        _mm256_loadu_pd(right+offset),
+                                        _mm256_loadu_pd(row+offset));
+                                    finite=_mm256_and_pd(finite,_mm256_cmp_pd(
+                                        _mm256_andnot_pd(sign,next[v]),limit,_CMP_LE_OQ));
+                                }
+                                if (_mm256_movemask_pd(finite)!=15) {
+                                    throw std::runtime_error(
+                                        "Nonfinite LDLT cached candidate row");
+                                }
+                                for (int v=0;v<4;++v) {
+                                    _mm256_storeu_pd(row+c+4*v,next[v]);
+                                }
+                                if (profile) { simd_cache_apply_quads[owner]+=4; }
+                            }
+                            for (;j+4<=active.size();j+=4) {
+                                const int c=first+static_cast<int>(j);
+                                const __m256d next=_mm256_fnmadd_pd(alpha,
+                                    _mm256_loadu_pd(right+c),_mm256_loadu_pd(row+c));
+                                const __m256d finite=_mm256_cmp_pd(
+                                    _mm256_andnot_pd(sign,next),limit,_CMP_LE_OQ);
+                                if (_mm256_movemask_pd(finite)!=15) {
+                                    throw std::runtime_error(
+                                        "Nonfinite LDLT cached candidate row");
+                                }
+                                _mm256_storeu_pd(row+c,next);
+                                if (profile) { ++simd_cache_apply_quads[owner]; }
+                            }
+                        }
                         for (;j+4<=active.size();) {
                             const int c=active[j];
                             if (active[j+3]==c+3) {
