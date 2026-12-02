@@ -49,7 +49,8 @@ struct FrontGroups {
 
 // Both policies share exact chain grouping. LDLT additionally admits bounded
 // relaxed unary merges; the SPD policy keeps its original exact patterns.
-inline FrontGroups group_fronts(const Symbolic& symbolic,int max_width,bool relaxed) {
+inline FrontGroups group_fronts(const Symbolic& symbolic,int max_width,bool relaxed,
+                               int small_front_cutoff=0) {
     const int n=static_cast<int>(symbolic.parent.size());
     FrontGroups groups;
     groups.first.assign(n,-1);
@@ -58,7 +59,14 @@ inline FrontGroups group_fronts(const Symbolic& symbolic,int max_width,bool rela
         if (groups.first[first]!=-1) { continue; }
         int head=first,width=1;
         groups.first[head]=first;
-        while (width<max_width) {
+        // The bottom symbolic column is an inexpensive proxy for the
+        // physical front dimension. Small fronts use shorter chains;
+        // large fronts retain the requested maximum to favor dense kernels.
+        const auto initial_rows=symbolic.ptr[first+1]-symbolic.ptr[first];
+        const int local_max=small_front_cutoff>0 &&
+            initial_rows<=static_cast<std::size_t>(small_front_cutoff)
+            ? std::min(max_width,32) : max_width;
+        while (width<local_max) {
             const int parent=symbolic.parent[head];
             if (parent==-1) { break; }
             if (symbolic.reuse_child[parent]!=head) {
@@ -165,8 +173,9 @@ struct MultifrontalEngine {
     std::atomic<bool> failed{false};
     std::exception_ptr failure;
 
-    MultifrontalEngine(const Symbolic& plan,int max_width,bool relaxed)
-        : symbolic(plan),groups(group_fronts(plan,max_width,relaxed)) {}
+    MultifrontalEngine(const Symbolic& plan,int max_width,bool relaxed,
+                       int small_front_cutoff=0)
+        : symbolic(plan),groups(group_fronts(plan,max_width,relaxed,small_front_cutoff)) {}
 
     void prepare_contributions() { contributions.resize(symbolic.parent.size()); }
 
