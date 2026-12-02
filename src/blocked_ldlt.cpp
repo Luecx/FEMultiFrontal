@@ -1090,6 +1090,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     double maximum = 0.0;
                     for (int c : active) {
                         maximum = std::max(maximum, std::abs(current(r,c)));
+                        // The maximum can only grow: a rejected candidate
+                        // cannot recover during the rest of the row scan.
+                        if (magnitude < factor.pivot_tolerance * maximum) { break; }
                     }
                     if (magnitude >= factor.pivot_tolerance * maximum) {
                         pivots[0] = r;
