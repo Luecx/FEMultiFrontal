@@ -310,7 +310,21 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // Relaxed merges admit only a few additional structural rows; branching
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
-    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,true);
+    // Limit narrow fronts to 32 pivots, retaining the requested maximum
+    // for wider fronts. Zero explicitly restores fixed-width grouping
+    // for comparisons. The requested supernode size remains a hard cap.
+    int small_front_cutoff=768;
+    if (const char* setting=std::getenv("FEMF_LDLT_ADAPTIVE_FRONT")) {
+        char* end=nullptr;
+        const long value=std::strtol(setting,&end,10);
+        if (end==setting || *end!='\0' || value<0 ||
+            value>std::numeric_limits<int>::max()) {
+            throw std::runtime_error("Invalid FEMF_LDLT_ADAPTIVE_FRONT");
+        }
+        small_front_cutoff=static_cast<int>(value);
+    }
+    engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,true,
+                                                   small_front_cutoff);
     const auto& front_groups=driver.groups;
     const auto& group_first=front_groups.first;
     const auto& group_width=front_groups.width;
@@ -1059,11 +1073,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // row (including delayed update variables), not only the panel.
             // If it fails, preserve the original exhaustive threshold search
             // and 2x2 fallback without changing either acceptance criterion.
+            const std::size_t lookahead = std::min<std::size_t>(eligible_count,8);
             {
                 // A delayed near-zero candidate may remain at the beginning
                 // of active for many steps. Inspect a short lookahead instead
                 // of re-running the exhaustive search every such iteration.
-                const std::size_t lookahead = std::min<std::size_t>(eligible_count,8);
                 for (std::size_t i = 0; i < lookahead; ++i) {
                     const int r = active[i];
                     const double magnitude = std::abs(current(r,r));
@@ -1083,13 +1097,20 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             if (pivots[0] == -1) {
                 ++fallback_searches[owner];
                 double best = factor.rank_tolerance;
-                for (std::size_t i = 0; i < eligible_count; ++i) {
+                // All lookahead candidates have already failed the same
+                // rank/threshold test against the unchanged active row.
+                // Only search the remaining candidates for a 1x1 pivot.
+                // The subsequent 2x2 search still considers every candidate.
+                for (std::size_t i = lookahead; i < eligible_count; ++i) {
                     const int r = active[i];
                     const double magnitude = std::abs(current(r,r));
                     if (!(magnitude > best)) { continue; }
                     double maximum = 0.0;
                     for (int c : active) {
                         maximum = std::max(maximum, std::abs(current(r,c)));
+                        // The maximum can only grow: a rejected candidate
+                        // cannot recover during the rest of the row scan.
+                        if (magnitude < factor.pivot_tolerance * maximum) { break; }
                     }
                     if (magnitude >= factor.pivot_tolerance * maximum) {
                         pivots[0] = r;
