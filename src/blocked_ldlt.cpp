@@ -1059,11 +1059,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // row (including delayed update variables), not only the panel.
             // If it fails, preserve the original exhaustive threshold search
             // and 2x2 fallback without changing either acceptance criterion.
+            const std::size_t lookahead = std::min<std::size_t>(eligible_count,8);
             {
                 // A delayed near-zero candidate may remain at the beginning
                 // of active for many steps. Inspect a short lookahead instead
                 // of re-running the exhaustive search every such iteration.
-                const std::size_t lookahead = std::min<std::size_t>(eligible_count,8);
                 for (std::size_t i = 0; i < lookahead; ++i) {
                     const int r = active[i];
                     const double magnitude = std::abs(current(r,r));
@@ -1083,7 +1083,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             if (pivots[0] == -1) {
                 ++fallback_searches[owner];
                 double best = factor.rank_tolerance;
-                for (std::size_t i = 0; i < eligible_count; ++i) {
+                // All lookahead candidates have already failed the same
+                // rank/threshold test against the unchanged active row.
+                // Only search the remaining candidates for a 1x1 pivot.
+                // The subsequent 2x2 search still considers every candidate.
+                for (std::size_t i = lookahead; i < eligible_count; ++i) {
                     const int r = active[i];
                     const double magnitude = std::abs(current(r,r));
                     if (!(magnitude > best)) { continue; }
