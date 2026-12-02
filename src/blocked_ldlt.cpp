@@ -59,21 +59,28 @@ struct FrontPivotRecords {
     std::vector<double> lower_values;
 };
 
+// Keep large temporary panel strides at odd multiples of a 64-byte cache
+// line. This breaks power-of-two cache-set aliasing without changing any
+// logical front index or packed Schur address. Small fronts stay compact.
+constexpr int panel_pitch(int n) {
+    return n<128 ? n : (((n+7)/8)|1)*8;
+}
+
 // Each accepted scalar column of a 1x1/2x2 pivot is stored independently.
-// left and right are rank-major arrays with physical stride dim. Their product
+// left and right are rank-major arrays with physical stride pitch. Their product
 // reconstructs the Schur correction in the accepted pivot order.
 struct PivotPanel {
-    int dim = 0;
+    int pitch = 0;
     int rank = 0;
     std::vector<double> left;
     std::vector<double> right;
 
-    explicit PivotPanel(int width, int capacity) : dim(width) {
-        left.reserve(static_cast<std::size_t>(width) * capacity);
-        right.reserve(static_cast<std::size_t>(width) * capacity);
+    explicit PivotPanel(int width, int capacity) : pitch(panel_pitch(width)) {
+        left.reserve(static_cast<std::size_t>(pitch) * capacity);
+        right.reserve(static_cast<std::size_t>(pitch) * capacity);
     }
     void append(int count) {
-        const std::size_t size = static_cast<std::size_t>(rank + count) * dim;
+        const std::size_t size = static_cast<std::size_t>(rank + count) * pitch;
         left.resize(size, 0.0);
         right.resize(size, 0.0);
     }
@@ -87,7 +94,7 @@ struct PivotPanel {
 // Consume an entire accepted pivot panel while streaming each lower-triangle
 // output tile only once. Holes from noncontiguous pivoting remain supported.
 // The scalar path preserves the pivot acceptance order for all corrections.
-void rank_k_update(int origin, int dim, const std::vector<int>& active,
+void rank_k_update(int origin, const std::vector<int>& active,
                    const PivotPanel& panel, double* values) {
     if (panel.rank == 0) { return; }
     for (std::size_t i = 0; i < active.size(); ++i) {
@@ -98,7 +105,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
             const int c = active[index];
             double v = target[c];
             for (int p = 0; p < panel.rank; ++p) {
-                const std::size_t base = static_cast<std::size_t>(p) * dim;
+                const std::size_t base = static_cast<std::size_t>(p) * panel.pitch;
                 v -= panel.left[base + r] * panel.right[base + c];
             }
             if (!std::isfinite(v)) {
@@ -124,7 +131,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                 __m256d result6 = _mm256_loadu_pd(target + c + 24);
                 __m256d result7 = _mm256_loadu_pd(target + c + 28);
                 for (int p = 0; p < panel.rank; ++p) {
-                    const std::size_t base = static_cast<std::size_t>(p) * dim;
+                    const std::size_t base = static_cast<std::size_t>(p) * panel.pitch;
                     const __m256d l = _mm256_set1_pd(panel.left[base + r]);
                     const double* const u = panel.right.data() + base + c;
                     result0 = _mm256_sub_pd(result0, _mm256_mul_pd(l, _mm256_loadu_pd(u)));
@@ -174,7 +181,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                 __m256d result2 = _mm256_loadu_pd(target + c + 8);
                 __m256d result3 = _mm256_loadu_pd(target + c + 12);
                 for (int p = 0; p < panel.rank; ++p) {
-                    const std::size_t base = static_cast<std::size_t>(p) * dim;
+                    const std::size_t base = static_cast<std::size_t>(p) * panel.pitch;
                     const __m256d l = _mm256_set1_pd(panel.left[base + r]);
                     const double* const u = panel.right.data() + base + c;
                     result0 = _mm256_sub_pd(result0, _mm256_mul_pd(l, _mm256_loadu_pd(u)));
@@ -203,7 +210,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                 __m256d result0 = _mm256_loadu_pd(target + c);
                 __m256d result1 = _mm256_loadu_pd(target + c + 4);
                 for (int p = 0; p < panel.rank; ++p) {
-                    const std::size_t base = static_cast<std::size_t>(p) * dim;
+                    const std::size_t base = static_cast<std::size_t>(p) * panel.pitch;
                     const __m256d l = _mm256_set1_pd(panel.left[base + r]);
                     const double* const u = panel.right.data() + base + c;
                     result0 = _mm256_sub_pd(result0, _mm256_mul_pd(l, _mm256_loadu_pd(u)));
@@ -225,7 +232,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
             }
             __m256d result = _mm256_loadu_pd(target + c);
             for (int p = 0; p < panel.rank; ++p) {
-                const std::size_t base = static_cast<std::size_t>(p) * dim;
+                const std::size_t base = static_cast<std::size_t>(p) * panel.pitch;
                 const __m256d l = _mm256_set1_pd(panel.left[base + r]);
                 const __m256d u = _mm256_loadu_pd(panel.right.data() + base + c);
                 result = _mm256_sub_pd(result, _mm256_mul_pd(l, u));
@@ -572,7 +579,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         auto raw_current = [&](int r,int c) {
             double result=at(r,c);
             for (int p=0;p<panel.rank;++p) {
-                const auto base=static_cast<std::size_t>(p)*width;
+                const auto base=static_cast<std::size_t>(p)*panel.pitch;
                 result-=panel.left[base+r]*panel.right[base+c];
             }
             if (!std::isfinite(result)) {
@@ -675,7 +682,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     }
 #else
                     for (int p=0;p<panel.rank;++p) {
-                        const auto base=static_cast<std::size_t>(p)*width;
+                        const auto base=static_cast<std::size_t>(p)*panel.pitch;
                         const double alpha=panel.left[base+r];
                         const double* const right=panel.right.data()+base;
                         for (int c:active) { row[c]-=alpha*right[c]; }
@@ -697,7 +704,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         };
         auto apply_new_pivots_to_cache = [&](int base_rank,int count) {
                         for (int p=base_rank;p<base_rank+count;++p) {
-                const auto base=static_cast<std::size_t>(p)*width;
+                const auto base=static_cast<std::size_t>(p)*panel.pitch;
                 for (int r:active) {
                     diagonal[r]-=panel.left[base+r]*panel.right[base+r];
                     if (!std::isfinite(diagonal[r])) {
@@ -795,7 +802,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             if (shared_schur) {
                 const int count=static_cast<int>(active.size());
                 const int first=active.front();
-                scaled_panel.resize(static_cast<std::size_t>(count)*panel.rank);
+                const int normalized_pitch=panel_pitch(count);
+                scaled_panel.resize(static_cast<std::size_t>(normalized_pitch)*panel.rank);
                 shared_columns.resize(panel.rank);
                 shared_signs.resize(panel.rank);
                 int p=0;
@@ -806,15 +814,15 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         shared_schur=false;
                         break;
                     }
-                    const double* l0=panel.left.data()+static_cast<std::size_t>(p)*width+first;
-                    double* w0=scaled_panel.data()+static_cast<std::size_t>(p)*count;
+                    const double* l0=panel.left.data()+static_cast<std::size_t>(p)*panel.pitch+first;
+                    double* w0=scaled_panel.data()+static_cast<std::size_t>(p)*normalized_pitch;
                     shared_columns[p]=w0;
                     shared_signs[p]=d.signs[0];
                     if (block.size==1) {
                         for (int r=0;r<count;++r) { w0[r]=l0[r]*d.b[0]; }
                     } else {
-                        const double* l1=l0+width;
-                        double* w1=w0+count;
+                        const double* l1=l0+panel.pitch;
+                        double* w1=w0+normalized_pitch;
                         shared_columns[p+1]=w1;
                         shared_signs[p+1]=d.signs[1];
                         for (int r=0;r<count;++r) {
@@ -832,10 +840,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 // them from the actual Schur matrix after the update.
                 batch_diagonal_stale=true;
             } else if (active.size() >= 96 && panel.rank >= 8) {
-                dense::rank_k_ldlt_indexed_packed(front.origin,width,active,panel.rank,
+                dense::rank_k_ldlt_indexed_packed(front.origin,panel.pitch,active,panel.rank,
                     panel.left.data(),panel.right.data(),values,&shared_scratch);
             } else {
-                rank_k_update(front.origin, width, active, panel, values);
+                rank_k_update(front.origin, active, panel, values);
             }
             if (profile) {
                 schur_s[owner] += std::chrono::duration<double>(Clock::now()-t).count();
@@ -885,13 +893,17 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     factor.block_size-1});
                 if (k >= 4) {
                     ++normalized_attempts[owner];
-                    trial_csc.resize(static_cast<std::size_t>(m)*k);
+                    // Column j starts at its diagonal; the Schur suffix starts
+                    // at offset k-j. Adjacent suffix pointers therefore have
+                    // stride trial_pitch-1, not trial_pitch.
+                    const int trial_pitch=panel_pitch(m-1)+1;
+                    trial_csc.resize(static_cast<std::size_t>(trial_pitch)*k);
                     trial_columns.resize(k);
                     trial_inverse.resize(k);
                     trial_d.resize(k);
                     trial_signs.resize(k);
                     for (int j=0; j<k; ++j) {
-                        trial_columns[j]=trial_csc.data()+static_cast<std::size_t>(j)*m;
+                        trial_columns[j]=trial_csc.data()+static_cast<std::size_t>(j)*trial_pitch;
                     }
                     if (active.back()-active.front()+1==m) {
                         dense::extract_packed_panel(m,k,trial_columns.data(),values,front.origin+active.front());
@@ -1012,17 +1024,18 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                 // Delayed pivots leave holes in physical packed
                                 // storage. Reuse the indexed Schur kernel with
                                 // W and J*W rather than constructing unit L/R.
-                                scaled_panel.resize(static_cast<std::size_t>(width)*k);
-                                signed_panel.resize(static_cast<std::size_t>(width)*k);
+                                const int normalized_pitch=panel_pitch(width);
+                                scaled_panel.resize(static_cast<std::size_t>(normalized_pitch)*k);
+                                signed_panel.resize(static_cast<std::size_t>(normalized_pitch)*k);
                                 for (int j=0;j<k;++j) {
-                                    const auto base=static_cast<std::size_t>(j)*width;
+                                    const auto base=static_cast<std::size_t>(j)*normalized_pitch;
                                     for (int r=0;r<count;++r) {
                                         const double w=shared_columns[j][r];
                                         scaled_panel[base+active[r]]=w;
                                         signed_panel[base+active[r]]=trial_signs[j]*w;
                                     }
                                 }
-                                dense::rank_k_ldlt_indexed_packed(front.origin,width,active,k,
+                                dense::rank_k_ldlt_indexed_packed(front.origin,normalized_pitch,active,k,
                                     scaled_panel.data(),signed_panel.data(),values,&shared_scratch);
                             }
                         }
@@ -1176,10 +1189,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             const int base_rank = panel.rank;
             panel.append(count);
             for (int c : active) {
-                const auto base = static_cast<std::size_t>(base_rank) * width;
+                const auto base = static_cast<std::size_t>(base_rank) * panel.pitch;
                 panel.right[base+c] = current(pivots[0],c);
                 if (count == 2) {
-                    panel.right[base+width+c] = current(pivots[1],c);
+                    panel.right[base+panel.pitch+c] = current(pivots[1],c);
                 }
             }
             for (int r : active) {
@@ -1187,17 +1200,17 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 // Symmetric pivot-to-row couplings were already evaluated
                 // above for the panel's right factor. Reuse them instead of
                 // recomputing current() and its rank-dependent dot product.
-                const double x = panel.right[base_rank * static_cast<std::size_t>(width) + r] / scale;
+                const double x = panel.right[base_rank * static_cast<std::size_t>(panel.pitch) + r] / scale;
                 const double y = count == 2
-                    ? panel.right[(base_rank + 1) * static_cast<std::size_t>(width) + r] / scale
+                    ? panel.right[(base_rank + 1) * static_cast<std::size_t>(panel.pitch) + r] / scale
                     : 0.0;
                 const std::array<double,2> lower = count == 1 ?
                     std::array<double,2>{x/det, 0.0} :
                     std::array<double,2>{(x*d-y*b)/det, (y*a-x*b)/det};
                 if (lower[0] != 0.0 || lower[1] != 0.0) {
-                    const auto base = static_cast<std::size_t>(base_rank) * width;
+                    const auto base = static_cast<std::size_t>(base_rank) * panel.pitch;
                     panel.left[base+r] = lower[0];
-                    if (count == 2) { panel.left[base+width+r] = lower[1]; }
+                    if (count == 2) { panel.left[base+panel.pitch+r] = lower[1]; }
                     recorded_rows.push_back(front.rows[r]);
                     if (block.normalized) {
                         const auto& b=storage_block.b;
