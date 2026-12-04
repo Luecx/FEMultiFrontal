@@ -30,6 +30,10 @@ struct Matrix {
 
     // Import symmetric coordinate input, validating both halves of GENERAL files
     static Matrix read_market(const std::string& path);
+    // Auto-detect MatrixMarket or FEMF binary CSC. Binary files retain exact values.
+    static Matrix read(const std::string& path);
+    static Matrix read_binary(const std::string& path);
+    void write_binary(const std::string& path) const;
 
     // Apply both symmetric halves without materializing a full sparse matrix
     std::vector<double> multiply(const std::vector<double>& x) const;

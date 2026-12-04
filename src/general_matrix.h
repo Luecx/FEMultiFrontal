@@ -29,6 +29,10 @@ struct GeneralMatrix {
 
     // Full numerical import or explicit expansion of a canonical symmetric matrix
     static GeneralMatrix read_market(const std::string& path);
+    // Auto-detect MatrixMarket or FEMF binary CSC. Binary files retain exact values.
+    static GeneralMatrix read(const std::string& path);
+    static GeneralMatrix read_binary(const std::string& path);
+    void write_binary(const std::string& path) const;
     static GeneralMatrix from_symmetric(const Matrix& matrix);
 
     // Apply A, without mirroring off-diagonal entries

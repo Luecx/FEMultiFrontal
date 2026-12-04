@@ -823,6 +823,63 @@ int main(int, char** argv) {
         catch (const std::runtime_error&) { rejected = true; }
         if (!rejected) { throw std::runtime_error("Asymmetric input accepted"); }
 
+        // Binary CSC roundtrip, symmetric expansion, full nonsymmetric
+        // storage, and malformed input rejection (even with NDEBUG).
+        {
+            const auto symmetric_bin=directory+"/check_symmetric.femf";
+            const auto general_bin=directory+"/check_general.femf";
+            const auto corrupt_bin=directory+"/check_corrupt.femf";
+            imported.write_binary(symmetric_bin);
+            const auto roundtrip=mf::Matrix::read(symmetric_bin);
+            if (roundtrip.n!=imported.n || roundtrip.ptr!=imported.ptr ||
+                roundtrip.row!=imported.row || roundtrip.value!=imported.value) {
+                throw std::runtime_error("Binary symmetric roundtrip mismatch");
+            }
+            const auto expanded=mf::GeneralMatrix::read(symmetric_bin);
+            const auto expected=mf::GeneralMatrix::from_symmetric(imported);
+            if (expanded.ptr!=expected.ptr || expanded.row!=expected.row || expanded.value!=expected.value) {
+                throw std::runtime_error("Binary symmetric expansion mismatch");
+            }
+            const auto full=mf::GeneralMatrix::read_market(asymmetric_path);
+            full.write_binary(general_bin);
+            const auto back=mf::GeneralMatrix::read(general_bin);
+            if (back.n!=full.n || back.ptr!=full.ptr || back.row!=full.row || back.value!=full.value) {
+                throw std::runtime_error("Binary general roundtrip mismatch");
+            }
+            auto reject=[&](const std::string& path) {
+                bool bad=false;
+                try { (void)mf::Matrix::read_binary(path); }
+                catch (const std::runtime_error&) { bad=true; }
+                if (!bad) { throw std::runtime_error("Malformed or wrong-kind binary accepted"); }
+            };
+            reject(general_bin);
+            auto copy=[&] {
+                std::filesystem::copy_file(symmetric_bin,corrupt_bin,
+                    std::filesystem::copy_options::overwrite_existing);
+            };
+            copy();
+            std::filesystem::resize_file(corrupt_bin,std::filesystem::file_size(corrupt_bin)-1);
+            reject(corrupt_bin);
+            copy();
+            {
+                std::fstream f(corrupt_bin,std::ios::binary|std::ios::in|std::ios::out);
+                f.seekp(8); const std::uint32_t bad_version=999;
+                f.write(reinterpret_cast<const char*>(&bad_version),sizeof(bad_version));
+            }
+            reject(corrupt_bin);
+            copy();
+            {
+                std::fstream f(corrupt_bin,std::ios::binary|std::ios::in|std::ios::out);
+                f.seekp(40); const std::uint64_t bad_ptr=999;
+                f.write(reinterpret_cast<const char*>(&bad_ptr),sizeof(bad_ptr));
+            }
+            reject(corrupt_bin);
+            std::filesystem::remove(symmetric_bin);
+            std::filesystem::remove(general_bin);
+            std::filesystem::remove(corrupt_bin);
+            std::cout << "PASS: binary CSC roundtrip, expansion and malformed input rejection\n";
+        }
+
         // Require an explicit failure rather than modifying an indefinite pivot
         mf::Matrix indefinite;
         indefinite.n     = 2;

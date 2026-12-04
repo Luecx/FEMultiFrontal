@@ -114,11 +114,11 @@ int run_pivot_driver(int argc, char** argv) {
     Matrix graph;
     const auto matrix = [&]() {
         if (symmetric) {
-            graph=Matrix::read_market(argv[1]);
+            graph=Matrix::read(argv[1]);
             auto full=GeneralMatrix::from_symmetric(graph);
             return full;
         }
-        return GeneralMatrix::read_market(argv[1]);
+        return GeneralMatrix::read(argv[1]);
     }();
     const auto loaded = Clock::now();
     if (!symmetric) { graph=matrix.ordering_graph(); }

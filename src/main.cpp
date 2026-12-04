@@ -15,6 +15,7 @@
 #include <cmath>
 #include <cstdint>
 #include <fstream>
+#include <filesystem>
 #include <iomanip>
 #include <iostream>
 #include <numeric>
@@ -38,12 +39,35 @@ int main(int argc, char** argv) {
     try {
         // Parse the small standalone command line before opening the matrix
         if (argc < 2) {
-            std::cerr << "Usage: mfsolve matrix.mtx [--repeat N] [--ordering nd|natural]"
+            std::cerr << "Usage: mfsolve matrix.mtx|matrix.femf [--repeat N] [--ordering nd|natural]"
                          " [--block-size N] [--supernode-size N]"
                          " [--threads N] [--thread-sweep]"
                          " [--huge-pages]"
                          " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n";
             return 2;
+        }
+        // Conversion is independent of ordering and numeric factorization.
+        if (argc>=3 && std::string(argv[2])=="--convert") {
+            if (argc!=4 && argc!=6) {
+                throw std::runtime_error("Usage: mfsolve input --convert output.femf [--matrix-type symmetric|general]");
+            }
+            const std::string type=argc==6 ? argv[5] : "symmetric";
+            if (argc==6 && std::string(argv[4])!="--matrix-type") {
+                throw std::runtime_error("Expected --matrix-type after conversion output");
+            }
+            if (std::string(argv[1])==argv[3] ||
+                (std::filesystem::exists(argv[3]) && std::filesystem::equivalent(argv[1],argv[3]))) {
+                throw std::runtime_error("Conversion input and output must differ");
+            }
+            if (type=="general") {
+                mf::GeneralMatrix::read(argv[1]).write_binary(argv[3]);
+            } else if (type=="symmetric" || type=="spd" || type=="psd") {
+                mf::Matrix::read(argv[1]).write_binary(argv[3]);
+            } else {
+                throw std::runtime_error("Unknown conversion matrix type");
+            }
+            std::cout << "Converted " << argv[1] << " to " << argv[3] << '\n';
+            return 0;
         }
         // Select storage and numerical contract before importing any matrix values
         std::string matrix_type = "spd";
@@ -124,7 +148,7 @@ int main(int argc, char** argv) {
 
         // Import and prepare the immutable permuted matrix and symbolic plan
         const auto start  = Clock::now();
-        const auto matrix = mf::Matrix::read_market(argv[1]);
+        const auto matrix = mf::Matrix::read(argv[1]);
         const auto loaded = Clock::now();
         std::vector<int> order(matrix.n);
         if (ordering == "nd") {
