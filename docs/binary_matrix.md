@@ -30,6 +30,8 @@ Conversion:
     mfsolve output.femf --matrix-type symmetric --repeat 5
 
 The fast parallel benchmark accepts a persistent --cache directory and
---convert-only to prepare passing LDLT inputs from summary.csv. It publishes
+--convert-only to prepare passing LDLT inputs from summary.csv. Add
+--all-exported to include A/K/KT exports not yet benchmarked; nonsymmetric
+operators receive a separate full-CSC cache entry. It publishes
 complete converted files atomically and invalidates cache entries when source
 metadata changes. Binary files do not replace the original compressed inputs.

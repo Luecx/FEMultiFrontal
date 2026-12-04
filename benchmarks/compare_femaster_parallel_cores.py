@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fast paired per-core LDLT screening with cached MatrixMarket inputs."""
+"""Fast paired per-core LDLT screening with a persistent binary CSC cache."""
 import argparse
 import csv
 import hashlib
@@ -24,6 +24,7 @@ p.add_argument("--out", type=Path, required=True)
 p.add_argument("--scratch", type=Path, default=Path("/tmp"))
 p.add_argument("--cache", type=Path, default=None, help="Persistent FEMF binary matrix cache")
 p.add_argument("--convert-only", action="store_true", help="Populate binary cache without measuring solvers")
+p.add_argument("--all-exported", action="store_true", help="Convert all exported A/K/KT operators, including general operators (conversion only)")
 p.add_argument("--cores", type=int, default=4)
 p.add_argument("--matrix", action="append", default=[], help="Exact matrix path from summary.csv; repeat to select a development suite")
 p.add_argument("--sample-seconds", type=float, default=5.0)
@@ -35,6 +36,8 @@ p.add_argument("--cpu-wall-gap", type=float, default=5.0)
 p.add_argument("--outlier-z", type=float, default=3.5)
 p.add_argument("--outlier-floor", type=float, default=0.05, help="Minimum relative departure before marking a timing outlier")
 args = p.parse_args()
+if args.all_exported and (not args.convert_only or args.matrix):
+    p.error("--all-exported requires --convert-only and excludes --matrix")
 if (args.cores < 1 or args.sample_seconds <= 0 or args.precheck_seconds <= 0
         or args.repeats < 1 or args.warmups < 0 or not 0 <= args.busy_limit <= 100
         or not 0 <= args.cpu_wall_gap <= 100 or args.outlier_z <= 0 or args.outlier_floor < 0):
@@ -158,7 +161,7 @@ if args.matrix:
     if missing:
         p.error(f"Requested matrices missing from passing LDLT suite: {sorted(missing)}")
     matrices = list(dict.fromkeys(args.matrix))
-if not matrices:
+if not matrices and not args.all_exported:
     p.error("No passing LDLT matrices in summary")
 env = {k:v for k,v in os.environ.items() if not k.startswith("FEMF_")}
 env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
@@ -271,19 +274,25 @@ def run_core(name, matrix, logdir, cpu, index):
             row["error"]=str(e)
         rows.append(row)
     return rows
-def unpack(source, directory):
+def unpack(source, directory, allow_general=False):
     # Reuse only the same source revision (path, device, inode, size, mtime, ctime).
     source = source.resolve(strict=True)
     st_ = source.stat()
-    key = hashlib.sha256(repr(("femf-csc-v1-lower",str(source),st_.st_dev,st_.st_ino,st_.st_size,
-                               st_.st_mtime_ns,st_.st_ctime_ns)).encode()).hexdigest()
+    identity=(str(source),st_.st_dev,st_.st_ino,st_.st_size,st_.st_mtime_ns,st_.st_ctime_ns)
+    def cache_key(kind):
+        return hashlib.sha256(repr((kind,*identity)).encode()).hexdigest()
+    key=cache_key("femf-csc-v1-lower")
     directory.mkdir(mode=0o700,parents=True,exist_ok=True)
     target=directory/(key+".femf")
+    general_target=directory/(cache_key("femf-csc-v1-full")+".femf")
     with (directory/(key+".lock")).open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         if target.is_file() and target.stat().st_size>0:
             print(f"Binary matrix cache HIT: {source.name}",flush=True)
             return target
+        if allow_general and general_target.is_file() and general_target.stat().st_size>0:
+            print(f"Binary general matrix cache HIT: {source.name}",flush=True)
+            return general_target
         print(f"Binary matrix cache MISS: {source.name}",flush=True)
         with tempfile.NamedTemporaryFile(dir=directory,prefix=key+".",delete=False) as f:
             temporary=Path(f.name)
@@ -297,10 +306,18 @@ def unpack(source, directory):
                     raise RuntimeError("Empty decompressed matrix")
                 # The converter validates the original MatrixMarket input.
                 # Publish only a successfully converted complete binary file.
-                binary_tmp=temporary.with_suffix(".femf")
+                binary_tmp=Path(str(temporary)+".femf")
                 try:
-                    subprocess.run([str(baseline),str(temporary),"--convert",
-                                    str(binary_tmp),"--matrix-type","symmetric"],env=env,check=True)
+                    cmd=[str(baseline),str(temporary),"--convert",str(binary_tmp),"--matrix-type"]
+                    result=subprocess.run(cmd+["symmetric"],env=env,text=True,capture_output=True)
+                    if result.returncode:
+                        if not allow_general or "GENERAL input is not numerically symmetric" not in result.stderr:
+                            raise RuntimeError(f"Conversion failed for {source}: {result.stderr.strip()}")
+                        print(f"General (nonsymmetric) operator: {source.name}",flush=True)
+                        subprocess.run(cmd+["general"],env=env,check=True)
+                        target=general_target
+                    else:
+                        print(result.stdout.strip(),flush=True)
                     if binary_tmp.stat().st_size<32:
                         raise RuntimeError("Incomplete FEMF binary output")
                     os.replace(binary_tmp,target)
@@ -313,9 +330,21 @@ def unpack(source, directory):
 if args.convert_only:
     if args.cache is None:
         p.error("--convert-only requires --cache")
-    for name in matrices:
-        unpack(args.root/(name+".mtx.zst"),args.cache)
-    print(f"Prepared {len(matrices)} binary matrices in {args.cache}",flush=True)
+    sources=[args.root/(name+".mtx.zst") for name in matrices]
+    if args.all_exported:
+        sources=sorted(set(sources)|{p for p in args.root.rglob("*.mtx.zst")
+                       if re.search(r"_(?:A|K|KT)\.mtx\.zst$",p.name,re.IGNORECASE)})
+    failures=[]
+    for i,source in enumerate(sources,1):
+        print(f"[{i}/{len(sources)}] {source.relative_to(args.root)}",flush=True)
+        try:
+            unpack(source,args.cache,allow_general=args.all_exported)
+        except (OSError,ValueError,RuntimeError,subprocess.CalledProcessError) as e:
+            print(f"ERROR: {e}",flush=True)
+            failures.append(str(source))
+    print(f"Prepared {len(sources)-len(failures)}/{len(sources)} binary matrices in {args.cache}",flush=True)
+    if failures:
+        raise SystemExit("Some matrix conversions failed; see preceding errors")
     raise SystemExit(0)
 
 summaries=[]
