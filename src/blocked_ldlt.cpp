@@ -954,6 +954,21 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         // Store normalized W directly, or unit-lower L for compatibility.
                         int first_shared=-1;
                         std::size_t shared_begin=0;
+                        // Dense active suffixes can be copied as a single range.
+                        // With holes, retain exactly the same indexed row order.
+                        const bool contiguous_active=active.back()-active.front()+1==m;
+                        auto append_suffix_rows=[&](int start) {
+                            if (start==m) { return; }
+                            if (contiguous_active) {
+                                recorded_rows.insert(recorded_rows.end(),
+                                    front.rows.begin()+active[start],
+                                    front.rows.begin()+active.back()+1);
+                            } else {
+                                for (int r=start;r<m;++r) {
+                                    recorded_rows.push_back(front.rows[active[r]]);
+                                }
+                            }
+                        };
                         for (int j=0; j<k; ++j) {
                             PackedSymmetricPivot block;
                             block.size=1;
@@ -982,11 +997,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             if (!has_zero) { has_zero=std::find(q,end,0.0)!=end; }
                             if (!has_zero) {
                                 recorded_values.insert(recorded_values.end(),begin,end);
-                                if (!serial) {
-                                    for (int r=j+1;r<m;++r) {
-                                        recorded_rows.push_back(front.rows[active[r]]);
-                                    }
-                                }
+                                if (!serial) { append_suffix_rows(j+1); }
                             } else {
                                 for (int r=j+1; r<m; ++r) {
                                     const double l=trial_columns[j][r-j];
@@ -1001,7 +1012,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                 if (first_shared==-1) {
                                     first_shared=j+1;
                                     shared_begin=recorded_rows.size();
-                                    for (int r=j+1;r<m;++r) { recorded_rows.push_back(front.rows[active[r]]); }
+                                    append_suffix_rows(j+1);
                                 }
                                 block.lower_begin=shared_begin+static_cast<std::size_t>(j+1-first_shared);
                             } else if (serial) {
