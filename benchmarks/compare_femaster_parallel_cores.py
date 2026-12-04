@@ -31,10 +31,12 @@ p.add_argument("--warmups", type=int, default=1)
 p.add_argument("--repeats", type=int, default=4, help="Measured factorizations per core and variant")
 p.add_argument("--busy-limit", type=float, default=20.0)
 p.add_argument("--cpu-wall-gap", type=float, default=5.0)
+p.add_argument("--outlier-z", type=float, default=3.5)
+p.add_argument("--outlier-floor", type=float, default=0.05, help="Minimum relative departure before marking a timing outlier")
 args = p.parse_args()
 if (args.cores < 1 or args.sample_seconds <= 0 or args.precheck_seconds <= 0
         or args.repeats < 1 or args.warmups < 0 or not 0 <= args.busy_limit <= 100
-        or not 0 <= args.cpu_wall_gap <= 100):
+        or not 0 <= args.cpu_wall_gap <= 100 or args.outlier_z <= 0 or args.outlier_floor < 0):
     p.error("Invalid sampling or repetition parameters")
 
 def cpu_ticks():
@@ -162,7 +164,7 @@ env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
            OMP_DYNAMIC="FALSE", MKL_DYNAMIC="FALSE")
 baseline, candidate = args.baseline.resolve(), args.candidate.resolve()
 keys = ("rank_estimate", "nullity_estimate", "inertia_positive", "inertia_negative", "inertia_zero")
-pair_fields = ["matrix","cpu","round","order","status","clean","error"]
+pair_fields = ["matrix","cpu","round","order","status","clean","error","retained_trials","excluded_trial_indices","a_filtered_factor_cpu_s","b_filtered_factor_cpu_s","a_filtered_numeric_cpu_s","b_filtered_numeric_cpu_s"]
 for v in ("a","b"):
     pair_fields += [v+"_"+k for k in ("preload_pct","factor_cpu_s","numeric_cpu_s",
                                        "factor_wall_s","numeric_wall_s","wall_gap_pct","max_residual")]
@@ -171,7 +173,7 @@ summary_fields = ["matrix","status","pairs","clean_pairs","a_factor_cpu_s","b_fa
                   "paired_speedup","paired_speedup_q25","paired_speedup_q75",
                   "a_numeric_cpu_s","b_numeric_cpu_s","numeric_speedup",
                   "a_factor_wall_s","b_factor_wall_s","wall_speedup",
-                  "clean_paired_speedup","clean_numeric_speedup","rank","nullity",
+                  "clean_paired_speedup","clean_numeric_speedup","filtered_paired_speedup","filtered_numeric_speedup","filtered_a_factor_cpu_s","filtered_b_factor_cpu_s","filtered_a_numeric_cpu_s","filtered_b_numeric_cpu_s","excluded_trials","retained_trials","rank","nullity",
                   "inertia_positive","inertia_negative","inertia_zero","max_residual"]
 def geo(values):
     return math.exp(st.mean(math.log(v) for v in values))
@@ -210,12 +212,27 @@ def one_run(matrix, cpu, exe, log):
               for t in measured)
     return dict(preload_pct=preload,factor_cpu_s=fc,numeric_cpu_s=nc,
                 factor_wall_s=fw,numeric_wall_s=nw,wall_gap_pct=gap,
-                max_residual=max(residuals)),next(iter(signatures))
+                max_residual=max(residuals)),next(iter(signatures)),measured
 
 with (args.out/"configuration.json").open("w") as f:
     json.dump(vars(args)|{"selected_cpus":cpus,"matrices":matrices},f,default=str,indent=2)
 print(f"\n{len(matrices)} matrices x {len(cpus)} cores x {args.repeats} measured trials per variant; "
       f"{2*len(matrices)*len(cpus)*args.repeats} measured factorizations total",flush=True)
+
+def outlier_indices(trials):
+    # Apply the same two-sided rule separately within each pinned process.
+    # Log times make relative deviations symmetric. Do not compare absolute
+    # times across different CPUs or pool the two solver versions.
+    if len(trials)<4:
+        return set()
+    flagged=set()
+    for key in ("factor_cpu_s","numeric_cpu_s"):
+        values=[math.log(float(t[key])) for t in trials]
+        center=st.median(values)
+        mad=st.median(abs(v-center) for v in values)
+        cutoff=max(math.log1p(args.outlier_floor),args.outlier_z*1.4826*mad)
+        flagged.update(i for i,v in enumerate(values) if abs(v-center)>cutoff)
+    return flagged
 
 def run_core(name, matrix, logdir, cpu, index):
     rows = []
@@ -224,14 +241,29 @@ def run_core(name, matrix, logdir, cpu, index):
         row = dict(matrix=name,cpu=cpu,round=round_index+1,order=order,status="ERROR",clean=0)
         try:
             signatures=[]
+            samples={}
             for v in order:
-                result,sig=one_run(matrix,cpu,baseline if v=="A" else candidate,
+                result,sig,trials=one_run(matrix,cpu,baseline if v=="A" else candidate,
                                    logdir/f"cpu{cpu}_r{round_index+1}_{v}.log")
                 row.update({v.lower()+"_"+k:val for k,val in result.items()})
                 signatures.append(sig)
+                samples[v]=trials
             if signatures[0]!=signatures[1]:
                 raise ValueError(f"Rank/inertia mismatch: {signatures}")
             row.update(dict(zip(keys,signatures[0])),status="PASS")
+            flagged=outlier_indices(samples["A"]) | outlier_indices(samples["B"])
+            # Keep identical ordinal trial indices in both variants. Require
+            # at least three remaining observations; otherwise retain all and
+            # leave the raw logs available for a repeated measurement.
+            keep=[i for i in range(args.repeats) if i not in flagged]
+            if len(keep)<min(3,args.repeats):
+                flagged=set()
+                keep=list(range(args.repeats))
+            row["retained_trials"]=len(keep)
+            row["excluded_trial_indices"]=",".join(str(i+1) for i in sorted(flagged))
+            for v in ("A","B"):
+                for key in ("factor_cpu_s","numeric_cpu_s"):
+                    row[v.lower()+"_filtered_"+key]=st.median(float(samples[v][i][key]) for i in keep)
             row["clean"]=int(all(row[v+"_preload_pct"]<=args.busy_limit and
                                  row[v+"_wall_gap_pct"]<=args.cpu_wall_gap for v in ("a","b")))
         except Exception as e:
@@ -326,6 +358,16 @@ with (args.out/"pairs.csv").open("x",newline="") as pf, \
                            wall_speedup=geo([r["a_factor_wall_s"]/r["b_factor_wall_s"] for r in ok]),
                            max_residual=max(r[v+"_max_residual"] for r in ok for v in ("a","b")))
             summary.update(dict(zip(("rank","nullity","inertia_positive","inertia_negative","inertia_zero"),reference)))
+        if ok:
+            summary.update(
+                filtered_paired_speedup=geo([r["a_filtered_factor_cpu_s"]/r["b_filtered_factor_cpu_s"] for r in ok]),
+                filtered_numeric_speedup=geo([r["a_filtered_numeric_cpu_s"]/r["b_filtered_numeric_cpu_s"] for r in ok]),
+                filtered_a_factor_cpu_s=median_field(ok,"a_filtered_factor_cpu_s"),
+                filtered_b_factor_cpu_s=median_field(ok,"b_filtered_factor_cpu_s"),
+                filtered_a_numeric_cpu_s=median_field(ok,"a_filtered_numeric_cpu_s"),
+                filtered_b_numeric_cpu_s=median_field(ok,"b_filtered_numeric_cpu_s"),
+                excluded_trials=sum(args.repeats-r["retained_trials"] for r in ok),
+                retained_trials=sum(r["retained_trials"] for r in ok))
         if clean:
             summary.update(clean_paired_speedup=geo([r["a_factor_cpu_s"]/r["b_factor_cpu_s"] for r in clean]),
                            clean_numeric_speedup=geo([r["a_numeric_cpu_s"]/r["b_numeric_cpu_s"] for r in clean]))
@@ -337,7 +379,14 @@ with (args.out/"pairs.csv").open("x",newline="") as pf, \
               f"A_numeric={summary.get('a_numeric_cpu_s',float('nan')):.6f}s "
               f"B_numeric={summary.get('b_numeric_cpu_s',float('nan')):.6f}s "
               f"numeric={summary.get('numeric_speedup',float('nan')):.5f} "
-              f"clean_speedup={summary.get('clean_paired_speedup',float('nan')):.5f}",flush=True)
+              f"clean_speedup={summary.get('clean_paired_speedup',float('nan')):.5f} "
+              f"filtered_speedup={summary.get('filtered_paired_speedup',float('nan')):.5f} "
+              f"filtered_numeric={summary.get('filtered_numeric_speedup',float('nan')):.5f} "
+              f"excluded_pairs={summary.get('excluded_trials',0)} "
+              f"filtered_A={summary.get('filtered_a_factor_cpu_s',float('nan')):.6f}s "
+              f"filtered_B={summary.get('filtered_b_factor_cpu_s',float('nan')):.6f}s "
+              f"filtered_A_numeric={summary.get('filtered_a_numeric_cpu_s',float('nan')):.6f}s "
+              f"filtered_B_numeric={summary.get('filtered_b_numeric_cpu_s',float('nan')):.6f}s",flush=True)
 passing=[r for r in summaries if r["status"]=="PASS"]
 if passing:
     s=[r["paired_speedup"] for r in passing]
