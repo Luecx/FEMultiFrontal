@@ -173,9 +173,25 @@ static int factor_pivot_block_base(int width,double* const* columns,double* inve
     return -1;
 }
 
+// Finish only the not-yet-normalized rows of a successful pivot prefix.
+// Rows below the failure within its diagonal block are already normalized.
+static void finish_signed_prefix(int size,int prefix,int first_row,double* const* columns,
+                                 const double* inverse,const double* signs) {
+    for (int j=0;j<prefix;++j) {
+        for (int r=first_row;r<size;++r) {
+            double value=columns[j][r-j];
+            for (int p=0;p<j;++p) {
+                value-=columns[p][r-p]*signed_coefficient<true>(columns[p][j-p],signs,p);
+            }
+            columns[j][r-j]=value*inverse[j];
+        }
+    }
+}
+
 template<bool Signed>
 static int factor_pivot_block_impl(int width,double* const* columns,double* inverse,double& minimum,
-                                   double* diagonal_values,double* signs,double rank_tolerance) {
+                                   double* diagonal_values,double* signs,double rank_tolerance,
+                                   bool recover_prefix=false) {
     // Small pivots need neither additional panels nor task scheduling
     constexpr int block_size = 32;
     if (width <= block_size) { return factor_pivot_block_base<Signed>(width,columns,inverse,minimum,diagonal_values,signs,rank_tolerance); }
@@ -190,7 +206,17 @@ static int factor_pivot_block_impl(int width,double* const* columns,double* inve
         const int bad = factor_pivot_block_base<Signed>(count,columns+first,inverse+first,panel_minimum,
             Signed ? diagonal_values+first : nullptr,Signed ? signs+first : nullptr,rank_tolerance);
         minimum = std::min(minimum, panel_minimum);
-        if (bad != -1) { return first+bad; }
+        if (bad != -1) {
+            if constexpr (Signed) {
+                if (recover_prefix && bad>0) {
+                    // Earlier full blocks were solved through width. In the
+                    // failed block only columns [0,bad) are valid, through count.
+                    finish_signed_prefix(width-first,bad,count,columns+first,
+                                         inverse+first,signs+first);
+                }
+            }
+            return first+bad;
+        }
         solve_normalized_suffix<Signed>(width-first,count,columns+first,inverse+first,Signed ? signs+first : nullptr);
 
         // Each output column owns a disjoint lower-triangle range. Pivot
@@ -325,6 +351,24 @@ bool factor_normalized_panel(int size,int width,double* const* columns,double* i
     solve_normalized_suffix<true>(size,width,columns,inverse,signs);
     // Catch nonfinite rectangular entries before speculative commit.
     return true;
+}
+
+// A failed speculative diagonal block need not discard its complete prefix.
+// The original width separates rows already solved from the raw outer suffix.
+// Caller must still validate each full column against its pivot threshold.
+int factor_normalized_panel_prefix(int size,int width,double* const* columns,double* inverse,
+                                   double* diagonal,double* signs,double rank_tolerance) {
+    double minimum;
+    const int bad=factor_pivot_block_impl<true>(width,columns,inverse,minimum,diagonal,signs,
+                                               rank_tolerance,true);
+    if (bad==-1) {
+        solve_normalized_suffix<true>(size,width,columns,inverse,signs);
+        return width;
+    }
+    if (bad>0) {
+        finish_signed_prefix(size,bad,width,columns,inverse,signs);
+    }
+    return bad;
 }
 
 /**
