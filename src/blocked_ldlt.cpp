@@ -68,11 +68,16 @@ struct PivotPanel {
     std::vector<double> left;
     std::vector<double> right;
 
-    explicit PivotPanel(int width, int capacity) : dim(width) {
-        left.reserve(static_cast<std::size_t>(width) * capacity);
-        right.reserve(static_cast<std::size_t>(width) * capacity);
-    }
+    int capacity = 0;
+
+    explicit PivotPanel(int width, int capacity_) : dim(width), capacity(capacity_) {}
     void append(int count) {
+        // Normalized panels can finish an entire front without using this
+        // scalar fallback workspace. Allocate it only on the first append.
+        if (left.capacity() == 0) {
+            left.reserve(static_cast<std::size_t>(dim) * capacity);
+            right.reserve(static_cast<std::size_t>(dim) * capacity);
+        }
         const std::size_t size = static_cast<std::size_t>(rank + count) * dim;
         left.resize(size, 0.0);
         right.resize(size, 0.0);
