@@ -21,6 +21,7 @@ p.add_argument("--summary", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--scratch", type=Path, default=Path("/tmp"))
 p.add_argument("--cores", type=int, default=4)
+p.add_argument("--matrix", action="append", default=[], help="Exact matrix path from summary.csv; repeat to select a development suite")
 p.add_argument("--sample-seconds", type=float, default=5.0)
 p.add_argument("--precheck-seconds", type=float, default=0.25)
 p.add_argument("--warmups", type=int, default=1)
@@ -146,6 +147,11 @@ def memory_workers(name):
     if workers < 1:
         raise RuntimeError(f"Insufficient estimated RAM: available={available/1024**3:.2f} GiB, peak={peak:.0f} MiB")
     return workers
+if args.matrix:
+    missing = set(args.matrix)-set(matrices)
+    if missing:
+        p.error(f"Requested matrices missing from passing LDLT suite: {sorted(missing)}")
+    matrices = list(dict.fromkeys(args.matrix))
 if not matrices:
     p.error("No passing LDLT matrices in summary")
 env = {k:v for k,v in os.environ.items() if not k.startswith("FEMF_")}
@@ -296,6 +302,8 @@ with (args.out/"pairs.csv").open("x",newline="") as pf, \
               f"A={summary.get('a_factor_cpu_s',float('nan')):.6f}s "
               f"B={summary.get('b_factor_cpu_s',float('nan')):.6f}s "
               f"speedup={summary.get('paired_speedup',float('nan')):.5f} "
+              f"A_numeric={summary.get('a_numeric_cpu_s',float('nan')):.6f}s "
+              f"B_numeric={summary.get('b_numeric_cpu_s',float('nan')):.6f}s "
               f"numeric={summary.get('numeric_speedup',float('nan')):.5f} "
               f"clean_speedup={summary.get('clean_paired_speedup',float('nan')):.5f}",flush=True)
 passing=[r for r in summaries if r["status"]=="PASS"]
