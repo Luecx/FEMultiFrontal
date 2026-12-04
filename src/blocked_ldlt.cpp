@@ -922,8 +922,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             }
                         }
                     }
-                    bool valid=dense::factor_normalized_panel(m,k,trial_columns.data(),
+                    k=dense::factor_normalized_panel_prefix(m,k,trial_columns.data(),
                         trial_inverse.data(),trial_d.data(),trial_signs.data(),factor.rank_tolerance);
+                    bool valid=k>0;
                     if (valid) {
                         // Each completed column represents the exact signed
                         // scalar pivot before any subsequent elimination.
