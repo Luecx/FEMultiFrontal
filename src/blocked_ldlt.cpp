@@ -438,11 +438,17 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 front.rows.swap(merged);
                 if (profile) { ++front_merged_sources[owner]; }
             };
-            // The bottom column is already in front.rows: never add it twice.
-            for (std::size_t k=1;k<members.size();++k) {
-                const int member=members[k];
-                add_sorted(symbolic.row.begin()+symbolic.ptr[member],
-                           symbolic.row.begin()+symbolic.ptr[member+1]);
+            // An exact group follows reuse_child at every link. Symbolic
+            // analysis proves that each parent pattern equals its child's
+            // trailing suffix, so all higher members are already contained
+            // in the bottom column. Only relaxed groups need these unions.
+            // Still merge all numeric child rows, including delayed pivots.
+            if (!exact_group) {
+                for (std::size_t k=1;k<members.size();++k) {
+                    const int member=members[k];
+                    add_sorted(symbolic.row.begin()+symbolic.ptr[member],
+                               symbolic.row.begin()+symbolic.ptr[member+1]);
+                }
             }
             for (int child=symbolic.first_child[bottom]; child!=-1;
                  child=symbolic.next_child[child]) {
