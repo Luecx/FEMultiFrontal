@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Parallel per-core ABBA LDLT screening, serial within each physical core."""
+"""Fast paired per-core LDLT screening with cached MatrixMarket inputs."""
 import argparse
 import csv
+import hashlib
+import fcntl
 import json
 import math
 import os
@@ -20,16 +22,18 @@ p.add_argument("--root", type=Path, required=True)
 p.add_argument("--summary", type=Path, required=True)
 p.add_argument("--out", type=Path, required=True)
 p.add_argument("--scratch", type=Path, default=Path("/tmp"))
+p.add_argument("--cache", type=Path, default=None, help="Persistent decompressed matrix cache")
 p.add_argument("--cores", type=int, default=4)
+p.add_argument("--matrix", action="append", default=[], help="Exact matrix path from summary.csv; repeat to select a development suite")
 p.add_argument("--sample-seconds", type=float, default=5.0)
 p.add_argument("--precheck-seconds", type=float, default=0.25)
 p.add_argument("--warmups", type=int, default=1)
-p.add_argument("--repeats", type=int, default=4, help="Measured factorizations per core and variant, even")
+p.add_argument("--repeats", type=int, default=4, help="Measured factorizations per core and variant")
 p.add_argument("--busy-limit", type=float, default=20.0)
 p.add_argument("--cpu-wall-gap", type=float, default=5.0)
 args = p.parse_args()
 if (args.cores < 1 or args.sample_seconds <= 0 or args.precheck_seconds <= 0
-        or args.repeats < 2 or args.repeats % 2 or args.warmups < 0 or not 0 <= args.busy_limit <= 100
+        or args.repeats < 1 or args.warmups < 0 or not 0 <= args.busy_limit <= 100
         or not 0 <= args.cpu_wall_gap <= 100):
     p.error("Invalid sampling or repetition parameters")
 
@@ -146,6 +150,11 @@ def memory_workers(name):
     if workers < 1:
         raise RuntimeError(f"Insufficient estimated RAM: available={available/1024**3:.2f} GiB, peak={peak:.0f} MiB")
     return workers
+if args.matrix:
+    missing = set(args.matrix)-set(matrices)
+    if missing:
+        p.error(f"Requested matrices missing from passing LDLT suite: {sorted(missing)}")
+    matrices = list(dict.fromkeys(args.matrix))
 if not matrices:
     p.error("No passing LDLT matrices in summary")
 env = {k:v for k,v in os.environ.items() if not k.startswith("FEMF_")}
@@ -180,12 +189,12 @@ def one_run(matrix, cpu, exe, log):
     preload = max(current.get(c,100.0) for c in siblings)
     cmd = ["taskset","-c",str(cpu),str(exe),str(matrix),
            "--matrix-type","symmetric","--ordering","nd","--threads","1",
-           "--repeat",str(args.warmups+args.repeats//2)]
+           "--repeat",str(args.warmups+args.repeats)]
     with log.open("w") as f:
         subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
     trials = [dict(re.findall(r"(\w+)=([^\s]+)",l))
               for l in log.read_text().splitlines() if l.startswith("trial=")]
-    if len(trials) != args.warmups+args.repeats//2:
+    if len(trials) != args.warmups+args.repeats:
         raise ValueError(f"Incomplete trials: {log}")
     signatures = {tuple(int(t[k]) for k in keys) for t in trials}
     residuals = [float(t["relative_residual"]) for t in trials]
@@ -210,7 +219,7 @@ print(f"\n{len(matrices)} matrices x {len(cpus)} cores x {args.repeats} measured
 
 def run_core(name, matrix, logdir, cpu, index):
     rows = []
-    for round_index in range(2):
+    for round_index in range(1):
         order = "AB" if (index+round_index)%2==0 else "BA"
         row = dict(matrix=name,cpu=cpu,round=round_index+1,order=order,status="ERROR",clean=0)
         try:
@@ -229,25 +238,53 @@ def run_core(name, matrix, logdir, cpu, index):
             row["error"]=str(e)
         rows.append(row)
     return rows
+def unpack(source, directory):
+    # Reuse only the same source revision (path, device, inode, size, mtime, ctime).
+    source = source.resolve(strict=True)
+    st_ = source.stat()
+    key = hashlib.sha256(repr((str(source),st_.st_dev,st_.st_ino,st_.st_size,
+                               st_.st_mtime_ns,st_.st_ctime_ns)).encode()).hexdigest()
+    directory.mkdir(mode=0o700,parents=True,exist_ok=True)
+    target=directory/(key+".mtx")
+    with (directory/(key+".lock")).open("a") as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX)
+        if target.is_file() and target.stat().st_size>0:
+            print(f"Matrix cache HIT: {source.name}",flush=True)
+            return target
+        print(f"Matrix cache MISS: {source.name}",flush=True)
+        with tempfile.NamedTemporaryFile(dir=directory,prefix=key+".",delete=False) as f:
+            temporary=Path(f.name)
+            try:
+                subprocess.run(["zstd","-dc",str(source)],stdout=f,check=True)
+                f.flush()
+                after=source.stat()
+                if (after.st_dev,after.st_ino,after.st_size,after.st_mtime_ns,after.st_ctime_ns)!=(st_.st_dev,st_.st_ino,st_.st_size,st_.st_mtime_ns,st_.st_ctime_ns):
+                    raise RuntimeError("Matrix source changed during decompression")
+                if temporary.stat().st_size==0:
+                    raise RuntimeError("Empty decompressed matrix")
+                os.replace(temporary,target)
+            finally:
+                temporary.unlink(missing_ok=True)
+    return target
+
 summaries=[]
 failed=False
 with (args.out/"pairs.csv").open("x",newline="") as pf, \
      (args.out/"comparison.csv").open("x",newline="") as sf, \
-     tempfile.TemporaryDirectory(prefix="femf-serial-",dir=args.scratch) as tmp:
+     tempfile.TemporaryDirectory(prefix="femf-fast-",dir=args.scratch) as tmp:
     pw=csv.DictWriter(pf,fieldnames=pair_fields)
     sw=csv.DictWriter(sf,fieldnames=summary_fields)
     pw.writeheader();sw.writeheader();pf.flush();sf.flush()
-    matrix=Path(tmp)/"matrix.mtx"
+    cache_dir = args.cache if args.cache is not None else Path(tmp)
     for idx,name in enumerate(matrices):
         print(f"\n========== {idx+1}/{len(matrices)} {name} ==========",flush=True)
         logdir=args.out/name.replace("/","__")
         logdir.mkdir()
-        with matrix.open("wb") as f:
-            subprocess.run(["zstd","-dc",str(args.root/(name+".mtx.zst"))],
-                           stdout=f,check=True)
+        matrix=unpack(args.root/(name+".mtx.zst"),cache_dir)
         rows=[]
         reference=None
         # Rotate CPU traversal per model, keeping AB/BA balanced.
+        # One process per core and variant amortizes import and analysis.
         shift=idx%len(cpus)
         ordered=cpus[shift:]+cpus[:shift]
         workers = memory_workers(name)
@@ -267,14 +304,15 @@ with (args.out/"pairs.csv").open("x",newline="") as pf, \
                         failed=True
                     pw.writerow(row);pf.flush()
                     rows.append(row)
-                    print(f"{len(rows):2}/{2*len(cpus)} CPU {row['cpu']:3} {row['order']} {row['status']} "
+                    print(f"{len(rows):2}/{len(cpus)} CPU {row['cpu']:3} {row['order']} {row['status']} "
                           f"A={row.get('a_factor_cpu_s',float('nan')):.6f}s "
                           f"B={row.get('b_factor_cpu_s',float('nan')):.6f}s "
                           f"clean={row['clean']} {row.get('error','')}",flush=True)
-        matrix.unlink()
+        if args.cache is None:
+            matrix.unlink()
         ok=[r for r in rows if r["status"]=="PASS"]
         clean=[r for r in ok if r["clean"]]
-        summary=dict(matrix=name,status="PASS" if len(ok)==2*len(cpus) else "ERROR",
+        summary=dict(matrix=name,status="PASS" if len(ok)==len(cpus) else "ERROR",
                      pairs=len(ok),clean_pairs=len(clean))
         if ok:
             ratios=[r["a_factor_cpu_s"]/r["b_factor_cpu_s"] for r in ok]
@@ -296,6 +334,8 @@ with (args.out/"pairs.csv").open("x",newline="") as pf, \
               f"A={summary.get('a_factor_cpu_s',float('nan')):.6f}s "
               f"B={summary.get('b_factor_cpu_s',float('nan')):.6f}s "
               f"speedup={summary.get('paired_speedup',float('nan')):.5f} "
+              f"A_numeric={summary.get('a_numeric_cpu_s',float('nan')):.6f}s "
+              f"B_numeric={summary.get('b_numeric_cpu_s',float('nan')):.6f}s "
               f"numeric={summary.get('numeric_speedup',float('nan')):.5f} "
               f"clean_speedup={summary.get('clean_paired_speedup',float('nan')):.5f}",flush=True)
 passing=[r for r in summaries if r["status"]=="PASS"]
