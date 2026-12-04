@@ -34,6 +34,11 @@ void extract_packed_panel(int size,int width,double* const* columns,const double
 bool factor_normalized_panel(int size,int width,double* const* columns,double* inverse,
                              double* diagonal,double* signs,double rank_tolerance);
 
+// As above, but return the fully computed prefix length even if a later
+// diagonal pivot fails. Each returned column still needs threshold validation.
+int factor_normalized_panel_prefix(int size,int width,double* const* columns,double* inverse,
+                                   double* diagonal,double* signs,double rank_tolerance);
+
 // Forward substitution on up to eight consecutive columns with one common row
 // list. Column j stores rows[j..size); rows are sorted and distinct. If rhs is
 // non-null, add rhs[rows[j]] immediately before solving pivot j in private work;
