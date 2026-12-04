@@ -885,6 +885,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             }
         };
 
+        // A partial normalized panel has already found a threshold failure
+        // at the next active pivot. Avoid repeating a full speculative panel
+        // once; the regular search rechecks the materialized Schur complement.
+        bool skip_next_normalized_trial=false;
         while (!active.empty()) {
             // Limit a panel's rank; a 2x2 pivot must not straddle its boundary.
             if (panel.rank >= factor.block_size - 1) { flush(); }
@@ -897,8 +901,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // Try a normalized signed scalar LDLT panel in private CSC
             // storage, using the same leading-block and rectangular kernels
             // as LLT. Commit only after full-column threshold validation.
+            const bool skip_trial=std::exchange(skip_next_normalized_trial,false);
             if (
-                panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5) {
+                !skip_trial && panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5) {
                 const auto started_trial = profile ? Clock::now() : Clock::time_point{};
                 const int m = static_cast<int>(active.size());
                 int k = std::min({static_cast<int>(eligible_count),
@@ -945,6 +950,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             if (!stable || d<factor.pivot_tolerance*maximum) { break; }
                             ++accepted;
                         }
+                        // Only a committed partial prefix can trigger the
+                        // one-iteration skip. A failed trial with no accepted
+                        // pivots already falls through to the regular search.
+                        skip_next_normalized_trial=accepted>0 && accepted<k;
                         k=accepted;
                         valid=k>0;
                     }
