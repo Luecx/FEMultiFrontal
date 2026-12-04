@@ -1,0 +1,240 @@
+#!/usr/bin/env python3
+"""Serial paired LDLT benchmark across least-loaded physical CPU cores (Linux)."""
+import argparse
+import csv
+import json
+import math
+import os
+from pathlib import Path
+import re
+import statistics as st
+import subprocess
+import tempfile
+import time
+
+p = argparse.ArgumentParser(description=__doc__)
+p.add_argument("--baseline", type=Path, required=True)
+p.add_argument("--candidate", type=Path, required=True)
+p.add_argument("--root", type=Path, required=True)
+p.add_argument("--summary", type=Path, required=True)
+p.add_argument("--out", type=Path, required=True)
+p.add_argument("--scratch", type=Path, default=Path("/tmp"))
+p.add_argument("--cores", type=int, default=32)
+p.add_argument("--sample-seconds", type=float, default=5.0)
+p.add_argument("--precheck-seconds", type=float, default=0.25)
+p.add_argument("--warmups", type=int, default=1)
+p.add_argument("--busy-limit", type=float, default=20.0)
+p.add_argument("--cpu-wall-gap", type=float, default=5.0)
+args = p.parse_args()
+if (args.cores < 1 or args.sample_seconds <= 0 or args.precheck_seconds <= 0
+        or args.warmups < 0 or not 0 <= args.busy_limit <= 100
+        or not 0 <= args.cpu_wall_gap <= 100):
+    p.error("Invalid sampling or repetition parameters")
+
+def cpu_ticks():
+    result = {}
+    with open("/proc/stat") as f:
+        for line in f:
+            fields = line.split()
+            if not fields or not re.fullmatch(r"cpu\d+", fields[0]):
+                continue
+            ticks = list(map(int, fields[1:9]))  # guest already included in user/nice
+            result[int(fields[0][3:])] = (sum(ticks), ticks[3]+ticks[4])
+    return result
+
+def load(seconds):
+    a = cpu_ticks()
+    time.sleep(seconds)
+    b = cpu_ticks()
+    result = {}
+    for cpu in a.keys() & b.keys():
+        total = b[cpu][0]-a[cpu][0]
+        idle = b[cpu][1]-a[cpu][1]
+        if total > 0:
+            result[cpu] = max(0.0, min(100.0, 100*(1-idle/total)))
+    return result
+
+def parse_cpulist(s):
+    result = set()
+    for part in s.strip().split(","):
+        a, sep, b = part.partition("-")
+        result.update(range(int(a), int(b)+1) if sep else [int(a)])
+    return tuple(sorted(result))
+
+allowed = os.sched_getaffinity(0)
+groups = {}
+for cpu in sorted(allowed):
+    path = Path(f"/sys/devices/system/cpu/cpu{cpu}/topology/thread_siblings_list")
+    if not path.is_file():
+        p.error(f"Cannot verify physical core topology: {path}")
+    siblings = parse_cpulist(path.read_text())
+    groups.setdefault(siblings, []).append(cpu)
+print(f"Sampling {len(allowed)} allowed logical CPUs / {len(groups)} physical cores "
+      f"for {args.sample_seconds:g} seconds", flush=True)
+if len(groups) < args.cores:
+    p.error(f"Only {len(groups)} distinct physical cores allowed; reduce --cores")
+initial = load(args.sample_seconds)
+selection = []
+for siblings, logical in groups.items():
+    # Ignore groups with incomplete accounting rather than assuming idle.
+    if not all(c in initial for c in siblings):
+        continue
+    cpu = min(logical, key=lambda c: (initial[c], c))
+    selection.append((max(initial[c] for c in siblings), initial[cpu], cpu, siblings))
+selection.sort()
+if len(selection) < args.cores:
+    p.error("Insufficient cores with complete CPU load samples")
+selection = selection[:args.cores]
+cpus = [c[2] for c in selection]
+siblings_by_cpu = {c[2]: c[3] for c in selection}
+args.out.mkdir(parents=True, exist_ok=False)
+with (args.out/"selected_cpus.csv").open("w", newline="") as f:
+    w = csv.writer(f)
+    w.writerow(["cpu", "siblings", "cpu_busy_pct", "max_sibling_busy_pct"])
+    for busy, own, cpu, siblings in selection:
+        w.writerow([cpu, ",".join(map(str,siblings)), own, busy])
+        print(f"CPU {cpu:3} siblings={str(siblings):16} own={own:5.1f}% core_max={busy:5.1f}%", flush=True)
+if selection[-1][0] > args.busy_limit:
+    print("WARNING: some selected cores already exceed the busy limit", flush=True)
+with args.summary.open() as f:
+    matrices = sorted({r["matrix"] for r in csv.DictReader(f)
+                       if r["solver"] == "femf_ldlt" and r["status"] == "PASS"})
+if not matrices:
+    p.error("No passing LDLT matrices in summary")
+env = {k:v for k,v in os.environ.items() if not k.startswith("FEMF_")}
+env.update(OMP_NUM_THREADS="1", MKL_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+           OMP_DYNAMIC="FALSE", MKL_DYNAMIC="FALSE")
+baseline, candidate = args.baseline.resolve(), args.candidate.resolve()
+keys = ("rank_estimate", "nullity_estimate", "inertia_positive", "inertia_negative", "inertia_zero")
+pair_fields = ["matrix","cpu","order","status","clean","error"]
+for v in ("a","b"):
+    pair_fields += [v+"_"+k for k in ("preload_pct","factor_cpu_s","numeric_cpu_s",
+                                       "factor_wall_s","numeric_wall_s","wall_gap_pct","max_residual")]
+pair_fields += list(keys)
+summary_fields = ["matrix","status","pairs","clean_pairs","a_factor_cpu_s","b_factor_cpu_s",
+                  "paired_speedup","paired_speedup_q25","paired_speedup_q75",
+                  "a_numeric_cpu_s","b_numeric_cpu_s","numeric_speedup",
+                  "a_factor_wall_s","b_factor_wall_s","wall_speedup",
+                  "clean_paired_speedup","clean_numeric_speedup","rank","nullity",
+                  "inertia_positive","inertia_negative","inertia_zero","max_residual"]
+def geo(values):
+    return math.exp(st.mean(math.log(v) for v in values))
+def quantile(values, q):
+    v = sorted(values)
+    i = (len(v)-1)*q
+    a = int(i)
+    return v[a] + (i-a)*(v[min(a+1,len(v)-1)]-v[a])
+def median_field(rows,k):
+    return st.median(r[k] for r in rows)
+
+def one_run(matrix, cpu, exe, log):
+    current = load(args.precheck_seconds)
+    siblings = siblings_by_cpu[cpu]
+    preload = max(current.get(c,100.0) for c in siblings)
+    cmd = ["taskset","-c",str(cpu),str(exe),str(matrix),
+           "--matrix-type","symmetric","--ordering","nd","--threads","1",
+           "--repeat",str(args.warmups+1)]
+    with log.open("w") as f:
+        subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
+    trials = [dict(re.findall(r"(\w+)=([^\s]+)",l))
+              for l in log.read_text().splitlines() if l.startswith("trial=")]
+    if len(trials) != args.warmups+1:
+        raise ValueError(f"Incomplete trials: {log}")
+    signatures = {tuple(int(t[k]) for k in keys) for t in trials}
+    residuals = [float(t["relative_residual"]) for t in trials]
+    if len(signatures)!=1 or not all(math.isfinite(r) and r<=1e-8 for r in residuals):
+        raise ValueError(f"Numerical verification failed: {log}")
+    t = trials[-1]
+    fc,nc,fw,nw = map(lambda k:float(t[k]),
+                      ("factor_cpu_s","numeric_cpu_s","factor_s","numeric_total_s"))
+    if not all(math.isfinite(x) and x>0 for x in (fc,nc,fw,nw)):
+        raise ValueError(f"Invalid timings: {log}")
+    gap = max(0.0,100*(1-fc/fw),100*(1-nc/nw))
+    return dict(preload_pct=preload,factor_cpu_s=fc,numeric_cpu_s=nc,
+                factor_wall_s=fw,numeric_wall_s=nw,wall_gap_pct=gap,
+                max_residual=max(residuals)),next(iter(signatures))
+
+with (args.out/"configuration.json").open("w") as f:
+    json.dump(vars(args)|{"selected_cpus":cpus,"matrices":matrices},f,default=str,indent=2)
+print(f"\n{len(matrices)} matrices x {len(cpus)} CPU pairs; "
+      f"{2*len(matrices)*len(cpus)} serial processes; {args.warmups} warmup(s) per process",flush=True)
+summaries=[]
+failed=False
+with (args.out/"pairs.csv").open("x",newline="") as pf, \
+     (args.out/"comparison.csv").open("x",newline="") as sf, \
+     tempfile.TemporaryDirectory(prefix="femf-serial-",dir=args.scratch) as tmp:
+    pw=csv.DictWriter(pf,fieldnames=pair_fields)
+    sw=csv.DictWriter(sf,fieldnames=summary_fields)
+    pw.writeheader();sw.writeheader();pf.flush();sf.flush()
+    matrix=Path(tmp)/"matrix.mtx"
+    for idx,name in enumerate(matrices):
+        print(f"\n========== {idx+1}/{len(matrices)} {name} ==========",flush=True)
+        logdir=args.out/name.replace("/","__")
+        logdir.mkdir()
+        with matrix.open("wb") as f:
+            subprocess.run(["zstd","-dc",str(args.root/(name+".mtx.zst"))],
+                           stdout=f,check=True)
+        rows=[]
+        reference=None
+        # Rotate CPU traversal per model, keeping AB/BA balanced.
+        shift=idx%len(cpus)
+        ordered=cpus[shift:]+cpus[:shift]
+        for j,cpu in enumerate(ordered):
+            order="AB" if (j+idx)%2==0 else "BA"
+            row=dict(matrix=name,cpu=cpu,order=order,status="ERROR",clean=0)
+            try:
+                signatures=[]
+                for v in order:
+                    result,sig=one_run(matrix,cpu,baseline if v=="A" else candidate,
+                                       logdir/f"cpu{cpu}_{v}.log")
+                    row.update({v.lower()+"_"+k:val for k,val in result.items()})
+                    signatures.append(sig)
+                if signatures[0]!=signatures[1] or (reference is not None and signatures[0]!=reference):
+                    raise ValueError(f"Rank/inertia mismatch: {signatures}, reference={reference}")
+                reference=signatures[0]
+                row.update(dict(zip(keys,reference)),status="PASS")
+                row["clean"]=int(all(row[v+"_preload_pct"]<=args.busy_limit and
+                                     row[v+"_wall_gap_pct"]<=args.cpu_wall_gap for v in ("a","b")))
+            except Exception as e:
+                row["error"]=str(e)
+                failed=True
+            pw.writerow(row);pf.flush()
+            rows.append(row)
+            print(f"{j+1:2}/{len(cpus)} CPU {cpu:3} {order} {row['status']} "
+                  f"A={row.get('a_factor_cpu_s',float('nan')):.6f}s "
+                  f"B={row.get('b_factor_cpu_s',float('nan')):.6f}s "
+                  f"clean={row['clean']} {row.get('error','')}",flush=True)
+        matrix.unlink()
+        ok=[r for r in rows if r["status"]=="PASS"]
+        clean=[r for r in ok if r["clean"]]
+        summary=dict(matrix=name,status="PASS" if len(ok)==len(cpus) else "ERROR",
+                     pairs=len(ok),clean_pairs=len(clean))
+        if ok:
+            ratios=[r["a_factor_cpu_s"]/r["b_factor_cpu_s"] for r in ok]
+            for k in ("a_factor_cpu_s","b_factor_cpu_s","a_numeric_cpu_s","b_numeric_cpu_s",
+                      "a_factor_wall_s","b_factor_wall_s"):
+                summary[k]=median_field(ok,k)
+            summary.update(paired_speedup=geo(ratios),
+                           paired_speedup_q25=quantile(ratios,.25),
+                           paired_speedup_q75=quantile(ratios,.75),
+                           numeric_speedup=geo([r["a_numeric_cpu_s"]/r["b_numeric_cpu_s"] for r in ok]),
+                           wall_speedup=geo([r["a_factor_wall_s"]/r["b_factor_wall_s"] for r in ok]),
+                           max_residual=max(r[v+"_max_residual"] for r in ok for v in ("a","b")))
+            summary.update(dict(zip(("rank","nullity","inertia_positive","inertia_negative","inertia_zero"),reference)))
+        if clean:
+            summary.update(clean_paired_speedup=geo([r["a_factor_cpu_s"]/r["b_factor_cpu_s"] for r in clean]),
+                           clean_numeric_speedup=geo([r["a_numeric_cpu_s"]/r["b_numeric_cpu_s"] for r in clean]))
+        sw.writerow(summary);sf.flush();summaries.append(summary)
+        print(f"SUMMARY {name} {summary['status']} pairs={len(ok)} clean={len(clean)} "
+              f"A={summary.get('a_factor_cpu_s',float('nan')):.6f}s "
+              f"B={summary.get('b_factor_cpu_s',float('nan')):.6f}s "
+              f"speedup={summary.get('paired_speedup',float('nan')):.5f} "
+              f"numeric={summary.get('numeric_speedup',float('nan')):.5f} "
+              f"clean_speedup={summary.get('clean_paired_speedup',float('nan')):.5f}",flush=True)
+passing=[r for r in summaries if r["status"]=="PASS"]
+if passing:
+    s=[r["paired_speedup"] for r in passing]
+    print(f"\nGeometric mean={geo(s):.5f} worst={min(s):.5f} wins={sum(v>1 for v in s)}/{len(s)}",flush=True)
+print(f"Results: {args.out/'comparison.csv'} and {args.out/'pairs.csv'}",flush=True)
+if failed:
+    raise SystemExit("Some pairs failed; see pairs.csv and individual logs")
