@@ -77,7 +77,7 @@ def main():
                         help="Compare original concatenation/sort versus sorted-union front construction")
     parser.add_argument("--ordering", choices=("nd", "natural"), default="nd")
     parser.add_argument("--cpu", type=int, help="Optional Linux taskset CPU; leave empty for multi-thread runs")
-    parser.add_argument("--pivot-tolerance", type=float, default=0.1)
+    parser.add_argument("--pivot-tolerance", type=float, default=0.01)
     parser.add_argument("--rank-tolerance", type=float, default=1e-12)
     args = parser.parse_args()
     if args.threads < 1 or args.rounds < 1 or args.warmups < 0:

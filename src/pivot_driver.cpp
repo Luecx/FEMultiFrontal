@@ -74,7 +74,7 @@ int run_pivot_driver(int argc, char** argv) {
     int repeat = 1;
     int threads = 1;
     double rank_tolerance = 1e-12;
-    double pivot_tolerance = 0.1;
+    double pivot_tolerance = default_pivot_tolerance;
     int ldlt_block_size = 64;
     int ldlt_supernode_size = 96;
     bool analyze_only = false;

@@ -3,6 +3,7 @@
 
 namespace mf {
 enum class Factorization { LLT, LDLT, LU };
+inline constexpr double default_pivot_tolerance = 0.01;
 
 struct FactorOptions {
     Factorization type=Factorization::LDLT;
@@ -10,7 +11,7 @@ struct FactorOptions {
     int block_size=0;     // automatic: LLT 128, LDLT 64
     int supernode_size=0; // automatic: LLT follows block size, LDLT 96
     double rank_tolerance=1e-12;
-    double pivot_tolerance=0.1;
+    double pivot_tolerance=default_pivot_tolerance;
 };
 
 struct FactorStatistics {

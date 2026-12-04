@@ -8,6 +8,7 @@
  */
 #pragma once
 
+#include "factor_options.h"
 #include "general_matrix.h"
 #include "symbolic.h"
 
@@ -76,7 +77,7 @@ struct PivotFactor {
     // Numerical policy in equilibrated coordinates
     Kind   kind            = Kind::Symmetric;
     double rank_tolerance  = 1e-12;
-    double pivot_tolerance = 0.1;
+    double pivot_tolerance = default_pivot_tolerance;
     int    threads         = 1;
     // Numerical LDLT panel width in [2,256].
     int    block_size      = 64; // Default numerical Schur-panel rank.
