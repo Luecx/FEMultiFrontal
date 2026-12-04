@@ -78,7 +78,7 @@ def main():
     parser.add_argument("--ordering", choices=("nd", "natural"), default="nd")
     parser.add_argument("--cpu", type=int, help="Optional Linux taskset CPU; leave empty for multi-thread runs")
     parser.add_argument("--pivot-tolerance", type=float, default=0.01)
-    parser.add_argument("--rank-tolerance", type=float, default=1e-12)
+    parser.add_argument("--rank-tolerance", type=float, default=1e-9)
     args = parser.parse_args()
     if args.threads < 1 or args.rounds < 1 or args.warmups < 0:
         parser.error("threads/rounds must be positive and warmups nonnegative")

@@ -73,7 +73,7 @@ int run_pivot_driver(int argc, char** argv) {
     std::string ordering = "nd";
     int repeat = 1;
     int threads = 1;
-    double rank_tolerance = 1e-12;
+    double rank_tolerance = default_rank_tolerance;
     double pivot_tolerance = default_pivot_tolerance;
     int ldlt_block_size = 64;
     int ldlt_supernode_size = 96;

@@ -76,7 +76,7 @@ struct PivotFactor {
 
     // Numerical policy in equilibrated coordinates
     Kind   kind            = Kind::Symmetric;
-    double rank_tolerance  = 1e-12;
+    double rank_tolerance  = default_rank_tolerance;
     double pivot_tolerance = default_pivot_tolerance;
     int    threads         = 1;
     // Numerical LDLT panel width in [2,256].
