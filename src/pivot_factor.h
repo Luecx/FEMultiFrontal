@@ -9,8 +9,10 @@
 #pragma once
 
 #include "factor_options.h"
+#include "memory.h"
 #include "general_matrix.h"
 #include "symbolic.h"
+#include "solve_plan.h"
 
 #include <array>
 #include <cstddef>
@@ -89,9 +91,10 @@ struct PivotFactor {
 
     // Blocked symmetric LDLT: contiguous metadata, row IDs, and multipliers.
     // The one/two values per row depend on PackedSymmetricPivot::size.
+    engine::SolvePlan solve_plan;
     std::vector<PackedSymmetricPivot> packed_blocks;
-    std::vector<int> packed_lower_rows;
-    std::vector<double> packed_lower_values;
+    memory::UninitializedIndices packed_lower_rows;
+    memory::UninitializedValues packed_lower_values;
     int rank                 = 0;
     int positive_directions  = 0;
     int negative_directions  = 0;

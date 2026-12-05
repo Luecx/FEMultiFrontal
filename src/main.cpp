@@ -246,6 +246,7 @@ int main(int argc, char** argv) {
                       << " schur_kernel=packed"
                       << " threads=" << factor.threads
                       << " threads_used=" << factor.threads_used
+                      << " solve_tasks=" << factor.solve_tasks()
                       << " value_alignment=" << (reinterpret_cast<std::uintptr_t>(factor.value.data()) % 64)
                       << " huge_page_hints_accepted=" << factor.huge_page_hints_accepted
                       << " process_anon_huge_kib=" << mf::memory::anonymous_huge_pages_kib()
