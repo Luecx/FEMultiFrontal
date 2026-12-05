@@ -24,8 +24,12 @@ mf::Matrix make_matrix(Case kind) {
     a.ptr.push_back(0);
     for (int c=0;c<a.n;++c) {
         if (c==root) {
-            a.row.push_back(c);
-            a.value.push_back(kind==Case::Singular ? double(root)/width : 4.0);
+            // Both saddle partners need weak diagonals: otherwise the
+            // separator can take a stable 1x1 pivot and avoid a 2x2 block.
+            if (kind!=Case::Delayed) {
+                a.row.push_back(c);
+                a.value.push_back(kind==Case::Singular ? double(root)/width : 4.0);
+            }
         } else {
             const bool delayed=kind==Case::Delayed && c==width-1;
             if (!delayed) {
