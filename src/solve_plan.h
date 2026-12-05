@@ -69,9 +69,9 @@ SolvePlan make_solve_plan(const Symbolic& symbolic,int threads,
             for (int c=symbolic.first_child[branch];c!=-1;c=symbolic.next_child[c]) {
                 ++children;
             }
-            if (children>=2 &&
-                frontier.size()-1+children<=static_cast<std::size_t>(workers) &&
-                work[branch]>best) {
+            // A high-degree separator may expose more branches than
+            // workers; the weighted bucketing below handles that case.
+            if (children>=2 && work[branch]>best) {
                 chosen=i; head=branch; best=work[branch];
             }
         }
