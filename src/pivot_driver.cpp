@@ -261,6 +261,7 @@ int run_pivot_driver(int argc, char** argv) {
         std::cout << "ldlt_block_size=" << ldlt_block_size
                   << " ldlt_supernode_size="
                   << (ldlt_supernode_size == 0 ? 96 : ldlt_supernode_size)
+                  << " solve_tasks=" << stats.solve_tasks
                   << " normalized_pivots=" << stats.normalized_panel_pivots
                   << " blocked_panels=" << stats.blocked_panels
                   << " supernodes=" << stats.fronts

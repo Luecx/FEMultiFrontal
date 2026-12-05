@@ -12,6 +12,7 @@
 #include "memory.h"
 #include "factor_options.h"
 #include "pivot_factor.h"
+#include "solve_plan.h"
 
 #include <array>
 
@@ -75,11 +76,14 @@ struct CholeskyFactor {
 
     // Solve in permuted coordinates using the stored lower factor and transpose.
     // Exact consecutive chains share forward row traversal in groups of eight.
-    // Large single-root plans merge task-private RHS contributions before the
-    // separator solve, avoiding overlapping forward scatters into shared state.
+    // Large plans reuse a weighted subtree cut and the common solve engine.
     std::vector<double> solve(const Symbolic& symbolic, const std::vector<double>& rhs) const;
 
+    std::size_t solve_tasks() const { return solve_plan_.subtrees.size(); }
+
 private:
+    engine::SolvePlan solve_plan_;
+
     // Instantiate the panel algorithm with or without phase clock reads
     template<bool Profile, bool Parallel>
     void factorize_impl(const Matrix& matrix, const Symbolic& symbolic);

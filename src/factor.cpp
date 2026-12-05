@@ -11,6 +11,7 @@
  * the raw dense kernels and multifrontal contribution-tree architecture.
  */
 #include "factor.h"
+#include "solve_engine.h"
 #include "dense.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
@@ -52,6 +53,7 @@ void CholeskyFactor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
 #endif
 
     // Reset previous diagnostics without introducing clocks in the normal path
+    solve_plan_={};
     phase_seconds.fill(0.0);
     threads_used           = 1;
     update_block_size_used = 0;
@@ -59,6 +61,14 @@ void CholeskyFactor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
 #ifdef _OPENMP
         if (threads > 1) {
             factorize_impl<false, true>(matrix, symbolic);
+            if (value.size()>=engine::min_parallel_solve_values) {
+                solve_plan_=engine::make_solve_plan(symbolic,threads,symbolic.postorder.size(),
+                    [&](std::size_t i) { return symbolic.postorder[i]; },
+                    [&](std::size_t i) {
+                        const int c=symbolic.postorder[i];
+                        return symbolic.ptr[c+1]-symbolic.ptr[c];
+                    });
+            }
             return;
         }
 #endif
@@ -468,96 +478,22 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
             value.data()+begin+1,value[begin],x[c],x.data());
     };
 
-#ifdef _OPENMP
-    // Split only large, connected plans. Small or highly branching forests
-    // retain the allocation-free serial traversal below.
-    if (threads > 1 && n >= 1024 && value.size() >= 100000 && symbolic.roots.size() == 1) {
-        const int workers = std::min({threads, n, omp_get_thread_limit()});
-        std::vector<int> frontier{symbolic.roots.front()};
-        std::vector<int> separator;
-        while (static_cast<int>(frontier.size()) < workers) {
-            // Expand the largest admissible branch, keeping at most one RHS
-            // buffer per worker. Unary ancestor chains join the separator.
-            int chosen = -1;
-            int head   = -1;
-            int weight = 0;
-            for (int i = 0; i < static_cast<int>(frontier.size()); ++i) {
-                int branch = frontier[i];
-                while (symbolic.first_child[branch] != -1 &&
-                       symbolic.next_child[symbolic.first_child[branch]] == -1) {
-                    branch = symbolic.first_child[branch];
-                }
-                int children = 0;
-                for (int c = symbolic.first_child[branch]; c != -1; c = symbolic.next_child[c]) { ++children; }
-                if (children >= 2 && static_cast<int>(frontier.size()) - 1 + children <= workers &&
-                    symbolic.subtree_size[branch] > weight) {
-                    chosen = i;
-                    head   = branch;
-                    weight = symbolic.subtree_size[branch];
-                }
-            }
-            if (chosen == -1) { break; }
-            for (int node = frontier[chosen]; node != head; node = symbolic.first_child[node]) {
-                separator.push_back(node);
-            }
-            separator.push_back(head);
-            frontier.erase(frontier.begin() + chosen);
-            for (int c = symbolic.first_child[head]; c != -1; c = symbolic.next_child[c]) { frontier.push_back(c); }
+    const auto rows=[&](std::size_t i,auto visit) {
+        visit(symbolic.postorder[i]);
+    };
+    const auto forward_range=[&](std::size_t begin,std::size_t end,double* work) {
+        for (auto i=begin;i<end;++i) {
+            const int node=symbolic.postorder[i];
+            if (panel_width.empty()) { forward(node,work); }
+            else { forward_group(node,work,nullptr); }
         }
-
-        if (frontier.size() > 1) {
-            // Allocate before entering OpenMP so allocation failures propagate
-            // normally; each worker initializes its own contribution buffer.
-            std::vector<memory::UninitializedValues> contributions(frontier.size());
-            for (auto& buffer : contributions) { buffer.resize(n); }
-            std::sort(separator.begin(), separator.end());
-            const int tasks = static_cast<int>(frontier.size());
-#pragma omp parallel for num_threads(workers) schedule(static)
-            for (int task = 0; task < tasks; ++task) {
-                auto& work = contributions[task];
-                std::fill(work.begin(), work.end(), 0.0);
-                const int root  = frontier[task];
-                const int first = symbolic.subtree_begin[root];
-                const int last  = first + symbolic.subtree_size[root];
-                for (int index = first; index < last; ++index) {
-                    const int node = symbolic.postorder[index];
-                    if (panel_width.empty()) {
-                        work[node] += rhs[node];
-                        forward(node, work.data());
-                        x[node] = work[node];
-                    } else {
-                        const int width = panel_width[node];
-                        if (width == 0) { continue; }
-                        forward_group(node, work.data(), rhs.data());
-                        for (int c = node - width + 1; c <= node; ++c) { x[c] = work[c]; }
-                    }
-                }
-            }
-
-            // Merge only ancestor contributions, in a fixed order, then solve
-            // the remaining separator after all child subtrees are complete.
-            for (int node : separator) {
-                for (int task = 0; task < tasks; ++task) { x[node] += contributions[task][node]; }
-            }
-            for (int node : separator) {
-                if (panel_width.empty()) { forward(node, x.data()); }
-                else { forward_group(node, x.data(), nullptr); }
-            }
-
-            // Transpose substitution reverses dependencies: ancestors first,
-            // then subtrees whose unknowns and written solution entries differ.
-            for (auto it = separator.rbegin(); it != separator.rend(); ++it) { backward(*it); }
-#pragma omp parallel for num_threads(workers) schedule(static)
-            for (int task = 0; task < tasks; ++task) {
-                const int root  = frontier[task];
-                const int first = symbolic.subtree_begin[root];
-                const int last  = first + symbolic.subtree_size[root];
-                for (int index = last - 1; index >= first; --index) { backward(symbolic.postorder[index]); }
-            }
-            return x;
-        }
+    };
+    const auto backward_range=[&](std::size_t begin,std::size_t end) {
+        for (auto i=end;i>begin;) { backward(symbolic.postorder[--i]); }
+    };
+    if (engine::execute_solve(solve_plan_,threads,x,rows,forward_range,backward_range)) {
+        return x;
     }
-#endif
 
     // Apply groups in pivot order; small or sparse plans retain scalar traversal
     for (int c = 0; c < n; ++c) {
@@ -630,6 +566,7 @@ FactorStatistics Factor::statistics() const {
         s.maximum_front=plan_->max_front;
         s.fronts=assembled_fronts;
         s.minimum_pivot=minimum_pivot;
+        s.solve_tasks=solve_tasks();
     } else {
         s.rank=pivot_.rank;
         s.positive_directions=pivot_.positive_directions;
@@ -644,6 +581,7 @@ FactorStatistics Factor::statistics() const {
         s.relaxed_groups=pivot_.relaxed_groups;
         s.fast_path_pivots=pivot_.fast_path_pivots;
         s.fallback_searches=pivot_.fallback_searches;
+        s.solve_tasks=pivot_.solve_plan.subtrees.size();
     }
     return s;
 }

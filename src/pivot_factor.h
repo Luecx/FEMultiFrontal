@@ -12,6 +12,7 @@
 #include "memory.h"
 #include "general_matrix.h"
 #include "symbolic.h"
+#include "solve_plan.h"
 
 #include <array>
 #include <cstddef>
@@ -90,6 +91,7 @@ struct PivotFactor {
 
     // Blocked symmetric LDLT: contiguous metadata, row IDs, and multipliers.
     // The one/two values per row depend on PackedSymmetricPivot::size.
+    engine::SolvePlan solve_plan;
     std::vector<PackedSymmetricPivot> packed_blocks;
     memory::UninitializedIndices packed_lower_rows;
     memory::UninitializedValues packed_lower_values;

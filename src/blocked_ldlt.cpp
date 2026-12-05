@@ -267,6 +267,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     }
     factor.matrix = &input;
     factor.blocks.clear();
+    factor.solve_plan={};
     factor.packed_blocks.clear();
     factor.packed_lower_rows.clear();
     factor.packed_lower_values.clear();
@@ -1384,6 +1385,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         value_total += record.lower_values.size();
     }
     factor.packed_blocks.reserve(block_total);
+    const bool prepare_solve=!serial && value_total>=engine::min_parallel_solve_values;
+    std::vector<int> pivot_owners;
+    if (prepare_solve) { pivot_owners.reserve(block_total); }
     std::vector<std::size_t> row_offsets, value_offsets;
     if (!serial) {
         row_offsets.resize(n);
@@ -1465,6 +1469,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     factor.minimum_pivot,std::abs(large)*scale,std::abs(small)*scale});
             }
             factor.packed_blocks.push_back(block);
+            if (prepare_solve) { pivot_owners.push_back(owner); }
         }
     }
     if (factor.rank == 0) { factor.minimum_pivot = 0.0; }
@@ -1515,6 +1520,58 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             sum_count(segmented_extend_add_sources),
             sum_count(segmented_extend_add_rows),sum_count(normalized_attempts),
             sum_count(normalized_accepted),sum_count(normalized_pivots),sum(normalized_schur_flops));
+    }
+    if (prepare_solve) {
+        auto plan=engine::make_solve_plan(symbolic,factor.threads,factor.packed_blocks.size(),
+            [&](std::size_t i) { return pivot_owners[i]; },
+            [&](std::size_t i) {
+                const auto& block=factor.packed_blocks[i];
+                return block.lower_count*block.size;
+            });
+        if (plan.parallel()) {
+            // Validate actual factor dependencies rather than assuming that
+            // symbolic variable IDs survived dynamic pivoting unchanged.
+            // A deflated variable has no pivot and is zero in backward solve.
+            const auto& blocks=factor.packed_blocks;
+            std::vector<std::size_t> pivot_of(n,blocks.size());
+            bool valid=true;
+            for (std::size_t i=0;i<blocks.size();++i) {
+                for (int j=0;j<blocks[i].size;++j) {
+                    const int row=blocks[i].rows[j];
+                    if (row<0 || row>=n || pivot_of[row]!=blocks.size()) {
+                        valid=false; break;
+                    }
+                    pivot_of[row]=i;
+                }
+                if (!valid) { break; }
+            }
+            for (std::size_t i=blocks.size();valid && i>0;) {
+                const auto bi=--i;
+                const auto& block=blocks[bi];
+                const int group=plan.unit_group[bi];
+                auto count=block.lower_count;
+                // Adjacent normalized panels share row suffixes. The next
+                // block already validated that suffix in reverse traversal.
+                if (count>0 && bi+1<blocks.size() &&
+                    plan.unit_group[bi+1]==group &&
+                    blocks[bi+1].lower_begin==block.lower_begin+1 &&
+                    blocks[bi+1].lower_count==count-1) {
+                    count=1;
+                }
+                for (std::size_t p=0;p<count;++p) {
+                    const int row=factor.packed_lower_rows[block.lower_begin+p];
+                    if (row<0 || row>=n) { valid=false; break; }
+                    const auto target=pivot_of[row];
+                    if (target==blocks.size()) { continue; }
+                    const int target_group=plan.unit_group[target];
+                    if (target<=bi || (target_group!=-1 && target_group!=group)) {
+                        valid=false; break;
+                    }
+                }
+            }
+            // Conservative fallback if an unexpected dependency crosses a cut.
+            if (valid) { factor.solve_plan=std::move(plan); }
+        }
     }
     factor.ready = true;
 }
