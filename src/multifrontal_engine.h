@@ -2,6 +2,7 @@
 
 #include "symbolic.h"
 #include "memory.h"
+#include "math/packed_lower.h"
 #include <cstddef>
 #include <algorithm>
 #include <atomic>
@@ -21,23 +22,19 @@ struct PackedContribution {
     int origin=0;
     int stride=0;
 
-    static std::size_t offset(int origin,int row,int col=0) {
-        const auto r=static_cast<std::size_t>(origin+row);
-        return r*(r+1)/2+origin+col;
-    }
     void reset(int width) {
         origin=0;
         stride=width;
-        const auto n=static_cast<std::size_t>(width);
-        values.assign(n*(n+1)/2,0.0);
+        values.assign(packed_size(width),0.0);
     }
     void release() {
         memory::Values().swap(values);
         origin=0;
         stride=0;
     }
-    double* row(int r) { return values.data()+offset(origin,r); }
-    const double* row(int r) const { return values.data()+offset(origin,r); }
+    // Live lower triangle behind the already eliminated rows and columns
+    PackedLower<double> lower() { return {values.data(),origin}; }
+    PackedLower<const double> lower() const { return {values.data(),origin}; }
 };
 
 struct FrontGroups {

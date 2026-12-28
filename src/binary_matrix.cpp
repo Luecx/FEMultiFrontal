@@ -1,6 +1,7 @@
 /** Versioned little-endian CSC file I/O. No numeric or symbolic solver state. */
 #include "matrix.h"
 #include "general_matrix.h"
+#include "math/packed_lower.h"
 
 #include <array>
 #include <bit>
@@ -71,7 +72,7 @@ Header read_header(std::ifstream& f) {
         throw std::runtime_error("Invalid FEMF binary magic, version or storage kind");
     }
     const auto expected=byte_count(h.n,h.nnz);
-    if (h.kind==lower && h.nnz>h.n*(h.n+1)/2) {
+    if (h.kind==lower && h.nnz>packed_size(h.n)) {
         throw std::runtime_error("Invalid FEMF lower-triangle entry count");
     }
     f.seekg(0,std::ios::end);

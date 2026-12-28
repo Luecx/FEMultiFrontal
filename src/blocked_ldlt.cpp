@@ -12,7 +12,10 @@
 #include "pivot_factor.h"
 #include "memory.h"
 #include "dense.h"
-#include "normalized_diagonal.h"
+#include "math/finite.h"
+#include "math/packed_lower.h"
+#include "math/pivot_block.h"
+#include "math/pivot_root.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
 #include "ldlt_indexed_schur.h"
@@ -90,10 +93,10 @@ struct PivotPanel {
 void rank_k_update(int origin, int dim, const std::vector<int>& active,
                    const PivotPanel& panel, double* values) {
     if (panel.rank == 0) { return; }
+    const PackedLower lower{values, origin};
     for (std::size_t i = 0; i < active.size(); ++i) {
         const int r = active[i];
-        const std::size_t physical = static_cast<std::size_t>(origin + r);
-        double* const target = values + physical * (physical + 1) / 2 + origin;
+        double* const target = lower.row(r);
         auto update_scalar = [&](std::size_t index) {
             const int c = active[index];
             double v = target[c];
@@ -101,15 +104,13 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                 const std::size_t base = static_cast<std::size_t>(p) * dim;
                 v -= panel.left[base + r] * panel.right[base + c];
             }
-            if (!std::isfinite(v)) {
+            if (!all_finite(v)) {
                 throw std::runtime_error("Nonfinite blocked LDLT Schur update");
             }
             target[c] = v;
         };
         std::size_t j = 0;
 #if defined(__AVX2__) && defined(__FMA__)
-        const __m256d sign = _mm256_set1_pd(-0.0);
-        const __m256d limit = _mm256_set1_pd(std::numeric_limits<double>::max());
         for (; j + 4 <= i + 1; ) {
             const int c = active[j];
             // Use eight AVX2 accumulators for a contiguous 32-column run.
@@ -136,22 +137,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                     result6 = _mm256_sub_pd(result6, _mm256_mul_pd(l, _mm256_loadu_pd(u + 24)));
                     result7 = _mm256_sub_pd(result7, _mm256_mul_pd(l, _mm256_loadu_pd(u + 28)));
                 }
-                const __m256d finite0 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result0), limit, _CMP_LE_OQ);
-                const __m256d finite1 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result1), limit, _CMP_LE_OQ);
-                const __m256d finite2 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result2), limit, _CMP_LE_OQ);
-                const __m256d finite3 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result3), limit, _CMP_LE_OQ);
-                const __m256d finite4 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result4), limit, _CMP_LE_OQ);
-                const __m256d finite5 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result5), limit, _CMP_LE_OQ);
-                const __m256d finite6 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result6), limit, _CMP_LE_OQ);
-                const __m256d finite7 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result7), limit, _CMP_LE_OQ);
-                if (_mm256_movemask_pd(finite0) != 15 ||
-                    _mm256_movemask_pd(finite1) != 15 ||
-                    _mm256_movemask_pd(finite2) != 15 ||
-                    _mm256_movemask_pd(finite3) != 15 ||
-                    _mm256_movemask_pd(finite4) != 15 ||
-                    _mm256_movemask_pd(finite5) != 15 ||
-                    _mm256_movemask_pd(finite6) != 15 ||
-                    _mm256_movemask_pd(finite7) != 15) {
+                if (!all_finite(result0, result1, result2, result3, result4, result5, result6, result7)) {
                     throw std::runtime_error("Nonfinite blocked LDLT Schur update");
                 }
                 _mm256_storeu_pd(target + c, result0);
@@ -182,12 +168,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                     result2 = _mm256_sub_pd(result2, _mm256_mul_pd(l, _mm256_loadu_pd(u + 8)));
                     result3 = _mm256_sub_pd(result3, _mm256_mul_pd(l, _mm256_loadu_pd(u + 12)));
                 }
-                const __m256d finite0 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result0), limit, _CMP_LE_OQ);
-                const __m256d finite1 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result1), limit, _CMP_LE_OQ);
-                const __m256d finite2 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result2), limit, _CMP_LE_OQ);
-                const __m256d finite3 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result3), limit, _CMP_LE_OQ);
-                if (_mm256_movemask_pd(finite0) != 15 || _mm256_movemask_pd(finite1) != 15 ||
-                    _mm256_movemask_pd(finite2) != 15 || _mm256_movemask_pd(finite3) != 15) {
+                if (!all_finite(result0, result1, result2, result3)) {
                     throw std::runtime_error("Nonfinite blocked LDLT Schur update");
                 }
                 _mm256_storeu_pd(target + c, result0);
@@ -209,9 +190,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                     result0 = _mm256_sub_pd(result0, _mm256_mul_pd(l, _mm256_loadu_pd(u)));
                     result1 = _mm256_sub_pd(result1, _mm256_mul_pd(l, _mm256_loadu_pd(u + 4)));
                 }
-                const __m256d finite0 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result0), limit, _CMP_LE_OQ);
-                const __m256d finite1 = _mm256_cmp_pd(_mm256_andnot_pd(sign, result1), limit, _CMP_LE_OQ);
-                if (_mm256_movemask_pd(finite0) != 15 || _mm256_movemask_pd(finite1) != 15) {
+                if (!all_finite(result0, result1)) {
                     throw std::runtime_error("Nonfinite blocked LDLT Schur update");
                 }
                 _mm256_storeu_pd(target + c, result0);
@@ -230,8 +209,7 @@ void rank_k_update(int origin, int dim, const std::vector<int>& active,
                 const __m256d u = _mm256_loadu_pd(panel.right.data() + base + c);
                 result = _mm256_sub_pd(result, _mm256_mul_pd(l, u));
             }
-            const __m256d finite = _mm256_cmp_pd(_mm256_andnot_pd(sign, result), limit, _CMP_LE_OQ);
-            if (_mm256_movemask_pd(finite) != 15) {
+            if (!all_finite(result)) {
                 throw std::runtime_error("Nonfinite blocked LDLT Schur update");
             }
             _mm256_storeu_pd(target + c, result);
@@ -488,8 +466,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         const int width = static_cast<int>(front.rows.size());
         widths[owner] = width;
         double* const values = front.values.data();
+        const PackedLower lower = front.lower();
         auto at = [&](int r, int c) -> double& {
-            return values[engine::PackedContribution::offset(front.origin,std::max(r,c),std::min(r,c))];
+            return lower(std::max(r,c),std::min(r,c));
         };
 
         // A worker's map is live only while assembling its current front;
@@ -550,13 +529,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 ++segmented_extend_add_sources[owner];
                 segmented_extend_add_rows[owner] += child_map.size();
             }
-            for (std::size_t r = 0; r < child_map.size(); ++r) {
-                const std::size_t sr = static_cast<std::size_t>(source.origin) + r;
-                const double* const from = source.values.data() +
-                    sr * (sr + 1) / 2 + source.origin;
-                const std::size_t tr = static_cast<std::size_t>(front.origin + child_map[r]);
-                double* const to = values + tr * (tr + 1) / 2 + front.origin;
-                dense::extend_add_row(to,from,static_cast<int>(r),child_map.data(),segments);
+            const PackedLower child_lower = std::as_const(source).lower();
+            for (int r = 0; r < static_cast<int>(child_map.size()); ++r) {
+                dense::extend_add_row(lower.row(child_map[r]),child_lower.row(r),r,child_map.data(),segments);
             }
             source = BlockFront{};
         }
@@ -596,7 +571,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 const auto base=static_cast<std::size_t>(p)*width;
                 result-=panel.left[base+r]*panel.right[base+c];
             }
-            if (!std::isfinite(result)) {
+            if (!all_finite(result)) {
                 throw std::runtime_error("Nonfinite blocked LDLT candidate");
             }
             return result;
@@ -703,7 +678,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     }
 #endif
                     for (int c:active) {
-                        if (!std::isfinite(row[c])) {
+                        if (!all_finite(row[c])) {
                             throw std::runtime_error("Nonfinite blocked LDLT candidate");
                         }
                     }
@@ -721,7 +696,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 const auto base=static_cast<std::size_t>(p)*width;
                 for (int r:active) {
                     diagonal[r]-=panel.left[base+r]*panel.right[base+r];
-                    if (!std::isfinite(diagonal[r])) {
+                    if (!all_finite(diagonal[r])) {
                         throw std::runtime_error("Nonfinite LDLT cached diagonal");
                     }
                 }
@@ -735,9 +710,6 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
 #if defined(__AVX2__) && defined(__FMA__)
                     {
                         const __m256d alpha=_mm256_set1_pd(multiplier);
-                        const __m256d sign=_mm256_set1_pd(-0.0);
-                        const __m256d limit=_mm256_set1_pd(
-                            std::numeric_limits<double>::max());
                         for (;j+4<=active.size();) {
                             const int c=active[j];
                             if (active[j+3]==c+3) {
@@ -748,9 +720,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                 const __m256d prior=_mm256_loadu_pd(row+c);
                                 const __m256d delta=_mm256_loadu_pd(right+c);
                                 const __m256d next=_mm256_fnmadd_pd(alpha,delta,prior);
-                                const __m256d finite=_mm256_cmp_pd(
-                                    _mm256_andnot_pd(sign,next),limit,_CMP_LE_OQ);
-                                if (_mm256_movemask_pd(finite)!=15) {
+                                if (!all_finite(next)) {
                                     throw std::runtime_error(
                                         "Nonfinite LDLT cached candidate row");
                                 }
@@ -759,7 +729,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                 j+=4;
                             } else {
                                 row[c]-=multiplier*right[c];
-                                if (!std::isfinite(row[c])) {
+                                if (!all_finite(row[c])) {
                                     throw std::runtime_error(
                                         "Nonfinite LDLT cached candidate row");
                                 }
@@ -771,7 +741,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     for (;j<active.size();++j) {
                         const int c=active[j];
                         row[c]-=multiplier*right[c];
-                        if (!std::isfinite(row[c])) {
+                        if (!all_finite(row[c])) {
                             throw std::runtime_error("Nonfinite LDLT cached candidate row");
                         }
                     }
@@ -809,7 +779,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             int block_rank=0;
             if (shared_schur) {
                 while (block_rank<panel.rank && first_block>0) {
-                    block_rank+=owner_records.blocks[--first_block].size;
+                    block_rank+=owner_records.blocks[--first_block].d.size;
                 }
                 shared_schur=block_rank==panel.rank;
             }
@@ -822,28 +792,29 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 int p=0;
                 for (std::size_t i=first_block;i<owner_records.blocks.size();++i) {
                     const auto& block=owner_records.blocks[i];
-                    dense::NormalizedDiagonal d;
-                    if (!dense::normalized_diagonal(block.size,block.diagonal,d)) {
+                    const auto root=pivot_root(block.d);
+                    if (!root) {
                         shared_schur=false;
                         break;
                     }
                     const double* l0=panel.left.data()+static_cast<std::size_t>(p)*width+first;
                     double* w0=scaled_panel.data()+static_cast<std::size_t>(p)*count;
                     shared_columns[p]=w0;
-                    shared_signs[p]=d.signs[0];
-                    if (block.size==1) {
-                        for (int r=0;r<count;++r) { w0[r]=l0[r]*d.b[0]; }
+                    shared_signs[p]=root->signs[0];
+                    if (block.d.size==1) {
+                        for (int r=0;r<count;++r) { w0[r]=l0[r]*root->b[0]; }
                     } else {
                         const double* l1=l0+width;
                         double* w1=w0+count;
                         shared_columns[p+1]=w1;
-                        shared_signs[p+1]=d.signs[1];
+                        shared_signs[p+1]=root->signs[1];
                         for (int r=0;r<count;++r) {
-                            w0[r]=l0[r]*d.b[0]+l1[r]*d.b[2];
-                            w1[r]=l0[r]*d.b[1]+l1[r]*d.b[3];
+                            const auto [x,y]=root->times_b(l0[r],l1[r]);
+                            w0[r]=x;
+                            w1[r]=y;
                         }
                     }
-                    p+=block.size;
+                    p+=block.d.size;
                 }
             }
             if (shared_schur) {
@@ -874,7 +845,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     const bool need_cache = !active.empty() && front.rows[active.front()] <= owner;
                     for (int r : active) {
                         const double d = at(r,r);
-                        if (!std::isfinite(d)) {
+                        if (!all_finite(d)) {
                             throw std::runtime_error("Nonfinite LDLT flushed batch diagonal");
                         }
                         if (need_cache) { diagonal[r] = d; }
@@ -957,9 +928,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         std::size_t shared_begin=0;
                         for (int j=0; j<k; ++j) {
                             PackedSymmetricPivot block;
-                            block.size=1;
                             block.rows[0]=front.rows[active[j]];
-                            block.diagonal[0]=trial_d[j];
+                            block.d=PivotBlock::scalar(trial_d[j]);
                             block.normalized=true;
                             block.lower_begin=recorded_rows.size();
                             block.value_begin=recorded_values.size();
@@ -1136,26 +1106,14 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     }
                 }
                 if (a != -1 && strongest > factor.rank_tolerance) {
-                    const double scale = std::max({
-                        std::abs(current(a,a)), strongest, std::abs(current(b,b))});
-                    const double d0 = current(a,a) / scale;
-                    const double d1 = current(b,b) / scale;
-                    const double off = current(a,b) / scale;
-                    const double det = d0*d1 - off*off;
-                    const double radius = std::hypot(0.5*(d0-d1),off);
-                    const double center = 0.5*(d0+d1);
-                    const double large = center >= 0.0 ? center+radius : center-radius;
-                    const double small = large != 0.0 ? det/large : 0.0;
+                    const auto candidate = PivotBlock::symmetric(current(a,a),current(b,b),current(a,b));
+                    const PivotInverse inverse = candidate.inverse();
                     double growth = 0.0;
-                    if (std::min(std::abs(large), std::abs(small)) * scale >
-                        factor.rank_tolerance) {
+                    if (candidate.eigenvalues().min_abs() > factor.rank_tolerance) {
                         for (int r : active) {
                             if (r == a || r == b) { continue; }
-                            const double x = current(r,a) / scale;
-                            const double y = current(r,b) / scale;
-                            growth = std::max({
-                                growth, std::abs((x*d1-y*off)/det),
-                                std::abs((y*d0-x*off)/det)});
+                            const auto [x,y] = inverse.solve(current(r,a),current(r,b));
+                            growth = std::max({growth,std::abs(x),std::abs(y)});
                         }
                         if (growth <= 1.0/factor.pivot_tolerance) {
                             count = 2;
@@ -1174,24 +1132,15 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // appending the L/R panel and writing per-pivot multiplier records.
             const auto panel_build_started = profile ? Clock::now() : Clock::time_point{};
             PackedSymmetricPivot block;
-            block.size = count;
+            block.d = count == 1 ? PivotBlock::scalar(current(pivots[0],pivots[0])) :
+                PivotBlock::symmetric(current(pivots[0],pivots[0]),current(pivots[1],pivots[1]),
+                                      current(pivots[0],pivots[1]));
             block.lower_begin = recorded_rows.size();
             block.value_begin = recorded_values.size();
-            for (int p = 0; p < count; ++p) {
-                block.rows[p] = front.rows[pivots[p]];
-                for (int q = 0; q < count; ++q) {
-                    block.diagonal[2*p+q] = current(pivots[p],pivots[q]);
-                }
-            }
-            dense::NormalizedDiagonal storage_block;
-            block.normalized=dense::normalized_diagonal(count,block.diagonal,storage_block);
-            const double scale = count == 1 ? std::abs(block.diagonal[0]) :
-                std::max({std::abs(block.diagonal[0]),
-                          std::abs(block.diagonal[1]), std::abs(block.diagonal[3])});
-            const double a = block.diagonal[0] / scale;
-            const double b = block.diagonal[1] / scale;
-            const double d = block.diagonal[3] / scale;
-            const double det = count == 1 ? a : a*d-b*b;
+            for (int p = 0; p < count; ++p) { block.rows[p] = front.rows[pivots[p]]; }
+            const auto root = pivot_root(block.d);
+            const PivotInverse inverse = block.d.inverse();
+            block.normalized = root.has_value();
 
             // Make room for the new scalar columns. current() still sees only
             // previously accepted pivots until panel.rank is incremented.
@@ -1209,26 +1158,19 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 // Symmetric pivot-to-row couplings were already evaluated
                 // above for the panel's right factor. Reuse them instead of
                 // recomputing current() and its rank-dependent dot product.
-                const double x = panel.right[base_rank * static_cast<std::size_t>(width) + r] / scale;
+                const double x = panel.right[base_rank * static_cast<std::size_t>(width) + r];
                 const double y = count == 2
-                    ? panel.right[(base_rank + 1) * static_cast<std::size_t>(width) + r] / scale
+                    ? panel.right[(base_rank + 1) * static_cast<std::size_t>(width) + r]
                     : 0.0;
-                const std::array<double,2> lower = count == 1 ?
-                    std::array<double,2>{x/det, 0.0} :
-                    std::array<double,2>{(x*d-y*b)/det, (y*a-x*b)/det};
-                if (lower[0] != 0.0 || lower[1] != 0.0) {
+                const auto [l0,l1] = inverse.solve(x,y);
+                if (l0 != 0.0 || l1 != 0.0) {
                     const auto base = static_cast<std::size_t>(base_rank) * width;
-                    panel.left[base+r] = lower[0];
-                    if (count == 2) { panel.left[base+width+r] = lower[1]; }
+                    panel.left[base+r] = l0;
+                    if (count == 2) { panel.left[base+width+r] = l1; }
                     recorded_rows.push_back(front.rows[r]);
-                    if (block.normalized) {
-                        const auto& b=storage_block.b;
-                        recorded_values.push_back(lower[0]*b[0]+lower[1]*b[2]);
-                        if (count==2) { recorded_values.push_back(lower[0]*b[1]+lower[1]*b[3]); }
-                    } else {
-                        recorded_values.push_back(lower[0]);
-                        if (count==2) { recorded_values.push_back(lower[1]); }
-                    }
+                    const auto stored = root ? root->times_b(l0,l1) : std::array<double,2>{l0,l1};
+                    recorded_values.push_back(stored[0]);
+                    if (count==2) { recorded_values.push_back(stored[1]); }
                 }
             }
             panel.rank += count;
@@ -1309,7 +1251,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             } else {
                 const auto copy_started = profile ? Clock::now() : Clock::time_point{};
                 output.stride = static_cast<int>(active.size());
-                output.values.reserve(active.size() * (active.size()+1) / 2);
+                output.values.reserve(packed_size(active.size()));
                 if (!active.empty()) {
                     // Active indices are sorted. For each output row, the
                     // source lies entirely below the physical diagonal.
@@ -1329,10 +1271,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         run_ends.push_back(active.size());
                     }
                     for (std::size_t r=0; r<active.size(); ++r) {
-                        const std::size_t physical = static_cast<std::size_t>(
-                            front.origin+active[r]);
-                        const double* row = values +
-                            physical*(physical+1)/2 + front.origin;
+                        const double* row = lower.row(active[r]);
                         if (contiguous) {
                             output.values.insert(
                                 output.values.end(), row+first_active,
@@ -1356,7 +1295,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 if (profile) {
                     contribution_copy_s[owner] += std::chrono::duration<double>(
                         Clock::now()-copy_started).count();
-                    contribution_copy_entries[owner] += active.size()*(active.size()+1)/2;
+                    contribution_copy_entries[owner] += packed_size(active.size());
                 }
             }
         }
@@ -1443,30 +1382,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         for (auto block : record.blocks) {
             block.lower_begin += row_offset;
             block.value_begin += value_offset;
-            factor.rank += block.size;
-            if (block.size == 1) {
-                factor.minimum_pivot = std::min(
-                    factor.minimum_pivot,std::abs(block.diagonal[0]));
-                if (block.diagonal[0] > 0.0) { ++factor.positive_directions; }
-                else { ++factor.negative_directions; }
-            } else {
+            factor.rank += block.d.size;
+            const PivotEigenvalues eigen = block.d.eigenvalues();
+            factor.minimum_pivot = std::min(factor.minimum_pivot,eigen.min_abs());
+            ++(eigen.large > 0.0 ? factor.positive_directions : factor.negative_directions);
+            if (block.d.size == 2) {
                 ++factor.two_by_two_pivots;
-                const double scale = std::max({
-                    std::abs(block.diagonal[0]),std::abs(block.diagonal[1]),
-                    std::abs(block.diagonal[3])});
-                const double a = block.diagonal[0]/scale;
-                const double b = block.diagonal[1]/scale;
-                const double d = block.diagonal[3]/scale;
-                const double center = 0.5*(a+d);
-                const double radius = std::hypot(0.5*(a-d),b);
-                const double large = center >= 0.0 ? center+radius : center-radius;
-                const double small = (a*d-b*b)/large;
-                if (large > 0.0) { ++factor.positive_directions; }
-                else { ++factor.negative_directions; }
-                if (small > 0.0) { ++factor.positive_directions; }
-                else { ++factor.negative_directions; }
-                factor.minimum_pivot = std::min({
-                    factor.minimum_pivot,std::abs(large)*scale,std::abs(small)*scale});
+                ++(eigen.small > 0.0 ? factor.positive_directions : factor.negative_directions);
             }
             factor.packed_blocks.push_back(block);
             if (prepare_solve) { pivot_owners.push_back(owner); }
@@ -1526,7 +1448,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             [&](std::size_t i) { return pivot_owners[i]; },
             [&](std::size_t i) {
                 const auto& block=factor.packed_blocks[i];
-                return block.lower_count*block.size;
+                return block.lower_count*block.d.size;
             });
         if (plan.parallel()) {
             // Validate actual factor dependencies rather than assuming that
@@ -1536,7 +1458,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             std::vector<std::size_t> pivot_of(n,blocks.size());
             bool valid=true;
             for (std::size_t i=0;i<blocks.size();++i) {
-                for (int j=0;j<blocks[i].size;++j) {
+                for (int j=0;j<blocks[i].d.size;++j) {
                     const int row=blocks[i].rows[j];
                     if (row<0 || row>=n || pivot_of[row]!=blocks.size()) {
                         valid=false; break;

@@ -10,13 +10,14 @@
  */
 #include "ldlt_indexed_schur.h"
 #include "ldlt_schur.h"
+#include "math/finite.h"
+#include "math/packed_lower.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 #include <vector>
 #if defined(__AVX2__) && defined(__FMA__)
@@ -79,16 +80,12 @@ void rank_k_ldlt_indexed_packed(
     }
 
     std::atomic<bool> nonfinite{false};
-    const __m256d sign = _mm256_set1_pd(-0.0);
-    const __m256d maxval = _mm256_set1_pd(std::numeric_limits<double>::max());
+    const PackedLower lower{packed,origin};
     auto update_rows = [&](int tile) {
         const int first=tile*MR;
         const int nr=std::min(MR,count-first);
         double* target[MR]={};
-        for (int i=0; i<nr; ++i) {
-            const std::size_t physical=static_cast<std::size_t>(origin+active[first+i]);
-            target[i]=packed+physical*(physical+1)/2+origin;
-        }
+        for (int i=0; i<nr; ++i) { target[i]=lower.row(active[first+i]); }
         const double* a_panel=a_data+static_cast<std::size_t>(tile)*rank*MR;
         int j=0;
 
@@ -123,13 +120,13 @@ void rank_k_ldlt_indexed_packed(
                         c1[i]=_mm256_fnmadd_pd(scale,u1,c1[i]);
                     }
                 }
+                // One check in front of all stores: a check between them makes
+                // GCC 11 and 13 spill the accumulators in every rank step.
+                if (!all_finite(c0[0],c1[0],c0[1],c1[1],c0[2],c1[2],c0[3],c1[3])) {
+                    nonfinite.store(true,std::memory_order_relaxed);
+                    return;
+                }
                 for (int i=0;i<MR;++i) {
-                    const __m256d q0=_mm256_cmp_pd(_mm256_andnot_pd(sign,c0[i]),maxval,_CMP_LE_OQ);
-                    const __m256d q1=_mm256_cmp_pd(_mm256_andnot_pd(sign,c1[i]),maxval,_CMP_LE_OQ);
-                    if (_mm256_movemask_pd(q0)!=15 || _mm256_movemask_pd(q1)!=15) {
-                        nonfinite.store(true,std::memory_order_relaxed);
-                        return;
-                    }
                     if (contiguous) {
                         _mm256_storeu_pd(target[i]+base,c0[i]);
                         _mm256_storeu_pd(target[i]+base+4,c1[i]);
@@ -155,7 +152,7 @@ void rank_k_ldlt_indexed_packed(
                     const std::size_t offset=static_cast<std::size_t>(p)*dim;
                     value-=left[offset+row]*right[offset+col];
                 }
-                if (!std::isfinite(value)) {
+                if (!all_finite(value)) {
                     nonfinite.store(true,std::memory_order_relaxed);
                     return;
                 }

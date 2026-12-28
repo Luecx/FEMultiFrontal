@@ -16,6 +16,7 @@
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
 #include "ldlt_extend_add.h"
+#include "math/packed_lower.h"
 
 #include <algorithm>
 #include <atomic>
@@ -27,6 +28,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 #ifdef _OPENMP
 #include <omp.h>
@@ -234,10 +236,8 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                 const int child_origin = contributions[only_child].origin;
                 buffer = std::move(contributions[only_child]);
                 finish_phase(Memory);
-                for (int i = 0; i < size; ++i) {
-                    const std::size_t r = static_cast<std::size_t>(child_origin + i);
-                    column[i] += update[r * (r + 1) / 2 + child_origin];
-                }
+                const PackedLower child_lower{update.data(), child_origin};
+                for (int i = 0; i < size; ++i) { column[i] += child_lower(i, 0); }
                 buffer.origin = child_origin + 1;
                 ++task_inherited;
                 finish_phase(Assembly);
@@ -300,23 +300,19 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                     child_segments.runs.push_back({start,child_map[start]-1,child_size-start});
                     child_segments.enabled=true;
                 }
-                const auto& source = contributions[child].values;
-                const int child_origin = contributions[child].origin;
+                const PackedLower source = std::as_const(contributions[child]).lower();
+                const PackedLower target = buffer.lower();
                 // The child's first update index is this parent pivot. Split
                 // its column from the trailing triangle, removing an inner
                 // branch. Different child rows own disjoint target rows.
                 auto assemble_rows = [&](int first, int last) {
-                    std::size_t row = static_cast<std::size_t>(child_origin + first);
-                    std::size_t offset = row * (row + 1) / 2 + child_origin;
                     for (int i = first; i < last; ++i) {
                         const int r = child_map[i];
-                        column[r] += source[offset];
+                        const double* const from = source.row(i);
+                        column[r] += from[0];
                         if (i > 0) {
-                            const std::size_t row_offset = static_cast<std::size_t>(r - 1) * r / 2;
-                            dense::extend_add_row(update.data()+row_offset,source.data()+offset,
-                                i,child_map.data(),child_segments,1,-1);
+                            dense::extend_add_row(target.row(r - 1),from,i,child_map.data(),child_segments,1,-1);
                         }
-                        offset += static_cast<std::size_t>(child_origin + i) + 1;
                     }
                 };
                 if constexpr (Parallel) {
@@ -335,7 +331,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                 finish_phase(Assembly);
 
                 // Child storage has no further consumers after its parent assembles it
-                release_bytes(source.size() * sizeof(double));
+                release_bytes(contributions[child].values.size() * sizeof(double));
                 contributions[child].release();
                 finish_phase(Memory);
             }
