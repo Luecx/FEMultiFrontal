@@ -1,10 +1,12 @@
 #include "ldlt/pivot_candidates.h"
 
+#include "kernel/blas1/amax.h"
 #include "kernel/blas1/axpy_active.h"
 #include "kernel/blas2/gemv.h"
 #include "math/finite.h"
 
 #include <algorithm>
+#include <cmath>
 #include <stdexcept>
 
 namespace mf {
@@ -14,6 +16,7 @@ PivotCandidates::PivotCandidates(PackedLower<> front, const PivotPanel& panel)
       panel_(panel),
       diagonal_(panel.dim),
       values_(static_cast<std::size_t>(cached_rows) * panel.dim),
+      work_(panel.dim),
       slot_(panel.dim, -1) {
     row_.fill(-1);
     for (int r = 0; r < panel.dim; ++r) { diagonal_[r] = front_(r, r); }
@@ -97,6 +100,36 @@ void PivotCandidates::row(int r, std::span<const int> columns, double* out) cons
         }
     }
     if (std::binary_search(columns.begin(), columns.end(), r)) { out[r] = diagonal_[r]; }
+}
+
+bool PivotCandidates::dominates(std::span<const int> active, int r, double tolerance) {
+    // Most rejected candidates fail early, so read the row in short pieces
+    constexpr std::size_t piece     = 32;
+    const double          magnitude = std::abs(diagonal_[r]);
+    for (std::size_t first = 0; first < active.size(); first += piece) {
+        const auto columns = active.subspan(first, std::min(piece, active.size() - first));
+        if (magnitude < tolerance * kernel::amax(columns, read(r, columns))) { return false; }
+    }
+    return true;
+}
+
+PivotCandidates::Coupling PivotCandidates::strongest_coupling(std::span<const int> candidates) {
+    Coupling result;
+    for (std::size_t i = 1; i < candidates.size(); ++i) {
+        const auto          columns = candidates.first(i);
+        const double* const values  = read(candidates[i], columns);
+        if (!(kernel::amax(columns, values) > result.magnitude)) { continue; }
+        for (int c : columns) {
+            if (std::abs(values[c]) > result.magnitude) { result = {c, candidates[i], std::abs(values[c])}; }
+        }
+    }
+    return result;
+}
+
+const double* PivotCandidates::read(int r, std::span<const int> columns) {
+    if (slot_[r] >= 0) { return cached(slot_[r]); }
+    row(r, columns, work_.data());
+    return work_.data();
 }
 
 void PivotCandidates::compute(int r, std::span<const int> columns, double* out) const {

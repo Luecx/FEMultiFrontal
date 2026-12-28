@@ -37,6 +37,7 @@
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -677,51 +678,29 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             int pivots[2] = {-1, -1};
             int count = 1;
 
-            // Most structural FE pivots need no global max-diagonal search.
-            // Test the first fully summed candidate against the ENTIRE active
-            // row (including delayed update variables), not only the panel.
-            // If it fails, preserve the original exhaustive threshold search
-            // and 2x2 fallback without changing either acceptance criterion.
-            const std::size_t lookahead = std::min<std::size_t>(eligible_count,8);
-            {
-                // A delayed near-zero candidate may remain at the beginning
-                // of active for many steps. Inspect a short lookahead instead
-                // of re-running the exhaustive search every such iteration.
-                for (std::size_t i = 0; i < lookahead; ++i) {
-                    const int r = active[i];
-                    const double magnitude = std::abs(current(r,r));
-                    if (!(magnitude > factor.rank_tolerance)) { continue; }
-                    double maximum = magnitude;
-                    for (int c : active) {
-                        maximum = std::max(maximum,std::abs(current(r,c)));
-                        if (magnitude < factor.pivot_tolerance*maximum) { break; }
-                    }
-                    if (magnitude >= factor.pivot_tolerance*maximum) {
-                        pivots[0] = r;
-                        ++fast_pivots[owner];
-                        break;
-                    }
+            // Most structural FE pivots are found among the first candidates.
+            // Each one is tested against the ENTIRE active row (including
+            // delayed update variables), not only the panel.
+            const std::size_t lookahead = std::min<std::size_t>(eligible_count,PivotCandidates::cached_rows);
+            for (std::size_t i = 0; i < lookahead; ++i) {
+                const int r = active[i];
+                if (std::abs(current.diagonal(r)) > factor.rank_tolerance &&
+                    current.dominates(active,r,factor.pivot_tolerance)) {
+                    pivots[0] = r;
+                    ++fast_pivots[owner];
+                    break;
                 }
             }
             if (pivots[0] == -1) {
                 ++fallback_searches[owner];
                 double best = factor.rank_tolerance;
-                // All lookahead candidates have already failed the same
-                // rank/threshold test against the unchanged active row.
-                // Only search the remaining candidates for a 1x1 pivot.
+                // The lookahead candidates have already failed the same test.
+                // Take the largest stable pivot of the remaining candidates.
                 // The subsequent 2x2 search still considers every candidate.
                 for (std::size_t i = lookahead; i < eligible_count; ++i) {
                     const int r = active[i];
-                    const double magnitude = std::abs(current(r,r));
-                    if (!(magnitude > best)) { continue; }
-                    double maximum = 0.0;
-                    for (int c : active) {
-                        maximum = std::max(maximum, std::abs(current(r,c)));
-                        // The maximum can only grow: a rejected candidate
-                        // cannot recover during the rest of the row scan.
-                        if (magnitude < factor.pivot_tolerance * maximum) { break; }
-                    }
-                    if (magnitude >= factor.pivot_tolerance * maximum) {
+                    const double magnitude = std::abs(current.diagonal(r));
+                    if (magnitude > best && current.dominates(active,r,factor.pivot_tolerance)) {
                         pivots[0] = r;
                         best = magnitude;
                     }
@@ -731,18 +710,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // A sufficiently stable 2x2 block handles zero-diagonal saddle
             // systems without perturbations or a positive-definiteness guess.
             if (pivots[0] == -1 && eligible_count >= 2) {
-                int a = -1, b = -1;
-                double strongest = 0.0;
-                for (std::size_t i = 0; i < eligible_count; ++i) {
-                    for (std::size_t j = 0; j < i; ++j) {
-                        const double value = std::abs(current(active[i], active[j]));
-                        if (value > strongest) {
-                            strongest = value;
-                            a = active[j];
-                            b = active[i];
-                        }
-                    }
-                }
+                const auto [a,b,strongest] =
+                    current.strongest_coupling(std::span(active).first(eligible_count));
                 if (a != -1 && strongest > factor.rank_tolerance) {
                     const auto candidate = PivotBlock::symmetric(current(a,a),current(b,b),current(a,b));
                     const PivotInverse inverse = candidate.inverse();
@@ -784,12 +753,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // previously accepted pivots until panel.rank is incremented.
             const int base_rank = panel.rank;
             panel.append(count);
-            for (int c : active) {
-                const auto base = static_cast<std::size_t>(base_rank) * width;
-                panel.right[base+c] = current(pivots[0],c);
-                if (count == 2) {
-                    panel.right[base+width+c] = current(pivots[1],c);
-                }
+            for (int p = 0; p < count; ++p) {
+                current.row(pivots[p],active,panel.right.data()+static_cast<std::size_t>(base_rank+p)*width);
             }
             for (int r : active) {
                 if (r == pivots[0] || (count == 2 && r == pivots[1])) { continue; }
