@@ -9,6 +9,7 @@
 #include "factor.h"
 #include "ordering.h"
 #include "dense_panel.h"
+#include "kernel/blas2/trsv_panel.h"
 #include "kernel/blas3/syrk.h"
 #include "kernel/blas3/syrk_direct.h"
 #include "kernel/blas3/syrk_tiled.h"
@@ -158,14 +159,8 @@ int main(int, char** argv) {
                                 expected[rows[r]] -= columns[j][r-j] * pivot;
                             }
                         }
-                        mf::dense::forward_panel(
-                            size,
-                            width,
-                            rows.data(),
-                            columns.data(),
-                            actual.data(),
-                            late_rhs ? rhs.data() : nullptr
-                        );
+                        mf::kernel::trsv_panel({columns.data(), size, width}, rows.data(), actual.data(),
+                                               late_rhs ? rhs.data() : nullptr);
                         for (int i = 0; i < n; ++i) {
                             if (!std::isfinite(actual[i]) || std::abs(expected[i]-actual[i]) > 1e-13) {
                                 throw std::runtime_error("Grouped forward substitution differs from scalar columns");

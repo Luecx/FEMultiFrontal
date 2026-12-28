@@ -16,6 +16,7 @@
 #include "kernel/blas1/dot_indexed.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
+#include "kernel/blas2/trsv_panel.h"
 #include "kernel/blas3/syrk.h"
 #include "kernel/blas3/trsm.h"
 #include "ldlt_extend_add.h"
@@ -464,7 +465,7 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
         for (int j = 0; j < width; ++j) { columns[j] = value.data() + symbolic.ptr[first + j]; }
         const std::size_t begin = symbolic.ptr[first];
         const int         size  = static_cast<int>(symbolic.ptr[first + 1] - begin);
-        dense::forward_panel(size, width, symbolic.row.data() + begin, columns, work, input);
+        kernel::trsv_panel({columns, size, width}, symbolic.row.data() + begin, work, input);
     };
     auto backward = [&](int c) {
         const std::size_t begin   = symbolic.ptr[c];

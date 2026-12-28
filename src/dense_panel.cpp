@@ -4,8 +4,7 @@
  *
  * A 4-by-4 transpose reads contribution rows contiguously and writes contiguous
  * CSC segments. Blocked POTRF handles the leading SPD block with task-parallel
- * rank updates above the small scalar base case. Grouped forward
- * substitution reuses CSC row lists without changing persistent factor storage.
+ * rank updates above the small scalar base case.
  */
 #include "dense_panel.h"
 #include "kernel/blas3/trsm.h"
@@ -244,85 +243,6 @@ bool factor_normalized_panel(int size,int width,double* const* columns,double* i
     solve_normalized_suffix<true>(size,width,columns,inverse,signs);
     // Catch nonfinite rectangular entries before speculative commit.
     return true;
-}
-
-/**
- * Solve a consecutive CSC pivot group and update its shared ancestor rows.
- *
- * Column j contains size-j entries matching rows[j..size). The first width
- * rows form the leading triangular system. Each remaining RHS entry is held
- * in registers across all columns, preserving ascending pivot order while
- * reducing repeated index loads and RHS traffic. At most eight columns are
- * read concurrently so ordinary hardware prefetching can follow their streams.
- *
- * A non-null rhs supplies late pivot additions for task-private work buffers;
- * otherwise work already includes the original RHS. Rows are sorted and unique,
- * and width lies in [1,8]. No factor or index storage is modified.
- */
-template<bool Separate>
-static void forward_panel_impl(int size,int width,const int* rows,const double* const* columns,
-                               double* work,const double* rhs,int first_pivot,const double* diagonal) {
-    constexpr int shift=Separate ? 1 : 0;
-    auto row_id=[&](int r) {
-        if constexpr (Separate) { return r==0 ? first_pivot : rows[r-1]; }
-        else { return rows[r]; }
-    };
-    double pivots[8];
-    // Private buffers add b_j only after preceding descendants have accumulated
-    for (int j = 0; j < width; ++j) {
-        const int node=row_id(j);
-        if (rhs) { work[node] += rhs[node]; }
-        work[node] /= Separate ? diagonal[j] : columns[j][0];
-        pivots[j] = work[node];
-        for (int r = j + 1; r < width; ++r) { work[row_id(r)] -= columns[j][r-j-shift] * pivots[j]; }
-    }
-    int r = width;
-#if defined(__AVX2__) && defined(__FMA__)
-    // Every row is distinct. Gather/scatter once per eight rows, rather than
-    // once per column, retaining ascending subtraction order for every entry.
-    for (; r + 8 <= size; r += 8) {
-        const bool contiguous = row_id(r+7) - row_id(r) == 7;
-        __m256d y0, y1;
-        if (contiguous) {
-            y0 = _mm256_loadu_pd(work + row_id(r));
-            y1 = _mm256_loadu_pd(work + row_id(r) + 4);
-        } else {
-            const __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows + r - shift));
-            const __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(rows + r + 4 - shift));
-            y0 = _mm256_i32gather_pd(work, i0, 8);
-            y1 = _mm256_i32gather_pd(work, i1, 8);
-        }
-        for (int j = 0; j < width; ++j) {
-            const __m256d x = _mm256_set1_pd(pivots[j]);
-            y0 = _mm256_fnmadd_pd(_mm256_loadu_pd(columns[j] + r - j - shift), x, y0);
-            y1 = _mm256_fnmadd_pd(_mm256_loadu_pd(columns[j] + r - j + 4 - shift), x, y1);
-        }
-        if (contiguous) {
-            _mm256_storeu_pd(work + row_id(r), y0);
-            _mm256_storeu_pd(work + row_id(r) + 4, y1);
-        } else {
-            alignas(32) double result[8];
-            _mm256_store_pd(result, y0);
-            _mm256_store_pd(result + 4, y1);
-            for (int i = 0; i < 8; ++i) { work[row_id(r+i)] = result[i]; }
-        }
-    }
-#endif
-    // Portable implementation and incomplete row tiles use the same p order
-    for (; r < size; ++r) {
-        double value = work[row_id(r)];
-        for (int j = 0; j < width; ++j) { value -= columns[j][r-j-shift] * pivots[j]; }
-        work[row_id(r)] = value;
-    }
-}
-
-void forward_panel(int size,int width,const int* rows,const double* const* columns,
-                   double* work,const double* rhs) {
-    forward_panel_impl<false>(size,width,rows,columns,work,rhs,-1,nullptr);
-}
-void forward_normalized_panel(int size,int width,int first_pivot,const int* rows,
-                              const double* const* columns,const double* diagonal,double* work) {
-    forward_panel_impl<true>(size,width,rows,columns,work,nullptr,first_pivot,diagonal);
 }
 
 } // namespace mf::dense

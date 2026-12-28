@@ -13,7 +13,7 @@
 #include "blocked_ldlt.h"
 #include "kernel/blas1/axpy_indexed.h"
 #include "kernel/blas1/dot_indexed.h"
-#include "dense_panel.h"
+#include "kernel/blas2/trsv_panel.h"
 #include "math/pivot_root.h"
 
 #include <algorithm>
@@ -395,9 +395,8 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
                             columns[j]=packed_lower_values.data()+item.value_begin;
                             diagonal[j]=std::sqrt(std::abs(item.d(0,0)));
                         }
-                        dense::forward_normalized_panel(static_cast<int>(block.lower_count+1),width,
-                            block.rows[0],packed_lower_rows.data()+block.lower_begin,
-                            columns,diagonal,work);
+                        kernel::trsv_panel({columns,static_cast<int>(block.lower_count+1),width},
+                            diagonal,block.rows[0],packed_lower_rows.data()+block.lower_begin,work);
                         bi+=width-1;
                         continue;
                     }
