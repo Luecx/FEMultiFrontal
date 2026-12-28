@@ -33,6 +33,8 @@ inline void scatter(double* y, const int* ids, __m256d v) {
 inline double sum4(__m256d v) {
     alignas(32) double a[4]; _mm256_store_pd(a,v); return (a[0]+a[1])+(a[2]+a[3]);
 }
+#else
+constexpr bool simd = false;
 #endif
 
 // Dense AXPY: compiler alias optimization, explicit unroll, AVX2 register widths.
