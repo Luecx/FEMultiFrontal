@@ -205,7 +205,6 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     std::vector<double> setup_s(profile ? n : 0,0.0);
     std::vector<double> cache_refresh_s(profile ? n : 0,0.0);
     std::vector<std::size_t> pivot_major_cache_rows(profile ? n : 0,0);
-    std::vector<std::size_t> simd_cache_apply_quads(profile ? n : 0,0);
     std::vector<std::size_t> segmented_extend_add_rows(profile ? n : 0,0);
     std::vector<std::size_t> segmented_extend_add_sources(profile ? n : 0,0);
     std::vector<double> cache_apply_s(profile ? n : 0,0.0);
@@ -1188,7 +1187,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             "contribution_copy_entries=%zu contribution_moved_fronts=%zu "
             "front_row_union_s=%.6f front_zero_s=%.6f front_position_map_s=%.6f "
             "front_contained_sources=%zu front_merged_sources=%zu "
-            "pivot_major_cache_rows=%zu simd_cache_apply_quads=%zu "
+            "pivot_major_cache_rows=%zu "
             "segmented_extend_add_sources=%zu segmented_extend_add_rows=%zu "
             "normalized_attempts=%zu normalized_accepted=%zu normalized_pivots=%zu normalized_schur_flops=%.0f "
             "(phase sums overlap with parallel work; subphases included in parent bins)\n",
@@ -1203,7 +1202,6 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             sum(front_row_union_s),sum(front_zero_s),sum(front_position_map_s),
             sum_count(front_contained_sources),sum_count(front_merged_sources),
             sum_count(pivot_major_cache_rows),
-            sum_count(simd_cache_apply_quads),
             sum_count(segmented_extend_add_sources),
             sum_count(segmented_extend_add_rows),sum_count(normalized_attempts),
             sum_count(normalized_accepted),sum_count(normalized_pivots),sum(normalized_schur_flops));

@@ -44,7 +44,6 @@ jobs:
           grep -q 'front_position_map_s=' /tmp/ldlt-profile.txt
           grep -q 'front_contained_sources=' /tmp/ldlt-profile.txt
           grep -q 'front_merged_sources=' /tmp/ldlt-profile.txt
-          grep -q 'simd_cache_apply_quads=' /tmp/ldlt-profile.txt
           grep -q 'segmented_extend_add_sources=' /tmp/ldlt-profile.txt
           grep -q 'segmented_extend_add_rows=' /tmp/ldlt-profile.txt
       - name: Compile and run OpenMP regressions
