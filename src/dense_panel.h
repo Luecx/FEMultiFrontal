@@ -1,11 +1,11 @@
 /**
  * @file dense_panel.h
- * @brief Dense panel assembly and POTRF/TRSM for multifrontal SPD fronts.
+ * @brief Dense panel assembly and POTRF for multifrontal SPD fronts.
  *
  * Scalar CSC columns persist as the factor representation. These helpers read
- * the packed contribution panel once, factor its leading dense block and solve
- * the rectangular suffix. Front ownership and Schur updates remain the caller's
- * responsibility. No BLAS, physical block metadata or supernodal storage is used.
+ * the packed contribution panel once and factor its leading dense block. Front
+ * ownership, the solve of the rectangular suffix (kernel/blas3/trsm.h) and Schur
+ * updates remain the caller's responsibility.
  */
 #pragma once
 
@@ -21,10 +21,6 @@ void add_packed_panel(int size, int width, double* const* columns, const double*
 // receives width reciprocal diagonal values. Return -1 on success, otherwise
 // the local nonpositive/nonfinite pivot index; minimum tracks tested pivots.
 int factor_pivot_block(int width, double* const* columns, double* inverse, double& minimum);
-
-// Solve F21*inv(L11^T) for rows width..size-1, using the completed leading block
-// and its reciprocal diagonals. Columns retain their scalar CSC representation.
-void solve_panel(int size, int width, double* const* columns, const double* inverse);
 
 // Extract contiguous packed frontal columns to CSC suffixes.
 void extract_packed_panel(int size,int width,double* const* columns,const double* packed,int origin);

@@ -14,11 +14,13 @@
 #include "dense.h"
 #include "math/finite.h"
 #include "math/packed_lower.h"
+#include "math/panel.h"
 #include "math/pivot_block.h"
 #include "math/pivot_root.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
-#include "ldlt_indexed_schur.h"
+#include "kernel/blas3/gemmt.h"
+#include "kernel/blas3/syrk.h"
 #include "ldlt_extend_add.h"
 
 #include <algorithm>
@@ -75,6 +77,8 @@ struct PivotPanel {
         left.reserve(static_cast<std::size_t>(width) * capacity);
         right.reserve(static_cast<std::size_t>(width) * capacity);
     }
+    Panel<const double> l() const { return {left.data(), dim, rank, dim}; }
+    Panel<const double> r() const { return {right.data(), dim, rank, dim}; }
     void append(int count) {
         const std::size_t size = static_cast<std::size_t>(rank + count) * dim;
         left.resize(size, 0.0);
@@ -86,139 +90,6 @@ struct PivotPanel {
         right.clear();
     }
 };
-
-// Consume an entire accepted pivot panel while streaming each lower-triangle
-// output tile only once. Holes from noncontiguous pivoting remain supported.
-// The scalar path preserves the pivot acceptance order for all corrections.
-void rank_k_update(int origin, int dim, const std::vector<int>& active,
-                   const PivotPanel& panel, double* values) {
-    if (panel.rank == 0) { return; }
-    const PackedLower lower{values, origin};
-    for (std::size_t i = 0; i < active.size(); ++i) {
-        const int r = active[i];
-        double* const target = lower.row(r);
-        auto update_scalar = [&](std::size_t index) {
-            const int c = active[index];
-            double v = target[c];
-            for (int p = 0; p < panel.rank; ++p) {
-                const std::size_t base = static_cast<std::size_t>(p) * dim;
-                v -= panel.left[base + r] * panel.right[base + c];
-            }
-            if (!all_finite(v)) {
-                throw std::runtime_error("Nonfinite blocked LDLT Schur update");
-            }
-            target[c] = v;
-        };
-        std::size_t j = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-        for (; j + 4 <= i + 1; ) {
-            const int c = active[j];
-            // Use eight AVX2 accumulators for a contiguous 32-column run.
-            // The sixteen/eight/four-wide and scalar paths remain unchanged.
-            if (j + 32 <= i + 1 && active[j + 31] == c + 31) {
-                __m256d result0 = _mm256_loadu_pd(target + c);
-                __m256d result1 = _mm256_loadu_pd(target + c + 4);
-                __m256d result2 = _mm256_loadu_pd(target + c + 8);
-                __m256d result3 = _mm256_loadu_pd(target + c + 12);
-                __m256d result4 = _mm256_loadu_pd(target + c + 16);
-                __m256d result5 = _mm256_loadu_pd(target + c + 20);
-                __m256d result6 = _mm256_loadu_pd(target + c + 24);
-                __m256d result7 = _mm256_loadu_pd(target + c + 28);
-                for (int p = 0; p < panel.rank; ++p) {
-                    const std::size_t base = static_cast<std::size_t>(p) * dim;
-                    const __m256d l = _mm256_set1_pd(panel.left[base + r]);
-                    const double* const u = panel.right.data() + base + c;
-                    result0 = _mm256_sub_pd(result0, _mm256_mul_pd(l, _mm256_loadu_pd(u)));
-                    result1 = _mm256_sub_pd(result1, _mm256_mul_pd(l, _mm256_loadu_pd(u + 4)));
-                    result2 = _mm256_sub_pd(result2, _mm256_mul_pd(l, _mm256_loadu_pd(u + 8)));
-                    result3 = _mm256_sub_pd(result3, _mm256_mul_pd(l, _mm256_loadu_pd(u + 12)));
-                    result4 = _mm256_sub_pd(result4, _mm256_mul_pd(l, _mm256_loadu_pd(u + 16)));
-                    result5 = _mm256_sub_pd(result5, _mm256_mul_pd(l, _mm256_loadu_pd(u + 20)));
-                    result6 = _mm256_sub_pd(result6, _mm256_mul_pd(l, _mm256_loadu_pd(u + 24)));
-                    result7 = _mm256_sub_pd(result7, _mm256_mul_pd(l, _mm256_loadu_pd(u + 28)));
-                }
-                if (!all_finite(result0, result1, result2, result3, result4, result5, result6, result7)) {
-                    throw std::runtime_error("Nonfinite blocked LDLT Schur update");
-                }
-                _mm256_storeu_pd(target + c, result0);
-                _mm256_storeu_pd(target + c + 4, result1);
-                _mm256_storeu_pd(target + c + 8, result2);
-                _mm256_storeu_pd(target + c + 12, result3);
-                _mm256_storeu_pd(target + c + 16, result4);
-                _mm256_storeu_pd(target + c + 20, result5);
-                _mm256_storeu_pd(target + c + 24, result6);
-                _mm256_storeu_pd(target + c + 28, result7);
-                j += 32;
-                continue;
-            }
-            // Consume sixteen contiguous columns with four independent AVX2
-            // accumulators. This amortizes the pivot broadcast and rank-loop
-            // overhead on large fronts, retaining exact per-entry pivot order.
-            if (j + 16 <= i + 1 && active[j + 15] == c + 15) {
-                __m256d result0 = _mm256_loadu_pd(target + c);
-                __m256d result1 = _mm256_loadu_pd(target + c + 4);
-                __m256d result2 = _mm256_loadu_pd(target + c + 8);
-                __m256d result3 = _mm256_loadu_pd(target + c + 12);
-                for (int p = 0; p < panel.rank; ++p) {
-                    const std::size_t base = static_cast<std::size_t>(p) * dim;
-                    const __m256d l = _mm256_set1_pd(panel.left[base + r]);
-                    const double* const u = panel.right.data() + base + c;
-                    result0 = _mm256_sub_pd(result0, _mm256_mul_pd(l, _mm256_loadu_pd(u)));
-                    result1 = _mm256_sub_pd(result1, _mm256_mul_pd(l, _mm256_loadu_pd(u + 4)));
-                    result2 = _mm256_sub_pd(result2, _mm256_mul_pd(l, _mm256_loadu_pd(u + 8)));
-                    result3 = _mm256_sub_pd(result3, _mm256_mul_pd(l, _mm256_loadu_pd(u + 12)));
-                }
-                if (!all_finite(result0, result1, result2, result3)) {
-                    throw std::runtime_error("Nonfinite blocked LDLT Schur update");
-                }
-                _mm256_storeu_pd(target + c, result0);
-                _mm256_storeu_pd(target + c + 4, result1);
-                _mm256_storeu_pd(target + c + 8, result2);
-                _mm256_storeu_pd(target + c + 12, result3);
-                j += 16;
-                continue;
-            }
-            // Eight/four-wide fallback preserves the previous kernel for
-            // shorter consecutive runs; holes retain scalar handling.
-            if (j + 8 <= i + 1 && active[j + 7] == c + 7) {
-                __m256d result0 = _mm256_loadu_pd(target + c);
-                __m256d result1 = _mm256_loadu_pd(target + c + 4);
-                for (int p = 0; p < panel.rank; ++p) {
-                    const std::size_t base = static_cast<std::size_t>(p) * dim;
-                    const __m256d l = _mm256_set1_pd(panel.left[base + r]);
-                    const double* const u = panel.right.data() + base + c;
-                    result0 = _mm256_sub_pd(result0, _mm256_mul_pd(l, _mm256_loadu_pd(u)));
-                    result1 = _mm256_sub_pd(result1, _mm256_mul_pd(l, _mm256_loadu_pd(u + 4)));
-                }
-                if (!all_finite(result0, result1)) {
-                    throw std::runtime_error("Nonfinite blocked LDLT Schur update");
-                }
-                _mm256_storeu_pd(target + c, result0);
-                _mm256_storeu_pd(target + c + 4, result1);
-                j += 8;
-                continue;
-            }
-            if (active[j + 3] != c + 3) {
-                update_scalar(j++);
-                continue;
-            }
-            __m256d result = _mm256_loadu_pd(target + c);
-            for (int p = 0; p < panel.rank; ++p) {
-                const std::size_t base = static_cast<std::size_t>(p) * dim;
-                const __m256d l = _mm256_set1_pd(panel.left[base + r]);
-                const __m256d u = _mm256_loadu_pd(panel.right.data() + base + c);
-                result = _mm256_sub_pd(result, _mm256_mul_pd(l, u));
-            }
-            if (!all_finite(result)) {
-                throw std::runtime_error("Nonfinite blocked LDLT Schur update");
-            }
-            _mm256_storeu_pd(target + c, result);
-            j += 4;
-        }
-#endif
-        for (; j <= i; ++j) { update_scalar(j); }
-    }
-}
 
 } // anonymous namespace
 
@@ -565,7 +436,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         if (profile) {
             setup_s[owner] += std::chrono::duration<double>(Clock::now()-setup_started).count();
         }
-        auto raw_current = [&](int r,int c) {
+        // Without the attribute GCC 14 stops inlining it into the pivot search
+        auto raw_current = [&](int r,int c) __attribute__((always_inline)) {
             double result=at(r,c);
             for (int p=0;p<panel.rank;++p) {
                 const auto base=static_cast<std::size_t>(p)*width;
@@ -818,16 +690,13 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 }
             }
             if (shared_schur) {
-                dense::rank_k_subtract_normalized(static_cast<int>(active.size()),panel.rank,
-                    shared_columns.data(),values,front.origin+active.front(),shared_scratch,shared_signs.data());
+                kernel::syrk({shared_columns.data(),static_cast<int>(active.size()),panel.rank},shared_signs.data(),
+                             {values,front.origin+active.front()},shared_scratch);
                 // Cached diagonals used the unnormalized arithmetic; refresh
                 // them from the actual Schur matrix after the update.
                 batch_diagonal_stale=true;
-            } else if (active.size() >= 96 && panel.rank >= 8) {
-                dense::rank_k_ldlt_indexed_packed(front.origin,width,active,panel.rank,
-                    panel.left.data(),panel.right.data(),values,&shared_scratch);
             } else {
-                rank_k_update(front.origin, width, active, panel, values);
+                kernel::gemmt(panel.l(),panel.r(),active,{values,front.origin},shared_scratch);
             }
             if (profile) {
                 schur_s[owner] += std::chrono::duration<double>(Clock::now()-t).count();
@@ -991,11 +860,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         const auto schur_started=profile ? Clock::now() : Clock::time_point{};
                         if (count>0) {
                             if (active.back()-active.front()+1==count) {
-                                dense::rank_k_subtract_normalized(count,k,shared_columns.data(),
-                                    values,front.origin+active.front(),shared_scratch,trial_signs.data());
+                                kernel::syrk({shared_columns.data(),count,k},trial_signs.data(),
+                                             {values,front.origin+active.front()},shared_scratch);
                             } else {
                                 // Delayed pivots leave holes in physical packed
-                                // storage. Reuse the indexed Schur kernel with
+                                // storage. Reuse the LDLT update with
                                 // W and J*W rather than constructing unit L/R.
                                 scaled_panel.resize(static_cast<std::size_t>(width)*k);
                                 signed_panel.resize(static_cast<std::size_t>(width)*k);
@@ -1007,8 +876,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                         signed_panel[base+active[r]]=trial_signs[j]*w;
                                     }
                                 }
-                                dense::rank_k_ldlt_indexed_packed(front.origin,width,active,k,
-                                    scaled_panel.data(),signed_panel.data(),values,&shared_scratch);
+                                kernel::gemmt({scaled_panel.data(),width,k,width},{signed_panel.data(),width,k,width},
+                                              active,{values,front.origin},shared_scratch);
                             }
                         }
                         if (profile) {

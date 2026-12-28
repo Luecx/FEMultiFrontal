@@ -15,6 +15,8 @@
 #include "dense.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
+#include "kernel/blas3/syrk.h"
+#include "kernel/blas3/trsm.h"
 #include "ldlt_extend_add.h"
 #include "math/packed_lower.h"
 
@@ -352,7 +354,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
             }
             task_minimum = std::min(task_minimum, panel_minimum);
             finish_phase(Elimination);
-            dense::solve_panel(size,width,panel_columns.data(),inverse);
+            kernel::trsm({panel_columns.data(),size,width},inverse);
             finish_phase(PivotCorrection);
             task_inherited += width - 1;
             buffer.origin += width - 1;
@@ -365,12 +367,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
             for (int local = 0; local < width; ++local) {
                 update_columns.push_back(panel_columns[local] + width - local);
             }
-            if (trailing >= 512 && width >= 8) {
-                dense::rank_k_subtract_packed6(trailing, width, update_columns.data(),
-                                              update.data(), buffer.origin, schur_scratch);
-            } else {
-                dense::rank_k_subtract(trailing, width, update_columns.data(),update.data(),buffer.origin);
-            }
+            kernel::syrk({update_columns.data(), trailing, width}, buffer.lower(), schur_scratch);
             finish_phase(SchurUpdate);
             if (symbolic.parent[pivot] == -1) {
                 release_bytes(update.size() * sizeof(double));

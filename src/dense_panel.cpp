@@ -11,6 +11,7 @@
  * substitution reuses CSC row lists without changing persistent factor storage.
  */
 #include "dense_panel.h"
+#include "kernel/blas3/trsm.h"
 #include "math/packed_lower.h"
 
 #include <algorithm>
@@ -121,7 +122,7 @@ static void solve_normalized_suffix(int size,int width,double* const* columns,
             }
         }
     }
-    solve_panel(size,width,columns,inverse);
+    kernel::trsm({columns,size,width},inverse);
     if constexpr (Signed) {
         for (int j=0;j<width;++j) {
             if (signs[j]<0.0) {
@@ -233,86 +234,6 @@ static int factor_pivot_block_impl(int width,double* const* columns,double* inve
 
 int factor_pivot_block(int width,double* const* columns,double* inverse,double& minimum) {
     return factor_pivot_block_impl<false>(width,columns,inverse,minimum,nullptr,nullptr,0.0);
-}
-
-/**
- * Compute L21=F21*inv(L11^T) after the leading block has been factorized.
- *
- * Four target columns and eight right-hand sides stay in AVX2 registers while
- * each previous factor vector is reused four times. Local triangular coupling
- * follows the same ascending column order as the scalar reference. A scalar
- * path covers portable builds and incomplete row/column tiles.
- */
-void solve_panel(int size, int width, double* const* columns, const double* inverse) {
-    auto scalar_rows = [&](int first_row, int last_row, int first_column, int last_column) {
-        for (int j = first_column; j < last_column; ++j) {
-            for (int r = first_row; r < last_row; ++r) {
-                double value = columns[j][r-j];
-                for (int p = 0; p < j; ++p) { value -= columns[p][r-p]*columns[p][j-p]; }
-                columns[j][r-j] = value*inverse[j];
-            }
-        }
-    };
-    int j = 0;
-#if defined(__AVX2__) && defined(__FMA__)
-    // Four output columns share each previous eight-row factor vector
-    for (; j+4 <= width; j += 4) {
-        const __m256d inv0 = _mm256_set1_pd(inverse[j]);
-        const __m256d inv1 = _mm256_set1_pd(inverse[j+1]);
-        const __m256d inv2 = _mm256_set1_pd(inverse[j+2]);
-        const __m256d inv3 = _mm256_set1_pd(inverse[j+3]);
-        int r = width;
-        for (; r+8 <= size; r += 8) {
-            __m256d x00 = _mm256_loadu_pd(columns[j]+r-j);
-            __m256d x01 = _mm256_loadu_pd(columns[j]+r-j+4);
-            __m256d x10 = _mm256_loadu_pd(columns[j+1]+r-j-1);
-            __m256d x11 = _mm256_loadu_pd(columns[j+1]+r-j+3);
-            __m256d x20 = _mm256_loadu_pd(columns[j+2]+r-j-2);
-            __m256d x21 = _mm256_loadu_pd(columns[j+2]+r-j+2);
-            __m256d x30 = _mm256_loadu_pd(columns[j+3]+r-j-3);
-            __m256d x31 = _mm256_loadu_pd(columns[j+3]+r-j+1);
-            for (int p = 0; p < j; ++p) {
-                const __m256d b0 = _mm256_loadu_pd(columns[p]+r-p);
-                const __m256d b1 = _mm256_loadu_pd(columns[p]+r-p+4);
-                __m256d a = _mm256_set1_pd(columns[p][j-p]);
-                x00 = _mm256_fnmadd_pd(b0,a,x00); x01 = _mm256_fnmadd_pd(b1,a,x01);
-                a = _mm256_set1_pd(columns[p][j+1-p]);
-                x10 = _mm256_fnmadd_pd(b0,a,x10); x11 = _mm256_fnmadd_pd(b1,a,x11);
-                a = _mm256_set1_pd(columns[p][j+2-p]);
-                x20 = _mm256_fnmadd_pd(b0,a,x20); x21 = _mm256_fnmadd_pd(b1,a,x21);
-                a = _mm256_set1_pd(columns[p][j+3-p]);
-                x30 = _mm256_fnmadd_pd(b0,a,x30); x31 = _mm256_fnmadd_pd(b1,a,x31);
-            }
-            // Load local coefficients only after the previous-panel loop. This
-            // keeps its eight accumulators and source vectors within AVX2's
-            // register budget instead of keeping six extra broadcasts alive.
-            // Solve the local triangular 4-by-4 coupling in the same p order
-            x00 = _mm256_mul_pd(x00,inv0); x01 = _mm256_mul_pd(x01,inv0);
-            __m256d coupling = _mm256_set1_pd(columns[j][1]);
-            x10 = _mm256_mul_pd(_mm256_fnmadd_pd(x00,coupling,x10),inv1);
-            x11 = _mm256_mul_pd(_mm256_fnmadd_pd(x01,coupling,x11),inv1);
-            coupling = _mm256_set1_pd(columns[j][2]);
-            x20 = _mm256_fnmadd_pd(x00,coupling,x20); x21 = _mm256_fnmadd_pd(x01,coupling,x21);
-            coupling = _mm256_set1_pd(columns[j+1][1]);
-            x20 = _mm256_mul_pd(_mm256_fnmadd_pd(x10,coupling,x20),inv2);
-            x21 = _mm256_mul_pd(_mm256_fnmadd_pd(x11,coupling,x21),inv2);
-            coupling = _mm256_set1_pd(columns[j][3]);
-            x30 = _mm256_fnmadd_pd(x00,coupling,x30); x31 = _mm256_fnmadd_pd(x01,coupling,x31);
-            coupling = _mm256_set1_pd(columns[j+1][2]);
-            x30 = _mm256_fnmadd_pd(x10,coupling,x30); x31 = _mm256_fnmadd_pd(x11,coupling,x31);
-            coupling = _mm256_set1_pd(columns[j+2][1]);
-            x30 = _mm256_mul_pd(_mm256_fnmadd_pd(x20,coupling,x30),inv3);
-            x31 = _mm256_mul_pd(_mm256_fnmadd_pd(x21,coupling,x31),inv3);
-            _mm256_storeu_pd(columns[j]+r-j,x00);     _mm256_storeu_pd(columns[j]+r-j+4,x01);
-            _mm256_storeu_pd(columns[j+1]+r-j-1,x10); _mm256_storeu_pd(columns[j+1]+r-j+3,x11);
-            _mm256_storeu_pd(columns[j+2]+r-j-2,x20); _mm256_storeu_pd(columns[j+2]+r-j+2,x21);
-            _mm256_storeu_pd(columns[j+3]+r-j-3,x30); _mm256_storeu_pd(columns[j+3]+r-j+1,x31);
-        }
-        scalar_rows(r,size,j,j+4);
-    }
-#endif
-    // Scalar remainder also implements the complete portable triangular solve
-    scalar_rows(width,size,j,width);
 }
 
 // Signed square-root LDLT: factor the leading block in normalized form,
