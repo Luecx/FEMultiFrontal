@@ -512,7 +512,9 @@ void validate_options(const FactorOptions& o) {
 
 void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const FactorOptions& options) {
     plan_=nullptr;
+    mode_=options.type==Factorization::QR ? Factorization::LLT : options.type;
     validate_options(options);
+    if (options.type==Factorization::QR) throw std::runtime_error("QR requires a QRSymbolic plan");
     if (options.type==Factorization::LLT) {
         threads=options.threads;
         update_block_size=options.block_size ? options.block_size : 128;
@@ -534,7 +536,9 @@ void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const Facto
 
 void Factor::factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,const FactorOptions& options) {
     plan_=nullptr;
+    mode_=options.type==Factorization::QR ? Factorization::LLT : options.type;
     validate_options(options);
+    if (options.type==Factorization::QR) throw std::runtime_error("QR requires a QRSymbolic plan");
     if (options.type==Factorization::LLT) {
         throw std::runtime_error("LLT expects a symmetric lower CSC Matrix");
     }
@@ -550,11 +554,28 @@ void Factor::factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,cons
 }
 
 std::vector<double> Factor::solve(const std::vector<double>& rhs) const {
+    if (mode_==Factorization::QR) return qr_.solve(rhs);
     if (!plan_) { throw std::runtime_error("Factor is not ready"); }
     return mode_==Factorization::LLT ? CholeskyFactor::solve(*plan_,rhs) : pivot_.solve(rhs);
 }
 
+void Factor::factorize(const GeneralMatrix& matrix,const QRSymbolic& symbolic,const QROptions& options) {
+    plan_=nullptr;mode_=Factorization::QR;qr_.factorize(matrix,symbolic,options);
+}
+const QRFactor& Factor::qr() const {
+    if(mode_!=Factorization::QR || !qr_.ready()) throw std::runtime_error("QR factor is not ready");
+    return qr_;
+}
+QRFactor& Factor::qr() {
+    if(mode_!=Factorization::QR || !qr_.ready()) throw std::runtime_error("QR factor is not ready");
+    return qr_;
+}
 FactorStatistics Factor::statistics() const {
+    if(mode_==Factorization::QR) {
+        const auto& q=qr();FactorStatistics s;s.rank=q.rank();s.estimated_rank=q.estimated_rank();s.minimum_pivot=q.minimum_pivot();
+        s.fronts=q.fronts();s.maximum_front=q.maximum_front();
+        return s;
+    }
     if (!plan_) { throw std::runtime_error("Factor is not ready"); }
     FactorStatistics s;
     if (mode_==Factorization::LLT) {

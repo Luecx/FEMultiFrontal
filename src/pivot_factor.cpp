@@ -64,6 +64,7 @@ struct NumericFront {
  * is assumed. A nonzero unresolved root is an error, not an invented nullmode.
  */
 void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic) {
+    if (!input.square()) throw std::runtime_error("LU/LDLT require a square matrix");
     if (kind == Kind::Symmetric) {
         factorize_blocked_ldlt(*this, input, symbolic);
         return;

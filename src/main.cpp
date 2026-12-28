@@ -9,6 +9,7 @@
 #include "factor.h"
 #include "ordering.h"
 #include "pivot_driver.h"
+#include "qr_driver.h"
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +44,10 @@ int main(int argc, char** argv) {
                          " [--block-size N] [--supernode-size N]"
                          " [--threads N] [--thread-sweep]"
                          " [--huge-pages]"
-                         " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n";
+                         " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n"
+                         "       QR: mfsolve matrix.mtx|matrix.femf --factorization qr [--ordering nd|natural]"
+                         " [--threads N] [--repeat N] [--block-size N] [--supernode-size N]"
+                         " [--minimum-norm] [--rank-tolerance R] [--no-relaxed-amalgamation] [--analyze-only]\n";
             return 2;
         }
         // Conversion is independent of ordering and numeric factorization.
@@ -71,9 +75,12 @@ int main(int argc, char** argv) {
         }
         // Select storage and numerical contract before importing any matrix values
         std::string matrix_type = "spd";
+        bool qr_mode=false;
         for (int i = 2; i + 1 < argc; ++i) {
             if (std::string(argv[i]) == "--matrix-type") { matrix_type = argv[i + 1]; }
+            if (std::string(argv[i]) == "--factorization" && std::string(argv[i+1])=="qr") qr_mode=true;
         }
+        if(qr_mode || matrix_type=="qr") return mf::run_qr_driver(argc,argv);
         if (matrix_type != "spd") { return mf::run_pivot_driver(argc, argv); }
         int         repeat       = 1;
         std::string ordering     = "nd";

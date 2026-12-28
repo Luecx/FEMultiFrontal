@@ -42,7 +42,7 @@ void write_bytes(std::ostream& f,const void* p,std::size_t n) {
 }
 template<class T> void read_scalar(std::istream& f,T& x) { read_bytes(f,&x,sizeof(x)); }
 template<class T> void write_scalar(std::ostream& f,T x) { write_bytes(f,&x,sizeof(x)); }
-struct Header { std::uint32_t kind; std::uint64_t n,nnz; };
+struct Header { std::uint32_t kind; std::uint64_t m,n,nnz; };
 std::ifstream open(const std::string& path) {
     std::ifstream f(path,std::ios::binary);
     if (!f) { throw std::runtime_error("Cannot open matrix: "+path); }
@@ -53,12 +53,12 @@ bool binary_magic(const std::string& path) {
     std::array<char,8> m{};
     return bool(f.read(m.data(),m.size())) && m==magic;
 }
-std::uint64_t byte_count(std::uint64_t n,std::uint64_t nnz) {
-    if (!n || n>static_cast<std::uint64_t>(std::numeric_limits<int>::max()) ||
-        nnz>n*n || nnz>(std::numeric_limits<std::uint64_t>::max()-32-8*(n+1))/12) {
+std::uint64_t byte_count(std::uint64_t m,std::uint64_t n,std::uint64_t nnz,std::uint64_t header) {
+    constexpr auto imax=static_cast<std::uint64_t>(std::numeric_limits<int>::max());
+    if (m>imax || n>imax || nnz>m*n ||
+        nnz>(std::numeric_limits<std::uint64_t>::max()-header-8*(n+1))/12)
         throw std::runtime_error("Invalid FEMF binary dimensions");
-    }
-    return 32+8*(n+1)+12*nnz;
+    return header+8*(n+1)+12*nnz;
 }
 Header read_header(std::ifstream& f) {
     platform();
@@ -67,25 +67,29 @@ Header read_header(std::ifstream& f) {
     std::uint32_t v=0;
     Header h{};
     read_scalar(f,v); read_scalar(f,h.kind);
-    read_scalar(f,h.n); read_scalar(f,h.nnz);
-    if (m!=magic || v!=version || (h.kind!=lower && h.kind!=full)) {
+    if (m!=magic || (v!=1 && v!=2) || (h.kind!=lower && h.kind!=full))
         throw std::runtime_error("Invalid FEMF binary magic, version or storage kind");
-    }
-    const auto expected=byte_count(h.n,h.nnz);
-    if (h.kind==lower && h.nnz>packed_size(h.n)) {
-        throw std::runtime_error("Invalid FEMF lower-triangle entry count");
-    }
+    if (v==2) read_scalar(f,h.m);
+    read_scalar(f,h.n); read_scalar(f,h.nnz);
+    if (v==1) h.m=h.n;
+    if (h.kind==lower && (!h.n || h.m!=h.n || h.nnz>packed_size(h.n)))
+        throw std::runtime_error("Invalid FEMF lower-triangle dimensions");
+    const auto header=v==1?32:40;
+    const auto expected=byte_count(h.m,h.n,h.nnz,header);
     f.seekg(0,std::ios::end);
     const auto length=f.tellg();
-    if (length<0 || static_cast<std::uint64_t>(length)!=expected) {
+    if (length<0 || static_cast<std::uint64_t>(length)!=expected)
         throw std::runtime_error("FEMF binary file size does not match header");
-    }
-    f.seekg(32,std::ios::beg);
-    if (!f) { throw std::runtime_error("Cannot seek FEMF binary payload"); }
+    f.seekg(header,std::ios::beg);
+    if (!f) throw std::runtime_error("Cannot seek FEMF binary payload");
     return h;
 }
+template<class M> int row_count(const M& a) {
+    if constexpr (std::is_same_v<M,GeneralMatrix>) return a.rows();
+    else return a.n;
+}
 template<class M> void validate(const M& a,std::uint32_t kind) {
-    if (a.n<=0 || a.ptr.size()!=static_cast<std::size_t>(a.n)+1 ||
+    if (a.n<0 || row_count(a)<0 || (kind==lower && a.n==0) || a.ptr.size()!=static_cast<std::size_t>(a.n)+1 ||
         a.row.size()!=a.value.size() || a.ptr.front()!=0 ||
         a.ptr.back()!=a.row.size()) {
         throw std::runtime_error("Invalid FEMF CSC shape");
@@ -97,7 +101,7 @@ template<class M> void validate(const M& a,std::uint32_t kind) {
         }
         int previous=kind==lower ? c-1 : -1;
         for (auto p=begin;p<end;++p) {
-            if (a.row[p]<=previous || a.row[p]>=a.n || !std::isfinite(a.value[p])) {
+            if (a.row[p]<=previous || a.row[p]>=row_count(a) || !std::isfinite(a.value[p])) {
                 throw std::runtime_error("Invalid FEMF CSC row order, bounds or numerical value");
             }
             previous=a.row[p];
@@ -107,6 +111,7 @@ template<class M> void validate(const M& a,std::uint32_t kind) {
 template<class M> M payload(std::ifstream& f,const Header& h) {
     M a;
     a.n=static_cast<int>(h.n);
+    if constexpr (std::is_same_v<M,GeneralMatrix>) a.m=static_cast<int>(h.m);
     a.ptr.resize(static_cast<std::size_t>(h.n)+1);
     a.row.resize(static_cast<std::size_t>(h.nnz));
     a.value.resize(static_cast<std::size_t>(h.nnz));
@@ -119,11 +124,13 @@ template<class M> M payload(std::ifstream& f,const Header& h) {
 template<class M> void write(const M& a,const std::string& path,std::uint32_t kind) {
     platform();
     validate(a,kind);
-    byte_count(a.n,a.row.size());
+    const bool rectangular=row_count(a)!=a.n;
+    byte_count(row_count(a),a.n,a.row.size(),rectangular?40:32);
     std::ofstream f(path,std::ios::binary|std::ios::trunc);
     if (!f) { throw std::runtime_error("Cannot create FEMF binary matrix: "+path); }
     write_bytes(f,magic.data(),magic.size());
-    write_scalar(f,version); write_scalar(f,kind);
+    write_scalar(f,rectangular?std::uint32_t(2):version); write_scalar(f,kind);
+    if(rectangular) write_scalar(f,static_cast<std::uint64_t>(row_count(a)));
     write_scalar(f,static_cast<std::uint64_t>(a.n));
     write_scalar(f,static_cast<std::uint64_t>(a.row.size()));
     write_bytes(f,a.ptr.data(),a.ptr.size()*sizeof(std::size_t));

@@ -1,0 +1,206 @@
+#include "qr_symbolic.h"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numeric>
+#include <stdexcept>
+#include <utility>
+
+namespace mf {
+namespace {
+struct Incidence {
+    std::vector<std::size_t> ptr, source;
+    std::vector<int> col;
+    explicit Incidence(const GeneralMatrix& a) : ptr(static_cast<std::size_t>(a.rows())+1,0) {
+        for(int r:a.row) ++ptr[r+1];
+        std::partial_sum(ptr.begin(),ptr.end(),ptr.begin());
+        col.resize(a.row.size()); source.resize(a.row.size()); auto next=ptr;
+        for(int j=0;j<a.n;++j) for(auto p=a.ptr[j];p<a.ptr[j+1];++p) {
+            auto k=next[a.row[p]]++;col[k]=j;source[k]=p;
+        }
+    }
+};
+
+// Nested dissection of the implicit column intersection graph. A row is a
+// hyperedge, traversed once per BFS rather than expanding its column clique.
+struct HyperND {
+    const GeneralMatrix& a; const Incidence& inc;
+    std::vector<int> region,level,seen_row,order;
+    int epoch=0,region_epoch=0;
+    HyperND(const GeneralMatrix& a_,const Incidence& i) : a(a_),inc(i),region(a.n,-1),level(a.n,-1),seen_row(a.rows(),-1) {}
+    void leaf(std::vector<int>& cols) {
+        // Cheap degree heuristic, with deterministic tie break.
+        std::stable_sort(cols.begin(),cols.end(),[&](int x,int y){
+            return a.ptr[x+1]-a.ptr[x]<a.ptr[y+1]-a.ptr[y];});
+        order.insert(order.end(),cols.begin(),cols.end());
+    }
+    void visit(std::vector<int> cols,int depth=0) {
+        if(cols.size()<=32 || depth>=64) { leaf(cols);return; }
+        const int tag=++region_epoch;
+        for(int c:cols){region[c]=tag;level[c]=-1;}
+        // Partition disconnected components without ever forming pairwise edges.
+        std::vector<std::vector<int>> components;
+        const int stamp=++epoch;
+        for(int seed:cols) if(level[seed]<0) {
+            std::vector<int> q{seed};level[seed]=0;
+            for(std::size_t k=0;k<q.size();++k) {
+                int c=q[k];for(auto p=a.ptr[c];p<a.ptr[c+1];++p) {
+                    int r=a.row[p];if(seen_row[r]==stamp)continue;seen_row[r]=stamp;
+                    for(auto t=inc.ptr[r];t<inc.ptr[r+1];++t){int v=inc.col[t];if(region[v]==tag&&level[v]<0){level[v]=level[c]+1;q.push_back(v);}}
+                }
+            }
+            components.push_back(std::move(q));
+        }
+        if(components.size()>1){for(auto& part:components)visit(std::move(part),depth+1);return;}
+        // BFS from a peripheral column, choose a middle level as separator.
+        int seed=components.front().back();for(int c:cols)level[c]=-1;
+        const int sweep=++epoch;std::vector<int> q{seed};level[seed]=0;
+        for(std::size_t k=0;k<q.size();++k){int c=q[k];for(auto p=a.ptr[c];p<a.ptr[c+1];++p){int r=a.row[p];if(seen_row[r]==sweep)continue;seen_row[r]=sweep;
+            for(auto t=inc.ptr[r];t<inc.ptr[r+1];++t){int v=inc.col[t];if(region[v]==tag&&level[v]<0){level[v]=level[c]+1;q.push_back(v);}}}}
+        int middle=level[q[q.size()/2]];
+        if(middle==0 || middle==level[q.back()]) {leaf(cols);return;}
+        std::vector<int> left,right,sep;
+        for(int c:cols){if(level[c]<middle)left.push_back(c);else if(level[c]>middle)right.push_back(c);else sep.push_back(c);}
+        if(left.empty()||right.empty()){leaf(cols);return;}
+        visit(std::move(left),depth+1);visit(std::move(right),depth+1);
+        // Separator is itself ordered by the induced incidence graph.
+        visit(std::move(sep),depth+1);
+    }
+};
+}
+
+QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) {
+    a.validate();
+    if(options.supernode_size<1||options.supernode_size>256||options.block_size<1||options.block_size>256||options.threads<1)
+        throw std::runtime_error("Invalid QR options");
+    QRSymbolic out;out.m=a.rows();out.n=a.n;out.input_ptr=a.ptr;out.input_row=a.row;
+    Incidence rows(a);
+    out.order.resize(a.n);std::iota(out.order.begin(),out.order.end(),0);
+    if(options.ordering==QROrdering::NestedDissection){HyperND nd(a,rows);nd.visit(out.order);out.order=std::move(nd.order);}
+    const int n=a.n,m=a.rows();out.inverse_order.resize(n);
+    for(int j=0;j<n;++j)out.inverse_order[out.order[j]]=j;
+
+    // Liu's column elimination tree of A^T A without forming the pattern.
+    out.column_parent.assign(n,-1);
+    std::vector<int> ancestor(n,-1),previous(m,-1);
+    for(int j=0;j<n;++j)for(auto p=a.ptr[out.order[j]];p<a.ptr[out.order[j]+1];++p){
+        int r=a.row[p],k=previous[r];
+        while(k>=0&&k<j){int next=ancestor[k];ancestor[k]=j;if(next<0)out.column_parent[k]=j;k=next;}
+        previous[r]=j;
+    }
+    std::vector<std::vector<int>> owned(n),children(n),update(n);
+    std::vector<int> row_first(m,n),mark(n,-1);
+    for(int r=0;r<m;++r){
+        for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)row_first[r]=std::min(row_first[r],out.inverse_order[rows.col[p]]);
+        if(row_first[r]<n)owned[row_first[r]].push_back(r);
+    }
+    // Implicit row merges: no row clique. One sorted structural R suffix per
+    // column; child suffixes are merged into their parent with a marker array.
+    for(int j=0;j<n;++j){
+        auto add=[&](int c){if(c>j&&mark[c]!=j){mark[c]=j;update[j].push_back(c);}};
+        for(int r:owned[j])for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)add(out.inverse_order[rows.col[p]]);
+        for(int child:children[j])for(int c:update[child])add(c);
+        std::sort(update[j].begin(),update[j].end());
+        const int actual=update[j].empty()?-1:update[j].front();
+        if(actual!=out.column_parent[j])throw std::logic_error("QR symbolic tree mismatch");
+        if(actual>=0)children[actual].push_back(j);
+    }
+
+    out.owner.resize(n);
+    // Exact supernodes; admit bounded extra structural storage on unary chains.
+    for(int first=0;first<n;){
+        int end=first+1;
+        while(end<n && end-first<options.supernode_size && out.column_parent[end-1]==end){
+            const auto& u=update[end-1];const auto& v=update[end];
+            bool exact=u.size()==v.size()+1 && std::equal(u.begin()+1,u.end(),v.begin());
+            bool relaxed=options.relaxed_amalgamation && children[end].size()==1 &&
+                u.size()<=v.size()+1 && v.size()+1-u.size()<=std::max<std::size_t>(4,u.size()/32);
+            if(!exact&&!relaxed)break;
+            ++end;
+        }
+        int f=static_cast<int>(out.fronts.size());out.fronts.emplace_back();
+        auto& plan=out.fronts.back();plan.first=first;plan.pivots=end-first;
+        for(int j=first;j<end;++j){
+            out.owner[j]=f;plan.columns.push_back(j);
+            for(int r:owned[j])plan.original_rows.push_back(r);
+            for(int c:update[j])if(c>=end && mark[c]!=-2-f){mark[c]=-2-f;plan.columns.push_back(c);}
+        }
+        std::sort(plan.columns.begin(),plan.columns.end());
+        plan.columns.erase(std::unique(plan.columns.begin(),plan.columns.end()),plan.columns.end());
+        first=end;
+    }
+    const int nf=static_cast<int>(out.fronts.size());
+    out.parent.assign(nf,-1);out.first_child.assign(nf,-1);out.next_child.assign(nf,-1);
+    out.r_ptr.assign(static_cast<std::size_t>(n)+1,0);
+    std::vector<int> local(n,-1);
+    for(int f=0;f<nf;++f){
+        auto& plan=out.fronts[f];const int nc=static_cast<int>(plan.columns.size());
+        for(int j=0;j<nc;++j)local[plan.columns[j]]=j;
+        for(int i=0;i<static_cast<int>(plan.original_rows.size());++i){
+            int r=plan.original_rows[i];plan.original_first.push_back(local[row_first[r]]);
+            for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)
+                plan.entries.push_back({rows.source[p],i,local[out.inverse_order[rows.col[p]]]});
+        }
+        std::sort(plan.entries.begin(),plan.entries.end(),[](auto x,auto y){return x.column<y.column||(x.column==y.column&&x.row<y.row);});
+        plan.row_bound=plan.original_rows.size();
+        std::vector<int> counts(nc,0);
+        for(int j:plan.original_first)++counts[j];
+        for(int c=out.first_child[f];c>=0;c=out.next_child[c]){
+            const auto& child=out.fronts[c];QRFrontPlan::Child cp;cp.id=c;
+            for(int j=child.pivots;j<static_cast<int>(child.columns.size());++j){
+                if(local[child.columns[j]]<0)throw std::logic_error("Missing QR separator column");
+                cp.map.push_back(local[child.columns[j]]);
+            }
+            for(int j:child.contribution_first)++counts[cp.map[j]];
+            plan.row_bound+=std::min(child.row_bound,cp.map.size());
+            plan.children.push_back(std::move(cp));
+        }
+        // Generic structural staircase simulation. Only tall updates
+        // require orthogonal compression; forward short updates unchanged.
+        plan.staircase.resize(nc);int end=0,pivot=0;
+        for(int j=0;j<nc;++j){end+=counts[j];plan.staircase[j]=end;}
+        plan.generic_rows=end;
+        auto eliminate=[&](int j){
+            int h=plan.staircase[j]-pivot;
+            if(h<=0)return false;
+            plan.work+=4.0*h*(nc-j-1)+3.0*h;
+            ++pivot;return true;
+        };
+        for(int j=0;j<plan.pivots;++j)if(eliminate(j))++plan.generic_pivots;
+        const int s=nc-plan.pivots;
+        if(s && end-pivot>s){
+            for(int j=plan.pivots;j<nc;++j)if(eliminate(j))plan.contribution_first.push_back(j-plan.pivots);
+        }else if(s){
+            int first=plan.pivots;
+            for(int r=pivot;r<end;++r){
+                while(plan.staircase[first]<=r)++first;
+                plan.contribution_first.push_back(first-plan.pivots);
+            }
+        }
+        out.max_rows=std::max(out.max_rows,plan.row_bound);out.max_columns=std::max(out.max_columns,plan.columns.size());
+        out.factor_flops+=plan.work;
+        for(int j=0;j<plan.pivots;++j)out.r_ptr[plan.first+j+1]=nc-j;
+        if(plan.pivots<nc){
+            int p=out.owner[plan.columns[plan.pivots]];out.parent[f]=p;
+            out.next_child[f]=out.first_child[p];out.first_child[p]=f;
+        }else out.roots.push_back(f);
+        for(int c:plan.columns)local[c]=-1;
+    }
+    std::partial_sum(out.r_ptr.begin(),out.r_ptr.end(),out.r_ptr.begin());
+    out.subtree_begin.resize(nf);out.subtree_size.resize(nf);out.subtree_work.resize(nf);
+    // Iterative DFS to avoid stack overflow on long elimination chains.
+    for(int root:out.roots){
+        std::vector<std::pair<int,bool>> stack{{root,false}};
+        while(!stack.empty()){
+            auto [f,exit]=stack.back();stack.pop_back();
+            if(!exit){out.subtree_begin[f]=static_cast<int>(out.postorder.size());stack.emplace_back(f,true);
+                for(int c=out.first_child[f];c>=0;c=out.next_child[c])stack.emplace_back(c,false);
+            }else{
+                out.postorder.push_back(f);out.subtree_size[f]=static_cast<int>(out.postorder.size())-out.subtree_begin[f];
+                out.subtree_work[f]=out.fronts[f].work;for(int c=out.first_child[f];c>=0;c=out.next_child[c])out.subtree_work[f]+=out.subtree_work[c];
+            }
+        }
+    }
+    return out;
+}
+} // namespace mf

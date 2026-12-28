@@ -13,6 +13,7 @@
 #include "factor_options.h"
 #include "pivot_factor.h"
 #include "solve_plan.h"
+#include "qr_factor.h"
 
 #include <array>
 
@@ -95,6 +96,7 @@ class Factor : public CholeskyFactor {
 public:
     void factorize(const Matrix& matrix,const Symbolic& symbolic) {
         plan_=nullptr;
+        mode_=Factorization::LLT;
         CholeskyFactor::factorize(matrix,symbolic);
         mode_=Factorization::LLT;
         plan_=&symbolic;
@@ -107,6 +109,11 @@ public:
     void factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,const FactorOptions& options);
     std::vector<double> solve(const std::vector<double>& rhs) const;
     FactorStatistics statistics() const;
+    // QR accepts arbitrary rectangular CSC. The QRSymbolic plan must outlive
+    // this factor; permutations are internal and solves use original coordinates.
+    void factorize(const GeneralMatrix&,const QRSymbolic&,const QROptions& options={});
+    const QRFactor& qr() const;
+    QRFactor& qr();
 
 private:
     // The pivot backend retains a pointer to its input, so copying/moving
@@ -115,6 +122,7 @@ private:
     const Symbolic* plan_=nullptr;
     GeneralMatrix expanded_;
     PivotFactor pivot_;
+    QRFactor qr_;
 public:
     Factor()=default;
     Factor(const Factor&)=delete;

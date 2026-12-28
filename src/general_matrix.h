@@ -14,7 +14,7 @@
 namespace mf {
 
 /**
- * @brief Owns a real square sparse matrix without a symmetry assumption.
+ * @brief Owns a real rectangular sparse matrix without a symmetry assumption.
  *
  * Columns are sorted and duplicate-free; exact zeros are omitted. GENERAL
  * Matrix Market values are never averaged or mirrored. SYMMETRIC input is
@@ -26,6 +26,13 @@ struct GeneralMatrix {
     std::vector<std::size_t> ptr;
     std::vector<int>         row;
     memory::Values          value;
+    // -1 preserves the historical square-matrix construction API (n only).
+    int m = -1;
+    int rows() const { return m == -1 ? n : m; }
+    bool square() const { return rows() == n; }
+    void validate() const;
+    GeneralMatrix transpose() const;
+    std::vector<double> multiply_transpose(const std::vector<double>& x) const;
 
     // Full numerical import or explicit expansion of a canonical symmetric matrix
     static GeneralMatrix read_market(const std::string& path);
