@@ -11,6 +11,7 @@
  * substitution reuses CSC row lists without changing persistent factor storage.
  */
 #include "dense_panel.h"
+#include "math/packed_lower.h"
 
 #include <algorithm>
 #include <cmath>
@@ -37,13 +38,13 @@ static void transfer_packed_panel(int size, int width, double* const* columns, c
     // The first column is complete, and width-one fronts have no panel to add
     const int first=Add ? 1 : 0;
     if (width <= first) { return; }
+    const PackedLower lower{packed,origin};
     auto scalar_rows = [&](int begin, int last, int first_column) {
         for (int r = begin; r < last; ++r) {
-            const std::size_t row = static_cast<std::size_t>(origin+r-first);
-            const std::size_t base = row*(row+1)/2+origin;
+            const double* const source = lower.row(r-first);
             for (int j = first_column; j < width && j <= r; ++j) {
-                if constexpr (Add) { columns[j][r-j] += packed[base+j-first]; }
-                else { columns[j][r-j] = packed[base+j-first]; }
+                if constexpr (Add) { columns[j][r-j] += source[j-first]; }
+                else { columns[j][r-j] = source[j-first]; }
             }
         }
     };
@@ -53,11 +54,11 @@ static void transfer_packed_panel(int size, int width, double* const* columns, c
     scalar_rows(first,std::min(size,4),first);
     r = 4;
     auto tile = [&](int row, int column, int stored_columns) {
-        const std::size_t a = static_cast<std::size_t>(origin+row-first);
-        const __m256d x0 = _mm256_loadu_pd(packed+a*(a+1)/2+origin+column-first);
-        const __m256d x1 = _mm256_loadu_pd(packed+(a+1)*(a+2)/2+origin+column-first);
-        const __m256d x2 = _mm256_loadu_pd(packed+(a+2)*(a+3)/2+origin+column-first);
-        const __m256d x3 = _mm256_loadu_pd(packed+(a+3)*(a+4)/2+origin+column-first);
+        const int r0 = row-first, c0 = column-first;
+        const __m256d x0 = _mm256_loadu_pd(lower.row(r0)+c0);
+        const __m256d x1 = _mm256_loadu_pd(lower.row(r0+1)+c0);
+        const __m256d x2 = _mm256_loadu_pd(lower.row(r0+2)+c0);
+        const __m256d x3 = _mm256_loadu_pd(lower.row(r0+3)+c0);
         const __m256d t0 = _mm256_unpacklo_pd(x0,x1);
         const __m256d t1 = _mm256_unpackhi_pd(x0,x1);
         const __m256d t2 = _mm256_unpacklo_pd(x2,x3);

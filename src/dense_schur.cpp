@@ -9,10 +9,11 @@
  * Neither variant changes pivots, fronts or the numerical factor representation.
  */
 #include "dense.h"
+#include "math/finite.h"
+#include "math/packed_lower.h"
 
 #include <algorithm>
 #include <atomic>
-#include <limits>
 #include <stdexcept>
 #include <cmath>
 #include <cstddef>
@@ -38,19 +39,19 @@ static void rank_k_subtract_packed6_impl(
     std::vector<double>& scratch,
     const double* signs
 ) {
+    const PackedLower lower{packed,origin};
     auto fallback = [&] {
         if constexpr (!Checked) {
             rank_k_subtract(n,k,columns,packed,origin);
         } else {
             for (int r=0;r<n;++r) {
-                const auto row=static_cast<std::size_t>(origin+r);
-                double* target=packed+row*(row+1)/2+origin;
+                double* target=lower.row(r);
                 for (int c=0;c<=r;++c) {
                     double value=target[c];
                     for (int p=0;p<k;++p) {
                         value-=(signs ? signs[p]*columns[p][r] : columns[p][r])*columns[p][c];
                     }
-                    if (!std::isfinite(value)) { throw std::runtime_error("Nonfinite normalized Schur update"); }
+                    if (!all_finite(value)) { throw std::runtime_error("Nonfinite normalized Schur update"); }
                     target[c]=value;
                 }
             }
@@ -111,10 +112,7 @@ static void rank_k_subtract_packed6_impl(
         int j = 0;
         if (i + 6 <= n) {
             double* target[6];
-            for (int r = 0; r < 6; ++r) {
-                const std::size_t row = static_cast<std::size_t>(origin + i + r);
-                target[r] = packed + row * (row + 1) / 2 + origin;
-            }
+            for (int r = 0; r < 6; ++r) { target[r] = lower.row(i + r); }
             const double* a_panel = a_data + static_cast<std::size_t>(i / 6) * a_stride;
             for (; j + 8 <= i; j += 8) {
                 __m256d c00 = _mm256_loadu_pd(target[0] + j + 0);
@@ -157,14 +155,7 @@ static void rank_k_subtract_packed6_impl(
                     b += 8;
                 }
                 if constexpr (Checked) {
-                    const auto signbit=_mm256_set1_pd(-0.0);
-                    const auto limit=_mm256_set1_pd(std::numeric_limits<double>::max());
-                    auto finite=[&](__m256d x) {
-                        return _mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd(signbit,x),limit,_CMP_LE_OQ))==15;
-                    };
-                    if (!(finite(c00)&&finite(c01)&&finite(c10)&&finite(c11)&&
-                          finite(c20)&&finite(c21)&&finite(c30)&&finite(c31)&&
-                          finite(c40)&&finite(c41)&&finite(c50)&&finite(c51))) {
+                    if (!all_finite(c00,c01,c10,c11,c20,c21,c30,c31,c40,c41,c50,c51)) {
                         invalid.store(true,std::memory_order_relaxed);
                         return;
                     }
@@ -189,8 +180,7 @@ static void rank_k_subtract_packed6_impl(
         // not scan the original rank-strided columns for its entire width.
         const double* a_panel=a_data+static_cast<std::size_t>(tile)*a_stride;
         for (int r=i;r<i+6 && r<n;++r) {
-            const std::size_t row=static_cast<std::size_t>(origin+r);
-            double* target=packed+row*(row+1)/2+origin;
+            double* target=lower.row(r);
             const double* ar=a_panel+(r-i);
             int c=j;
             for (;c+4<=r+1;c+=4) {
@@ -203,9 +193,7 @@ static void rank_k_subtract_packed6_impl(
                     b+=8;
                 }
                 if constexpr (Checked) {
-                    const auto signbit=_mm256_set1_pd(-0.0);
-                    const auto limit=_mm256_set1_pd(std::numeric_limits<double>::max());
-                    if (_mm256_movemask_pd(_mm256_cmp_pd(_mm256_andnot_pd(signbit,value),limit,_CMP_LE_OQ))!=15) {
+                    if (!all_finite(value)) {
                         invalid.store(true,std::memory_order_relaxed);
                         return;
                     }
@@ -222,7 +210,7 @@ static void rank_k_subtract_packed6_impl(
                     b+=8;
                 }
                 if constexpr (Checked) {
-                    if (!std::isfinite(value)) { invalid.store(true,std::memory_order_relaxed); return; }
+                    if (!all_finite(value)) { invalid.store(true,std::memory_order_relaxed); return; }
                 }
                 target[c]=value;
             }

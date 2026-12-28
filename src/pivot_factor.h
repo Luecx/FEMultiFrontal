@@ -9,6 +9,7 @@
 #pragma once
 
 #include "factor_options.h"
+#include "math/pivot_block.h"
 #include "memory.h"
 #include "general_matrix.h"
 #include "symbolic.h"
@@ -20,14 +21,13 @@
 namespace mf {
 
 /**
- * @brief One accepted scalar or two-variable numerical elimination block.
+ * @brief One accepted numerical elimination block of the general LU.
  *
  * Row and column IDs refer to the structurally permuted input coordinates.
- * A symmetric block is D in LDLT; a general block belongs to U. Lower values
- * store normalized multipliers. General upper entries retain the raw pivot-row
- * coupling; symmetric substitution instead uses D and the transpose of L.
+ * The diagonal block belongs to U. Lower values store normalized multipliers,
+ * and upper entries retain the raw pivot-row coupling.
  */
-struct PivotBlock {
+struct GeneralPivot {
     int size = 1;
     std::array<int, 2> rows{-1, -1};
     std::array<int, 2> columns{-1, -1};
@@ -47,13 +47,12 @@ struct PivotBlock {
  * row list, while their multiplier values occupy separate ranges.
  * Scalar pivots store one coefficient per row; 2x2 pivots store two.
  * When normalized is true, these coefficients are W=L B, where D=B J B^T.
- * diagonal always retains the original D block for inertia and diagnostics.
+ * d always retains the original D block for inertia and diagnostics.
  * This avoids per-pivot heap allocations in the blocked LDLT path.
  */
 struct PackedSymmetricPivot {
-    int size = 1;
+    PivotBlock d;
     std::array<int, 2> rows{-1, -1};
-    std::array<double, 4> diagonal{};
     std::size_t lower_begin = 0;
     std::size_t value_begin = 0;
     std::size_t lower_count = 0;
@@ -87,10 +86,10 @@ struct PivotFactor {
     std::size_t normalized_panel_pivots = 0;
 
     // Independent general LU pivot records.
-    std::vector<PivotBlock> blocks;
+    std::vector<GeneralPivot> blocks;
 
     // Blocked symmetric LDLT: contiguous metadata, row IDs, and multipliers.
-    // The one/two values per row depend on PackedSymmetricPivot::size.
+    // The one/two values per row depend on PackedSymmetricPivot::d.size.
     engine::SolvePlan solve_plan;
     std::vector<PackedSymmetricPivot> packed_blocks;
     memory::UninitializedIndices packed_lower_rows;

@@ -7,12 +7,13 @@
  * with shared right-hand panels, including holes from delayed pivots.
  */
 #include "ldlt_schur.h"
+#include "math/finite.h"
+#include "math/packed_lower.h"
 
 #include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <cstddef>
-#include <limits>
 #include <stdexcept>
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
@@ -35,6 +36,39 @@ void rank_k_ldlt_tiled(int origin, int dim, const std::vector<int>& active,
     // nonfinite output; the caller throws after the implicit taskgroup joins.
     std::atomic<bool> nonfinite{false};
 
+    const PackedLower lower{packed,origin};
+
+#if defined(__AVX2__) && defined(__FMA__)
+    // Update Rows rows and NR contiguous columns. The fixed row count lets the
+    // compiler unroll the loops and keep all accumulators in registers. All
+    // checks come before the first store, for the same reason.
+    auto update_rows = [&]<int Rows>(double* const* target, const int* row, int col) {
+        __m256d acc0[Rows], acc1[Rows];
+        for (int r = 0; r < Rows; ++r) {
+            acc0[r] = _mm256_loadu_pd(target[r]+col);
+            acc1[r] = _mm256_loadu_pd(target[r]+col+4);
+        }
+        for (int p = 0; p < rank; ++p) {
+            const std::size_t offset = static_cast<std::size_t>(p) * dim;
+            const __m256d u0 = _mm256_loadu_pd(right+offset+col);
+            const __m256d u1 = _mm256_loadu_pd(right+offset+col+4);
+            for (int r = 0; r < Rows; ++r) {
+                const __m256d multiplier = _mm256_set1_pd(left[offset+row[r]]);
+                acc0[r] = _mm256_fnmadd_pd(multiplier,u0,acc0[r]);
+                acc1[r] = _mm256_fnmadd_pd(multiplier,u1,acc1[r]);
+            }
+        }
+        bool valid = true;
+        for (int r = 0; r < Rows; ++r) { valid &= all_finite(acc0[r],acc1[r]); }
+        if (!valid) { return false; }
+        for (int r = 0; r < Rows; ++r) {
+            _mm256_storeu_pd(target[r]+col,acc0[r]);
+            _mm256_storeu_pd(target[r]+col+4,acc1[r]);
+        }
+        return true;
+    };
+#endif
+
     auto update_tile = [&](int tile) {
         const int first = tile * MR;
         const int row_count = std::min(MR, count - first);
@@ -42,8 +76,7 @@ void rank_k_ldlt_tiled(int origin, int dim, const std::vector<int>& active,
         int row[MR] = {};
         for (int r = 0; r < row_count; ++r) {
             row[r] = active[first+r];
-            const std::size_t physical = static_cast<std::size_t>(origin + row[r]);
-            target[r] = packed + physical * (physical + 1) / 2 + origin;
+            target[r] = lower.row(row[r]);
         }
 
         int j = 0;
@@ -61,38 +94,22 @@ void rank_k_ldlt_tiled(int origin, int dim, const std::vector<int>& active,
                         const std::size_t offset = static_cast<std::size_t>(p) * dim;
                         v -= left[offset + row[r]] * right[offset + col];
                     }
-                    if (!std::isfinite(v)) { nonfinite.store(true,std::memory_order_relaxed); return; }
+                    if (!all_finite(v)) { nonfinite.store(true,std::memory_order_relaxed); return; }
                     target[r][col] = v;
                 }
                 ++j;
                 continue;
             }
-            __m256d acc0[MR], acc1[MR];
-            for (int r = 0; r < row_count; ++r) {
-                acc0[r] = _mm256_loadu_pd(target[r]+col);
-                acc1[r] = _mm256_loadu_pd(target[r]+col+4);
+            bool valid = true;
+            switch (row_count) {
+                case 1: valid = update_rows.template operator()<1>(target,row,col); break;
+                case 2: valid = update_rows.template operator()<2>(target,row,col); break;
+                case 3: valid = update_rows.template operator()<3>(target,row,col); break;
+                case 4: valid = update_rows.template operator()<4>(target,row,col); break;
+                case 5: valid = update_rows.template operator()<5>(target,row,col); break;
+                case 6: valid = update_rows.template operator()<6>(target,row,col); break;
             }
-            for (int p = 0; p < rank; ++p) {
-                const std::size_t offset = static_cast<std::size_t>(p) * dim;
-                const __m256d u0 = _mm256_loadu_pd(right+offset+col);
-                const __m256d u1 = _mm256_loadu_pd(right+offset+col+4);
-                for (int r = 0; r < row_count; ++r) {
-                    const __m256d multiplier = _mm256_set1_pd(left[offset+row[r]]);
-                    acc0[r] = _mm256_fnmadd_pd(multiplier,u0,acc0[r]);
-                    acc1[r] = _mm256_fnmadd_pd(multiplier,u1,acc1[r]);
-                }
-            }
-            const __m256d limit = _mm256_set1_pd(std::numeric_limits<double>::max());
-            const __m256d sign = _mm256_set1_pd(-0.0);
-            for (int r = 0; r < row_count; ++r) {
-                const __m256d check0 = _mm256_cmp_pd(_mm256_andnot_pd(sign,acc0[r]),limit,_CMP_LE_OQ);
-                const __m256d check1 = _mm256_cmp_pd(_mm256_andnot_pd(sign,acc1[r]),limit,_CMP_LE_OQ);
-                if (_mm256_movemask_pd(check0) != 15 || _mm256_movemask_pd(check1) != 15) {
-                    nonfinite.store(true,std::memory_order_relaxed); return;
-                }
-                _mm256_storeu_pd(target[r]+col,acc0[r]);
-                _mm256_storeu_pd(target[r]+col+4,acc1[r]);
-            }
+            if (!valid) { nonfinite.store(true,std::memory_order_relaxed); return; }
             j += NR;
         }
 #endif
@@ -110,7 +127,7 @@ void rank_k_ldlt_tiled(int origin, int dim, const std::vector<int>& active,
                 }
             }
             for (int r = 0; r < row_count; ++r) {
-                if (!std::isfinite(values[r])) { nonfinite.store(true,std::memory_order_relaxed); return; }
+                if (!all_finite(values[r])) { nonfinite.store(true,std::memory_order_relaxed); return; }
                 target[r][col] = values[r];
             }
         }
@@ -125,7 +142,7 @@ void rank_k_ldlt_tiled(int origin, int dim, const std::vector<int>& active,
                     const std::size_t offset = static_cast<std::size_t>(p)*dim;
                     v -= left[offset+row[r]] * right[offset+col];
                 }
-                if (!std::isfinite(v)) { nonfinite.store(true,std::memory_order_relaxed); return; }
+                if (!all_finite(v)) { nonfinite.store(true,std::memory_order_relaxed); return; }
                 target[r][col] = v;
             }
         }

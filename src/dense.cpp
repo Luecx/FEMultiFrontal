@@ -7,6 +7,7 @@
  * vectorized by the compiler without an external numerical library.
  */
 #include "dense.h"
+#include "math/packed_lower.h"
 
 #include <cstddef>
 
@@ -25,14 +26,13 @@ namespace mf::dense {
  */
 void rank_one_subtract(int n, const double* x, double* packed, int origin) {
     // Apply the scalar pivot's Schur update to each lower-triangular row
-    std::size_t offset = static_cast<std::size_t>(origin) * (origin + 1) / 2 + origin;
+    const PackedLower lower{packed, origin};
     for (int i = 0; i < n; ++i) {
         const double scale = x[i];
-        double*      target = packed + offset;
+        double*      target = lower.row(i);
         for (int j = 0; j <= i; ++j) {
             target[j] -= scale * x[j];
         }
-        offset += static_cast<std::size_t>(origin + i) + 1;
     }
 }
 
@@ -51,16 +51,15 @@ void rank_k_subtract(int n, int k, const double* const* columns, double* packed,
         return;
     }
 
+    const PackedLower lower{packed, origin};
+
     // Process four packed rows together to reuse each loaded vector across rows
     for (int i = 0; i < n; i += 4) {
         int j = 0;
 #if defined(__AVX2__) && defined(__FMA__)
         if (i + 4 <= n) {
             double* target[4];
-            for (int r = 0; r < 4; ++r) {
-                const std::size_t row = static_cast<std::size_t>(origin + i + r);
-                target[r] = packed + row * (row + 1) / 2 + origin;
-            }
+            for (int r = 0; r < 4; ++r) { target[r] = lower.row(i + r); }
             for (; j + 8 <= i; j += 8) {
                 // Accumulate eight entries in each of four rows without intermediate stores
                 __m256d c00 = _mm256_loadu_pd(target[0] + j);
@@ -73,12 +72,13 @@ void rank_k_subtract(int n, int k, const double* const* columns, double* packed,
                 __m256d c31 = _mm256_loadu_pd(target[3] + j + 4);
                 for (int p = 0; p < k; ++p) {
                     const double* x = columns[p];
+                    const double* y = x + i;
                     const __m256d b0 = _mm256_loadu_pd(x + j);
                     const __m256d b1 = _mm256_loadu_pd(x + j + 4);
-                    const __m256d a0 = _mm256_set1_pd(x[i]);
-                    const __m256d a1 = _mm256_set1_pd(x[i + 1]);
-                    const __m256d a2 = _mm256_set1_pd(x[i + 2]);
-                    const __m256d a3 = _mm256_set1_pd(x[i + 3]);
+                    const __m256d a0 = _mm256_set1_pd(y[0]);
+                    const __m256d a1 = _mm256_set1_pd(y[1]);
+                    const __m256d a2 = _mm256_set1_pd(y[2]);
+                    const __m256d a3 = _mm256_set1_pd(y[3]);
                     c00 = _mm256_fnmadd_pd(a0, b0, c00);
                     c01 = _mm256_fnmadd_pd(a0, b1, c01);
                     c10 = _mm256_fnmadd_pd(a1, b0, c10);
@@ -102,8 +102,7 @@ void rank_k_subtract(int n, int k, const double* const* columns, double* packed,
 
         // Finish the diagonal band, partial row group, or portable fallback
         for (int r = i; r < i + 4 && r < n; ++r) {
-            const std::size_t row = static_cast<std::size_t>(origin + r);
-            double* target = packed + row * (row + 1) / 2 + origin;
+            double* target = lower.row(r);
             for (int c = j; c <= r; ++c) {
                 double v = target[c];
                 for (int p = 0; p < k; ++p) {
