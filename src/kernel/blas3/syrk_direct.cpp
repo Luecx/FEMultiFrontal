@@ -1,7 +1,7 @@
 #include "kernel/blas3/syrk_direct.h"
 
 #include "dense.h"
-#include "kernel/blas3/tile.h"
+#include "kernel/tile.h"
 #include "math/finite.h"
 
 #include <stdexcept>

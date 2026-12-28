@@ -1,6 +1,6 @@
 #include "kernel/blas3/trsm.h"
 
-#include "kernel/blas3/tile.h"
+#include "kernel/tile.h"
 
 namespace mf::kernel {
 

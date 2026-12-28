@@ -1,6 +1,6 @@
 #include "kernel/blas3/gemmt_rows.h"
 
-#include "kernel/blas3/tile.h"
+#include "kernel/tile.h"
 #include "math/finite.h"
 
 #include <cstddef>

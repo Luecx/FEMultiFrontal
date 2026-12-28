@@ -1,8 +1,8 @@
 #include "kernel/blas3/syrk_tiled.h"
 
 #include "kernel/blas3/syrk_direct.h"
-#include "kernel/blas3/tile.h"
 #include "kernel/parallel_rows.h"
+#include "kernel/tile.h"
 #include "math/finite.h"
 
 #include <algorithm>
