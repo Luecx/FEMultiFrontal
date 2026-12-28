@@ -13,6 +13,7 @@
 #include "factor.h"
 #include "solve_engine.h"
 #include "dense.h"
+#include "kernel/blas1/axpy_indexed.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
 #include "kernel/blas3/syrk.h"
@@ -444,8 +445,9 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
     // elimination tree, so independent subtrees cannot update one another.
     auto forward = [&](int c, double* work) {
         const std::size_t begin = symbolic.ptr[c];
-        dense::forward_column(c,static_cast<int>(symbolic.ptr[c+1]-begin-1),
-            symbolic.row.data()+begin+1,value.data()+begin+1,value[begin],work);
+        work[c] /= value[begin];
+        kernel::axpy_indexed(static_cast<int>(symbolic.ptr[c+1]-begin-1),-work[c],
+            value.data()+begin+1,symbolic.row.data()+begin+1,work);
     };
     // Add private RHS entries at the same point as the scalar algorithm. A
     // group cannot cross a frontier branch because every link has one child.

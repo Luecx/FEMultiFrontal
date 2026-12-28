@@ -12,6 +12,7 @@
 #include "solve_engine.h"
 #include "blocked_ldlt.h"
 #include "dense.h"
+#include "kernel/blas1/axpy_indexed.h"
 #include "dense_panel.h"
 #include "math/pivot_root.h"
 
@@ -401,9 +402,10 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
                         continue;
                     }
                     const double root=std::sqrt(std::abs(block.d(0,0)));
-                    dense::forward_column(block.rows[0],static_cast<int>(block.lower_count),
-                        packed_lower_rows.data()+block.lower_begin,
-                        packed_lower_values.data()+block.value_begin,root,work);
+                    work[block.rows[0]]/=root;
+                    kernel::axpy_indexed(static_cast<int>(block.lower_count),-work[block.rows[0]],
+                        packed_lower_values.data()+block.value_begin,
+                        packed_lower_rows.data()+block.lower_begin,work);
                 } else {
                     const auto root=pivot_root(block.d);
                     if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }
@@ -420,10 +422,9 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
             }
             const double a = work[block.rows[0]];
             if (block.d.size == 1) {
-                for (std::size_t p = 0; p < block.lower_count; ++p) {
-                    work[packed_lower_rows[block.lower_begin + p]] -=
-                        packed_lower_values[block.value_begin + p] * a;
-                }
+                kernel::axpy_indexed(static_cast<int>(block.lower_count),-a,
+                    packed_lower_values.data()+block.value_begin,
+                    packed_lower_rows.data()+block.lower_begin,work);
             } else {
                 const double b = work[block.rows[1]];
                 for (std::size_t p = 0; p < block.lower_count; ++p) {
