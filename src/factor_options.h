@@ -26,5 +26,6 @@ struct FactorStatistics {
     double minimum_pivot=0.0;
     std::size_t normalized_panel_pivots=0, blocked_panels=0, relaxed_groups=0;
     std::size_t fast_path_pivots=0, fallback_searches=0;
+    std::size_t solve_tasks=0;
 };
 } // namespace mf

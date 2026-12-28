@@ -55,8 +55,8 @@ struct BlockFront : engine::PackedContribution {
 // appended into shared front-local arrays, with no allocations per pivot.
 struct FrontPivotRecords {
     std::vector<PackedSymmetricPivot> blocks;
-    std::vector<int> lower_rows;
-    std::vector<double> lower_values;
+    memory::UninitializedIndices lower_rows;
+    memory::UninitializedValues lower_values;
 };
 
 // Each accepted scalar column of a 1x1/2x2 pivot is stored independently.
@@ -267,6 +267,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     }
     factor.matrix = &input;
     factor.blocks.clear();
+    factor.solve_plan={};
     factor.packed_blocks.clear();
     factor.packed_lower_rows.clear();
     factor.packed_lower_values.clear();
@@ -466,7 +467,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         // Check the assembled row union, which includes delays from every
         // child, before using the first child's contribution as the buffer.
         const int first_child = symbolic.first_child[bottom];
-        if (serial && !inherited && first_child != -1 &&
+        if (!inherited && first_child != -1 &&
             front.rows == contributions[first_child].rows) {
             front = std::move(contributions[first_child]);
             contributions[first_child] = BlockFront{};
@@ -982,29 +983,23 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             if (!has_zero) { has_zero=std::find(q,end,0.0)!=end; }
                             if (!has_zero) {
                                 recorded_values.insert(recorded_values.end(),begin,end);
-                                if (!serial) {
-                                    for (int r=j+1;r<m;++r) {
-                                        recorded_rows.push_back(front.rows[active[r]]);
-                                    }
-                                }
                             } else {
                                 for (int r=j+1; r<m; ++r) {
                                     const double l=trial_columns[j][r-j];
                                     if (l!=0.0) {
-                                        if (!serial) { recorded_rows.push_back(front.rows[active[r]]); }
                                         recorded_values.push_back(l);
                                     }
                                 }
                             }
                             block.lower_count=recorded_values.size()-block.value_begin;
-                            if (serial && block.lower_count==static_cast<std::size_t>(m-j-1)) {
+                            if (block.lower_count==static_cast<std::size_t>(m-j-1)) {
                                 if (first_shared==-1) {
                                     first_shared=j+1;
                                     shared_begin=recorded_rows.size();
                                     for (int r=j+1;r<m;++r) { recorded_rows.push_back(front.rows[active[r]]); }
                                 }
                                 block.lower_begin=shared_begin+static_cast<std::size_t>(j+1-first_shared);
-                            } else if (serial) {
+                            } else {
                                 for (int r=j+1;r<m;++r) {
                                     if (trial_columns[j][r-j]!=0.0) {
                                         recorded_rows.push_back(front.rows[active[r]]);
@@ -1299,14 +1294,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             }
             // Any contiguous tail can travel by ownership transfer. A parent
             // that assembles it by extend-add reads the live origin directly.
-            const int parent = symbolic.parent[owner];
             if (!active.empty() &&
                 active.size() == static_cast<std::size_t>(width - active.front()) &&
-                front.origin + active.front() <= front.stride/2 &&
-                (serial || (symbolic.reuse_child[parent] == owner &&
-                            std::equal(output.rows.begin(),output.rows.end(),
-                                symbolic.row.begin()+symbolic.ptr[parent],
-                                symbolic.row.begin()+symbolic.ptr[parent+1])))) {
+                front.origin + active.front() <= front.stride/2) {
                 const auto move_started = profile ? Clock::now() : Clock::time_point{};
                 output.origin = front.origin + active.front();
                 output.stride = front.stride;
@@ -1386,8 +1376,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     driver.execute(factor.threads,true,run_nodes);
 
     const auto finalize_started = profile ? Clock::now() : Clock::time_point{};
-    // Finalize the pivot headers in postorder. Parallel fronts also merge
-    // their private multiplier buffers in this order.
+    // Finalize the pivot headers in postorder. Parallel fronts pack their
+    // private multiplier buffers into disjoint postorder intervals.
     std::size_t block_total = 0, row_total = 0, value_total = 0;
     for (const auto& record : records) {
         block_total += record.blocks.size();
@@ -1395,9 +1385,48 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         value_total += record.lower_values.size();
     }
     factor.packed_blocks.reserve(block_total);
+    const bool prepare_solve=!serial && value_total>=engine::min_parallel_solve_values;
+    std::vector<int> pivot_owners;
+    if (prepare_solve) { pivot_owners.reserve(block_total); }
+    std::vector<std::size_t> row_offsets, value_offsets;
     if (!serial) {
-        factor.packed_lower_rows.reserve(row_total);
-        factor.packed_lower_values.reserve(value_total);
+        row_offsets.resize(n);
+        value_offsets.resize(n);
+        std::vector<int> pack_owners;
+        pack_owners.reserve(front_groups.count);
+        std::size_t row_cursor=0, value_cursor=0;
+        for (int owner : symbolic.postorder) {
+            const auto& record=records[owner];
+            row_offsets[owner]=row_cursor;
+            value_offsets[owner]=value_cursor;
+            row_cursor+=record.lower_rows.size();
+            value_cursor+=record.lower_values.size();
+            if (!record.lower_rows.empty() || !record.lower_values.empty()) {
+                pack_owners.push_back(owner);
+            }
+        }
+        // Each job initializes a disjoint interval; no serial zero-fill.
+        factor.packed_lower_rows.resize(row_total);
+        factor.packed_lower_values.resize(value_total);
+        auto* const target_rows=factor.packed_lower_rows.data();
+        auto* const target_values=factor.packed_lower_values.data();
+#ifdef _OPENMP
+#pragma omp parallel for schedule(dynamic,4) num_threads(factor.threads)
+#endif
+        for (int p=0; p<static_cast<int>(pack_owners.size()); ++p) {
+            const int owner=pack_owners[p];
+            auto& record=records[owner];
+            if (!record.lower_rows.empty()) {
+                std::copy(record.lower_rows.begin(),record.lower_rows.end(),
+                          target_rows+row_offsets[owner]);
+            }
+            if (!record.lower_values.empty()) {
+                std::copy(record.lower_values.begin(),record.lower_values.end(),
+                          target_values+value_offsets[owner]);
+            }
+            memory::UninitializedIndices{}.swap(record.lower_rows);
+            memory::UninitializedValues{}.swap(record.lower_values);
+        }
     }
     for (int owner : symbolic.postorder) {
         factor.fast_path_pivots += fast_pivots[owner];
@@ -1409,14 +1438,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         factor.blocked_panels += panels[owner];
         factor.grouped_fronts += groups[owner];
         const auto& record = records[owner];
-        const std::size_t row_offset = serial ? 0 : factor.packed_lower_rows.size();
-        const std::size_t value_offset = serial ? 0 : factor.packed_lower_values.size();
-        if (!serial) {
-            factor.packed_lower_rows.insert(factor.packed_lower_rows.end(),
-                                            record.lower_rows.begin(), record.lower_rows.end());
-            factor.packed_lower_values.insert(factor.packed_lower_values.end(),
-                                              record.lower_values.begin(), record.lower_values.end());
-        }
+        const std::size_t row_offset = serial ? 0 : row_offsets[owner];
+        const std::size_t value_offset = serial ? 0 : value_offsets[owner];
         for (auto block : record.blocks) {
             block.lower_begin += row_offset;
             block.value_begin += value_offset;
@@ -1446,6 +1469,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     factor.minimum_pivot,std::abs(large)*scale,std::abs(small)*scale});
             }
             factor.packed_blocks.push_back(block);
+            if (prepare_solve) { pivot_owners.push_back(owner); }
         }
     }
     if (factor.rank == 0) { factor.minimum_pivot = 0.0; }
@@ -1496,6 +1520,58 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             sum_count(segmented_extend_add_sources),
             sum_count(segmented_extend_add_rows),sum_count(normalized_attempts),
             sum_count(normalized_accepted),sum_count(normalized_pivots),sum(normalized_schur_flops));
+    }
+    if (prepare_solve) {
+        auto plan=engine::make_solve_plan(symbolic,factor.threads,factor.packed_blocks.size(),
+            [&](std::size_t i) { return pivot_owners[i]; },
+            [&](std::size_t i) {
+                const auto& block=factor.packed_blocks[i];
+                return block.lower_count*block.size;
+            });
+        if (plan.parallel()) {
+            // Validate actual factor dependencies rather than assuming that
+            // symbolic variable IDs survived dynamic pivoting unchanged.
+            // A deflated variable has no pivot and is zero in backward solve.
+            const auto& blocks=factor.packed_blocks;
+            std::vector<std::size_t> pivot_of(n,blocks.size());
+            bool valid=true;
+            for (std::size_t i=0;i<blocks.size();++i) {
+                for (int j=0;j<blocks[i].size;++j) {
+                    const int row=blocks[i].rows[j];
+                    if (row<0 || row>=n || pivot_of[row]!=blocks.size()) {
+                        valid=false; break;
+                    }
+                    pivot_of[row]=i;
+                }
+                if (!valid) { break; }
+            }
+            for (std::size_t i=blocks.size();valid && i>0;) {
+                const auto bi=--i;
+                const auto& block=blocks[bi];
+                const int group=plan.unit_group[bi];
+                auto count=block.lower_count;
+                // Adjacent normalized panels share row suffixes. The next
+                // block already validated that suffix in reverse traversal.
+                if (count>0 && bi+1<blocks.size() &&
+                    plan.unit_group[bi+1]==group &&
+                    blocks[bi+1].lower_begin==block.lower_begin+1 &&
+                    blocks[bi+1].lower_count==count-1) {
+                    count=1;
+                }
+                for (std::size_t p=0;p<count;++p) {
+                    const int row=factor.packed_lower_rows[block.lower_begin+p];
+                    if (row<0 || row>=n) { valid=false; break; }
+                    const auto target=pivot_of[row];
+                    if (target==blocks.size()) { continue; }
+                    const int target_group=plan.unit_group[target];
+                    if (target<=bi || (target_group!=-1 && target_group!=group)) {
+                        valid=false; break;
+                    }
+                }
+            }
+            // Conservative fallback if an unexpected dependency crosses a cut.
+            if (valid) { factor.solve_plan=std::move(plan); }
+        }
     }
     factor.ready = true;
 }

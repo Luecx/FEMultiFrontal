@@ -9,6 +9,7 @@
  * choices and symmetric two-variable pivots.
  */
 #include "pivot_factor.h"
+#include "solve_engine.h"
 #include "blocked_ldlt.h"
 #include "dense.h"
 #include "dense_panel.h"
@@ -65,6 +66,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         return;
     }
     // Validate mode, tolerances and the structural ownership contract
+    solve_plan={};
     ready = false;
     if (rank_tolerance <= 0.0 || !std::isfinite(rank_tolerance) || pivot_tolerance <= 0.0 ||
         pivot_tolerance > 0.5 || !std::isfinite(pivot_tolerance) || threads < 1 ||
@@ -363,8 +365,10 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
     }
     // The blocked symmetric path stores its factors as contiguous arrays,
     // avoiding per-pivot vector allocations and reducing scalar-pivot storage.
+    std::vector<double> x(matrix->n,0.0);
     if (kind == Kind::Symmetric) {
-        for (std::size_t bi=0;bi<packed_blocks.size();++bi) {
+        const auto forward_range=[&](std::size_t begin,std::size_t end,double* work) {
+        for (std::size_t bi=begin;bi<end;++bi) {
             const auto& block=packed_blocks[bi];
             if (block.normalized) {
                 if (block.size==1) {
@@ -373,7 +377,7 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
                     // without building a new row map or copying W columns.
                     constexpr int limit=8;
                     int width=1;
-                    while (width<limit && bi+width<packed_blocks.size()) {
+                    while (width<limit && bi+width<end) {
                         const auto& prev=packed_blocks[bi+width-1];
                         const auto& next=packed_blocks[bi+width];
                         if (!next.normalized || next.size!=1 || prev.lower_count==0 ||
@@ -392,61 +396,51 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
                         }
                         dense::forward_normalized_panel(static_cast<int>(block.lower_count+1),width,
                             block.rows[0],packed_lower_rows.data()+block.lower_begin,
-                            columns,diagonal,y.data());
+                            columns,diagonal,work);
                         bi+=width-1;
                         continue;
                     }
                     const double root=std::sqrt(std::abs(block.diagonal[0]));
                     dense::forward_column(block.rows[0],static_cast<int>(block.lower_count),
                         packed_lower_rows.data()+block.lower_begin,
-                        packed_lower_values.data()+block.value_begin,root,y.data());
+                        packed_lower_values.data()+block.value_begin,root,work);
                 } else {
                     dense::NormalizedDiagonal d;
                     if (!dense::normalized_diagonal(2,block.diagonal,d)) {
                         throw std::runtime_error("Invalid normalized pivot block");
                     }
-                    const double u=y[block.rows[0]],v=y[block.rows[1]];
+                    const double u=work[block.rows[0]],v=work[block.rows[1]];
                     const double a=d.inv[0]*u+d.inv[1]*v;
                     const double b=d.inv[2]*u+d.inv[3]*v;
-                    y[block.rows[0]]=a;
-                    y[block.rows[1]]=b;
+                    work[block.rows[0]]=a;
+                    work[block.rows[1]]=b;
                     for (std::size_t p=0;p<block.lower_count;++p) {
                         const auto i=block.value_begin+2*p;
-                        y[packed_lower_rows[block.lower_begin+p]]-=
+                        work[packed_lower_rows[block.lower_begin+p]]-=
                             packed_lower_values[i]*a+packed_lower_values[i+1]*b;
                     }
                 }
                 continue;
             }
-            const double a = y[block.rows[0]];
+            const double a = work[block.rows[0]];
             if (block.size == 1) {
                 for (std::size_t p = 0; p < block.lower_count; ++p) {
-                    y[packed_lower_rows[block.lower_begin + p]] -=
+                    work[packed_lower_rows[block.lower_begin + p]] -=
                         packed_lower_values[block.value_begin + p] * a;
                 }
             } else {
-                const double b = y[block.rows[1]];
+                const double b = work[block.rows[1]];
                 for (std::size_t p = 0; p < block.lower_count; ++p) {
                     const auto v = block.value_begin + 2 * p;
-                    y[packed_lower_rows[block.lower_begin + p]] -=
+                    work[packed_lower_rows[block.lower_begin + p]] -=
                         packed_lower_values[v] * a + packed_lower_values[v + 1] * b;
                 }
             }
         }
-    } else {
-        for (const auto& block:blocks) {
-            const double a=y[block.rows[0]];
-            for (std::size_t p=0;p<block.lower_rows.size();++p) {
-                y[block.lower_rows[p]]-=block.lower_values[p][0]*a;
-            }
-        }
-    }
-
-    // Back substitution uses D*L^T for symmetric factors and U for LU.
-    std::vector<double> x(matrix->n, 0.0);
-    if (kind == Kind::Symmetric) {
-        for (auto item = packed_blocks.rbegin(); item != packed_blocks.rend(); ++item) {
-            const auto& block = *item;
+        };
+        const auto backward_range=[&](std::size_t begin,std::size_t end) {
+        for (std::size_t bi=end;bi>begin;) {
+            const auto& block=packed_blocks[--bi];
             double a = y[block.rows[0]];
             double b = block.size == 2 ? y[block.rows[1]] : 0.0;
             if (block.normalized) {
@@ -502,7 +496,22 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
             x[block.rows[0]] = a;
             if (block.size == 2) { x[block.rows[1]] = b; }
         }
+        };
+        const auto rows=[&](std::size_t i,auto visit) {
+            const auto& block=packed_blocks[i];
+            for (int j=0;j<block.size;++j) { visit(block.rows[j]); }
+        };
+        if (!engine::execute_solve(solve_plan,threads,y,rows,forward_range,backward_range)) {
+            forward_range(0,packed_blocks.size(),y.data());
+            backward_range(0,packed_blocks.size());
+        }
     } else {
+        for (const auto& block:blocks) {
+            const double a=y[block.rows[0]];
+            for (std::size_t p=0;p<block.lower_rows.size();++p) {
+                y[block.lower_rows[p]]-=block.lower_values[p][0]*a;
+            }
+        }
         for (auto item=blocks.rbegin();item!=blocks.rend();++item) {
             const auto& block=*item;
             double a=y[block.rows[0]];
