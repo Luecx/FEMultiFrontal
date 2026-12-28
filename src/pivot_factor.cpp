@@ -11,6 +11,7 @@
 #include "pivot_factor.h"
 #include "solve_engine.h"
 #include "blocked_ldlt.h"
+#include "kernel/blas1/amax.h"
 #include "kernel/blas1/axpy_indexed.h"
 #include "kernel/blas1/dot_indexed.h"
 #include "kernel/blas2/ger.h"
@@ -196,9 +197,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
                 // General pivots compete independently in row and column space
                 std::vector<double> row_max(nr, 0.0);
                 std::vector<double> column_max(nc, 0.0);
-                for (int r : eligible_rows) {
-                    for (int c : active_columns) { row_max[r] = std::max(row_max[r], std::abs(at(r,c))); }
-                }
+                for (int r : eligible_rows) { row_max[r] = kernel::amax(active_columns,&at(r,0)); }
                 for (int c : eligible_columns) {
                     for (int r : active_rows) { column_max[c] = std::max(column_max[c], std::abs(at(r,c))); }
                 }
@@ -254,9 +253,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         const bool root = symbolic.parent[owner] == -1;
         if (root) {
             double maximum = 0.0;
-            for (int r : active_rows) {
-                for (int c : active_columns) { maximum = std::max(maximum, std::abs(at(r, c))); }
-            }
+            for (int r : active_rows) { maximum = std::max(maximum,kernel::amax(active_columns,&at(r,0))); }
             if (maximum > rank_tolerance) {
                 throw std::runtime_error("Unresolved nonzero root block: reduce rank/pivot tolerance; rank is not certified");
             }
