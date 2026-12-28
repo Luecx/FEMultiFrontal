@@ -5,8 +5,6 @@ The feature is **opt-in** and does not change the numerical operations,
 pivot policy, front structure, solver output or factorization format.
 
 ```bash
-git fetch origin
-git switch perf/ldlt-detailed-profile
 make -j8 WITH_OPENMP=0 all check \
     CXXFLAGS="-O3 -march=native -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic"
 
@@ -68,7 +66,7 @@ and memory writes also contribute. For a representative single-thread run,
 compare the contribution copy count with the measured copy time to decide
 whether to optimize physical triangular compaction or front reuse.
 
-## Front-row union A/B experiment
+## Front-row union
 
 Profiling on `haken` showed ~1.60 s in `front_prepare_s`, but this combines
 row-pattern construction and **mandatory** dense packed-front zero-initialization.
@@ -80,9 +78,6 @@ sort/unique by incrementally merging sorted symbolic and contribution row lists:
 - Merge only genuinely additional sorted lists with `std::set_union`.
 - Continue to zero-fill the entire packed triangular matrix so all original
   assembly and Schur operations have the same initialized input.
-- Retain the exact old concatenation/sort/unique behind
-  `--ldlt-no-fast-front-prepare`, which can be evaluated with
-  `benchmarks/compare_ldlt_fastpath.py --front-prepare-ablation`.
 
 Additional **subphases** within `front_prepare_s`:
 
