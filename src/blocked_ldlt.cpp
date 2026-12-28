@@ -18,10 +18,10 @@
 #include "math/pivot_root.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
-#include "kernel/blas1/axpy_active.h"
-#include "kernel/blas2/gemv.h"
 #include "kernel/blas3/gemmt.h"
 #include "kernel/blas3/syrk.h"
+#include "ldlt/pivot_candidates.h"
+#include "ldlt/pivot_panel.h"
 #include "ldlt_extend_add.h"
 
 #include <algorithm>
@@ -63,33 +63,6 @@ struct FrontPivotRecords {
     std::vector<PackedSymmetricPivot> blocks;
     memory::UninitializedIndices lower_rows;
     memory::UninitializedValues lower_values;
-};
-
-// Each accepted scalar column of a 1x1/2x2 pivot is stored independently.
-// left and right are rank-major arrays with physical stride dim. Their product
-// reconstructs the Schur correction in the accepted pivot order.
-struct PivotPanel {
-    int dim = 0;
-    int rank = 0;
-    std::vector<double> left;
-    std::vector<double> right;
-
-    explicit PivotPanel(int width, int capacity) : dim(width) {
-        left.reserve(static_cast<std::size_t>(width) * capacity);
-        right.reserve(static_cast<std::size_t>(width) * capacity);
-    }
-    Panel<const double> l() const { return {left.data(), dim, rank, dim}; }
-    Panel<const double> r() const { return {right.data(), dim, rank, dim}; }
-    void append(int count) {
-        const std::size_t size = static_cast<std::size_t>(rank + count) * dim;
-        left.resize(size, 0.0);
-        right.resize(size, 0.0);
-    }
-    void clear() {
-        rank = 0;
-        left.clear();
-        right.clear();
-    }
 };
 
 } // anonymous namespace
@@ -417,104 +390,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         std::iota(active.begin(), active.end(), 0);
         PivotPanel panel(width, factor.block_size);
 
-        // Incrementally maintain fully summed candidate diagonals. Keep up
-        // to eight complete candidate rows as a tiny pivot workspace so the
-        // threshold test does not re-evaluate rank-length dot products for
-        // the same row on every accepted pivot.
-        constexpr int cache_capacity = 8;
-        std::vector<double> diagonal;
-        std::vector<double> cached_values;
-        std::vector<int> cache_slot;
-        std::array<int,cache_capacity> cached_ids{};
-        cached_ids.fill(-1);
-        {
-            diagonal.resize(width);
-            cached_values.resize(static_cast<std::size_t>(cache_capacity)*width);
-            cache_slot.assign(width,-1);
-            for (int r=0;r<width;++r) { diagonal[r]=at(r,r); }
-        }
+        PivotCandidates current(lower, panel);
         if (profile) {
             setup_s[owner] += std::chrono::duration<double>(Clock::now()-setup_started).count();
         }
-        // Without the attribute GCC 14 stops inlining it into the pivot search
-        auto raw_current = [&](int r,int c) __attribute__((always_inline)) {
-            double result=at(r,c);
-            for (int p=0;p<panel.rank;++p) {
-                const auto base=static_cast<std::size_t>(p)*width;
-                result-=panel.left[base+r]*panel.right[base+c];
-            }
-            if (!all_finite(result)) {
-                throw std::runtime_error("Nonfinite blocked LDLT candidate");
-            }
-            return result;
-        };
-        auto current = [&](int r,int c) {
-            {
-                if (r==c) { return diagonal[r]; }
-                if (cache_slot[r]>=0) {
-                    return cached_values[static_cast<std::size_t>(cache_slot[r])*width+c];
-                }
-                if (cache_slot[c]>=0) {
-                    return cached_values[static_cast<std::size_t>(cache_slot[c])*width+r];
-                }
-            }
-            return raw_current(r,c);
-        };
-        auto refresh_candidates = [&](std::size_t count) {
-                        const int keep=static_cast<int>(std::min<std::size_t>(cache_capacity,count));
-            // Only cache rows in the current lookahead. Delayed rows can
-            // remain unchanged for many iterations, retaining their slots.
-            for (int slot=0;slot<cache_capacity;++slot) {
-                const int r=cached_ids[slot];
-                if (r<0) { continue; }
-                bool needed=false;
-                for (int j=0;j<keep;++j) {
-                    if (active[j]==r) { needed=true; break; }
-                }
-                if (!needed) {
-                    cache_slot[r]=-1;
-                    cached_ids[slot]=-1;
-                }
-            }
-            for (int j=0;j<keep;++j) {
-                const int r=active[j];
-                if (cache_slot[r]>=0) { continue; }
-                int slot=0;
-                while (slot<cache_capacity && cached_ids[slot]>=0) { ++slot; }
-                if (slot==cache_capacity) {
-                    throw std::runtime_error("LDLT candidate cache exhausted");
-                }
-                // This is done exactly once when a candidate enters the
-                // lookahead, not once per failed threshold check.
-                double* row=cached_values.data()+static_cast<std::size_t>(slot)*width;
-                if (profile) { ++pivot_major_cache_rows[owner]; }
-                for (int c:active) { row[c]=at(r,c); }
-                if (!kernel::gemv(panel.r(),panel.left.data()+r,width,active,row)) {
-                    throw std::runtime_error("Nonfinite blocked LDLT candidate");
-                }
-                cached_ids[slot]=r;
-                cache_slot[r]=slot;
-            }
-        };
-        auto apply_new_pivots_to_cache = [&](int base_rank,int count) {
-                        for (int p=base_rank;p<base_rank+count;++p) {
-                const auto base=static_cast<std::size_t>(p)*width;
-                for (int r:active) {
-                    diagonal[r]-=panel.left[base+r]*panel.right[base+r];
-                    if (!all_finite(diagonal[r])) {
-                        throw std::runtime_error("Nonfinite LDLT cached diagonal");
-                    }
-                }
-                for (int slot=0;slot<cache_capacity;++slot) {
-                    const int r=cached_ids[slot];
-                    if (r<0) { continue; }
-                    double* row=cached_values.data()+static_cast<std::size_t>(slot)*width;
-                    if (!kernel::axpy_active(active,-panel.left[base+r],panel.right.data()+base,row)) {
-                        throw std::runtime_error("Nonfinite LDLT cached candidate row");
-                    }
-                }
-            }
-        };
         // A batch may leave the diagonal cache stale only when no pivot
         // selection can occur before this panel is flushed.
         bool batch_diagonal_stale = false;
@@ -598,22 +477,19 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             }
             ++panels[owner];
             panel.clear();
+            current.clear_rows();
             {
-                for (int slot=0;slot<cache_capacity;++slot) { cached_ids[slot]=-1; }
-                std::fill(cache_slot.begin(),cache_slot.end(),-1);
                 if (batch_diagonal_stale) {
                     // The Schur update has materialized the current diagonal.
                     // Rebuild once instead of applying every pivot to every
                     // surviving cached diagonal. If this front is finished,
                     // there is no need to write the cache at all.
-                    const bool need_cache = !active.empty() && front.rows[active.front()] <= owner;
                     for (int r : active) {
-                        const double d = at(r,r);
-                        if (!all_finite(d)) {
+                        if (!all_finite(at(r,r))) {
                             throw std::runtime_error("Nonfinite LDLT flushed batch diagonal");
                         }
-                        if (need_cache) { diagonal[r] = d; }
                     }
+                    if (!active.empty() && front.rows[active.front()] <= owner) { current.load_diagonal(active); }
                     batch_diagonal_stale = false;
                 }
                 // Otherwise cached diagonals already include every accepted
@@ -779,11 +655,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             schur_s[owner]+=std::chrono::duration<double>(Clock::now()-schur_started).count();
                         }
                         ++panels[owner];
-                        {
-                            cached_ids.fill(-1);
-                            std::fill(cache_slot.begin(),cache_slot.end(),-1);
-                            for (int r:active) { diagonal[r]=at(r,r); }
-                        }
+                        current.clear_rows();
+                        current.load_diagonal(active);
                         continue;
                     }
                     if (profile) {
@@ -793,7 +666,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             }
 
             const auto cache_refresh_started = profile ? Clock::now() : Clock::time_point{};
-            refresh_candidates(eligible_count);
+            const int refreshed = current.refresh(active, eligible_count);
+            if (profile) { pivot_major_cache_rows[owner] += refreshed; }
             if (profile) {
                 cache_refresh_s[owner] +=
                     std::chrono::duration<double>(Clock::now()-cache_refresh_started).count();
@@ -947,22 +821,14 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             active.erase(std::remove_if(active.begin(), active.end(), [&](int r) {
                 return r == pivots[0] || (count == 2 && r == pivots[1]);
             }),active.end());
-            {
-                for (int p=0;p<count;++p) {
-                    const int slot=cache_slot[pivots[p]];
-                    if (slot>=0) {
-                        cached_ids[slot]=-1;
-                        cache_slot[pivots[p]]=-1;
-                    }
-                }
-            }
+            for (int p=0;p<count;++p) { current.erase(pivots[p]); }
             if (profile) {
                 pivot_bookkeeping_s[owner] +=
                     std::chrono::duration<double>(Clock::now()-bookkeeping_started).count();
             }
 
             const auto cache_apply_started = profile ? Clock::now() : Clock::time_point{};
-            apply_new_pivots_to_cache(base_rank,count);
+            current.apply(active,base_rank,count);
             if (profile) {
                 cache_apply_s[owner] +=
                     std::chrono::duration<double>(Clock::now()-cache_apply_started).count();
