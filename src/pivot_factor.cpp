@@ -13,6 +13,7 @@
 #include "blocked_ldlt.h"
 #include "kernel/blas1/axpy_indexed.h"
 #include "kernel/blas1/dot_indexed.h"
+#include "kernel/blas2/ger.h"
 #include "kernel/blas2/trsv_panel.h"
 #include "math/pivot_root.h"
 
@@ -221,12 +222,16 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
             block.diagonal[0]=at(pivot_rows[0],pivot_columns[0]);
             const double scale=std::abs(block.diagonal[0]);
             const double det=block.diagonal[0]/scale;
+            std::vector<int> lower_rows;
+            std::vector<double> lower_values;
             for (int r:active_rows) {
                 if (r==pivot_rows[0]) { continue; }
                 const double lower=(at(r,pivot_columns[0])/scale)/det;
                 if (lower!=0.0) {
                     block.lower_rows.push_back(front.rows[r]);
                     block.lower_values.push_back({lower,0.0});
+                    lower_rows.push_back(r);
+                    lower_values.push_back(lower);
                 }
             }
             std::vector<double> upper(nc);
@@ -239,12 +244,8 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
             }
             active_rows.erase(std::find(active_rows.begin(),active_rows.end(),pivot_rows[0]));
             active_columns.erase(std::find(active_columns.begin(),active_columns.end(),pivot_columns[0]));
-            for (std::size_t p=0;p<block.lower_rows.size();++p) {
-                const int r=row_position(block.lower_rows[p]);
-                for (int c:active_columns) {
-                    at(r,c)-=block.lower_values[p][0]*upper[c];
-                    if (!std::isfinite(at(r,c))) { throw std::runtime_error("Nonfinite pivoted Schur update"); }
-                }
+            if (!kernel::ger(lower_rows,lower_values.data(),active_columns,upper.data(),values,nc)) {
+                throw std::runtime_error("Nonfinite pivoted Schur update");
             }
             records[owner].push_back(std::move(block));
         }
