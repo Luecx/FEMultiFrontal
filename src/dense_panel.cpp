@@ -4,10 +4,7 @@
  *
  * A 4-by-4 transpose reads contribution rows contiguously and writes contiguous
  * CSC segments. Blocked POTRF handles the leading SPD block with task-parallel
- * rank updates above the small scalar base case. AVX2 TRSM holds
- * eight rows and four pivot columns in registers, reusing each previous factor
- * vector across four updates. The trailing Schur operation is implemented by
- * the existing dense kernels in the neighboring module. Grouped forward
+ * rank updates above the small scalar base case. Grouped forward
  * substitution reuses CSC row lists without changing persistent factor storage.
  */
 #include "dense_panel.h"
