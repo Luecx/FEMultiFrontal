@@ -11,7 +11,6 @@
 #include "blocked_ldlt.h"
 #include "pivot_factor.h"
 #include "memory.h"
-#include "dense.h"
 #include "math/finite.h"
 #include "math/packed_lower.h"
 #include "math/panel.h"

@@ -8,7 +8,6 @@
  */
 #include "factor.h"
 #include "ordering.h"
-#include "dense.h"
 #include "dense_panel.h"
 #include "kernel/blas3/syrk.h"
 #include "kernel/blas3/syrk_direct.h"

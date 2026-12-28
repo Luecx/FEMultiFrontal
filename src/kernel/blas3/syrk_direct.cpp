@@ -1,6 +1,6 @@
 #include "kernel/blas3/syrk_direct.h"
 
-#include "dense.h"
+#include "kernel/blas2/spr.h"
 #include "kernel/tile.h"
 #include "math/finite.h"
 
@@ -13,7 +13,7 @@ void syrk_direct(ColumnPanel<const double> x, PackedLower<> c) {
     const int                  k       = x.cols;
     const double* const* const columns = x.data;
     if (k == 1) {
-        dense::rank_one_subtract(n, columns[0], c.data, c.origin);
+        spr(n, columns[0], c);
         return;
     }
 

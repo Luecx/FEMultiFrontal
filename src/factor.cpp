@@ -12,7 +12,6 @@
  */
 #include "factor.h"
 #include "solve_engine.h"
-#include "dense.h"
 #include "kernel/blas1/axpy_indexed.h"
 #include "kernel/blas1/dot_indexed.h"
 #include "multifrontal_engine.h"
