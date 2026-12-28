@@ -14,6 +14,7 @@
 #include "solve_engine.h"
 #include "dense.h"
 #include "kernel/blas1/axpy_indexed.h"
+#include "kernel/blas1/dot_indexed.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
 #include "kernel/blas3/syrk.h"
@@ -469,8 +470,8 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
     auto backward = [&](int c) {
         const std::size_t begin   = symbolic.ptr[c];
         const int         entries = static_cast<int>(symbolic.ptr[c + 1] - begin - 1);
-        x[c]=dense::backward_column(entries,symbolic.row.data()+begin+1,
-            value.data()+begin+1,value[begin],x[c],x.data());
+        x[c]=(x[c]-kernel::dot_indexed(entries,value.data()+begin+1,
+            symbolic.row.data()+begin+1,x.data()))/value[begin];
     };
 
     const auto rows=[&](std::size_t i,auto visit) {

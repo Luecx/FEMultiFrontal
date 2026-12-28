@@ -13,6 +13,7 @@
 #include "blocked_ldlt.h"
 #include "dense.h"
 #include "kernel/blas1/axpy_indexed.h"
+#include "kernel/blas1/dot_indexed.h"
 #include "dense_panel.h"
 #include "math/pivot_root.h"
 
@@ -444,9 +445,9 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
                 if (block.d.size==1) {
                     const double root=std::sqrt(std::abs(block.d(0,0)));
                     const double signed_rhs=block.d(0,0)>0.0 ? a : -a;
-                    x[block.rows[0]]=dense::backward_column(static_cast<int>(block.lower_count),
-                        packed_lower_rows.data()+block.lower_begin,
-                        packed_lower_values.data()+block.value_begin,root,signed_rhs,x.data());
+                    x[block.rows[0]]=(signed_rhs-kernel::dot_indexed(static_cast<int>(block.lower_count),
+                        packed_lower_values.data()+block.value_begin,
+                        packed_lower_rows.data()+block.lower_begin,x.data()))/root;
                 } else {
                     const auto root=pivot_root(block.d);
                     if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }
