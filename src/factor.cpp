@@ -15,11 +15,12 @@
 #include "kernel/blas1/axpy_indexed.h"
 #include "kernel/blas1/dot_indexed.h"
 #include "multifrontal_engine.h"
-#include "dense_panel.h"
+#include "kernel/assembly/add_panel.h"
+#include "kernel/assembly/extend_add_row.h"
 #include "kernel/blas2/trsv_panel.h"
 #include "kernel/blas3/syrk.h"
 #include "kernel/blas3/trsm.h"
-#include "ldlt_extend_add.h"
+#include "kernel/lapack/potrf.h"
 #include "math/packed_lower.h"
 
 #include <algorithm>
@@ -30,6 +31,7 @@
 #include <functional>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -188,7 +190,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
         auto& position = worker_position[worker];
         if (position.empty()) { position.assign(n, -1); }
         memory::Indices child_map;
-        dense::ExtendAddPlan child_segments;
+        kernel::IndexRuns child_runs;
         std::vector<double*> panel_columns;
         std::vector<const double*> update_columns;
         std::vector<double> schur_scratch;
@@ -268,41 +270,18 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                         for (int i = 0; i < size; ++i) { position[symbolic.row[begin + i]] = i; }
                     }
                 }
+                // Rows of the child in the trailing triangle, which starts at
+                // local index one. The first one is this pivot and gets -1.
                 child_map.resize(child_size);
                 for (int i = 0; i < child_size; ++i) {
-                    child_map[i] = position[symbolic.row[child_begin + i]];
+                    child_map[i] = position[symbolic.row[child_begin + i]] - 1;
                 }
 
-                // Derive contiguous runs from the actual scalar mapping, never
-                // from physical DOF groups. Sparse/short mappings retain scatter.
-                child_segments.runs.clear();
-                child_segments.enabled=false;
                 // Paired full-solver measurements show a reliable gain only
                 // without subtree tasks. Keep the established parallel path.
-                bool use_spans = !Parallel && child_size >= 64;
-                if (use_spans && child_map.back() - child_map[1] != child_size - 2) {
-                    const std::size_t max_runs = static_cast<std::size_t>(child_size - 1) / 8;
-                    for (int j = 2; j < child_size; ++j) {
-                        if (child_map[j] != child_map[j - 1] + 1) {
-                            child_segments.runs.push_back({j,0,0});
-                            if (child_segments.runs.size() >= max_runs) {
-                                use_spans = false;
-                                break;
-                            }
-                        }
-                    }
-                }
-                if (use_spans) {
-                    // Convert the existing LLT run boundaries to the common
-                    // packed row transfer plan; retain its measured heuristic.
-                    int start=1;
-                    for (auto& run:child_segments.runs) {
-                        const int end=run.child_begin;
-                        run={start,child_map[start]-1,end-start};
-                        start=end;
-                    }
-                    child_segments.runs.push_back({start,child_map[start]-1,child_size-start});
-                    child_segments.enabled=true;
+                child_runs.runs.clear();
+                if (!Parallel && child_size >= 64) {
+                    child_runs.split(std::span<const int>(child_map).subspan(1), (child_size - 1) / 8);
                 }
                 const PackedLower source = std::as_const(contributions[child]).lower();
                 const PackedLower target = buffer.lower();
@@ -313,9 +292,9 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                     for (int i = first; i < last; ++i) {
                         const int r = child_map[i];
                         const double* const from = source.row(i);
-                        column[r] += from[0];
+                        column[r + 1] += from[0];
                         if (i > 0) {
-                            dense::extend_add_row(target.row(r - 1),from,i,child_map.data(),child_segments,1,-1);
+                            kernel::extend_add_row(i, from + 1, child_map.data() + 1, child_runs, target.row(r));
                         }
                     }
                 };
@@ -343,20 +322,21 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
 
             // Read the group's contribution columns together. Row-wise tiles
             // turn repeated strided gathers into contiguous lower-triangle reads.
-            dense::add_packed_panel(size, width, panel_columns.data(), update.data(), buffer.origin);
+            const ColumnPanel<double> front_panel{panel_columns.data(), size, width};
+            kernel::add_panel(std::as_const(buffer).lower(), front_panel);
             finish_phase(Assembly);
 
             // Factor only the dense leading block, then solve its rectangular
             // suffix as multiple right-hand sides with register-blocked TRSM.
             double panel_minimum = std::numeric_limits<double>::infinity();
-            const int bad = dense::factor_pivot_block(width, panel_columns.data(), inverse, panel_minimum);
+            const int bad = kernel::potrf(front_panel, inverse, panel_minimum);
             if (bad != -1) {
                 throw std::runtime_error("Nonpositive/nonfinite SPD pivot at permuted index " +
                                          std::to_string(symbolic.row[begin + bad]));
             }
             task_minimum = std::min(task_minimum, panel_minimum);
             finish_phase(Elimination);
-            kernel::trsm({panel_columns.data(),size,width},inverse);
+            kernel::trsm(front_panel, inverse);
             finish_phase(PivotCorrection);
             task_inherited += width - 1;
             buffer.origin += width - 1;
