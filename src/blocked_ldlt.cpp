@@ -18,6 +18,7 @@
 #include "math/pivot_root.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
+#include "kernel/blas1/axpy_active.h"
 #include "kernel/blas2/gemv.h"
 #include "kernel/blas3/gemmt.h"
 #include "kernel/blas3/syrk.h"
@@ -508,47 +509,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 for (int slot=0;slot<cache_capacity;++slot) {
                     const int r=cached_ids[slot];
                     if (r<0) { continue; }
-                    const double multiplier=panel.left[base+r];
                     double* row=cached_values.data()+static_cast<std::size_t>(slot)*width;
-                    const double* const right=panel.right.data()+base;
-                    std::size_t j=0;
-#if defined(__AVX2__) && defined(__FMA__)
-                    {
-                        const __m256d alpha=_mm256_set1_pd(multiplier);
-                        for (;j+4<=active.size();) {
-                            const int c=active[j];
-                            if (active[j+3]==c+3) {
-                                // Process four adjacent active columns in
-                                // physical row order. Each entry receives one
-                                // pivot correction, preserving the incumbent
-                                // accepted-pivot arithmetic sequence.
-                                const __m256d prior=_mm256_loadu_pd(row+c);
-                                const __m256d delta=_mm256_loadu_pd(right+c);
-                                const __m256d next=_mm256_fnmadd_pd(alpha,delta,prior);
-                                if (!all_finite(next)) {
-                                    throw std::runtime_error(
-                                        "Nonfinite LDLT cached candidate row");
-                                }
-                                _mm256_storeu_pd(row+c,next);
-                                if (profile) { ++simd_cache_apply_quads[owner]; }
-                                j+=4;
-                            } else {
-                                row[c]-=multiplier*right[c];
-                                if (!all_finite(row[c])) {
-                                    throw std::runtime_error(
-                                        "Nonfinite LDLT cached candidate row");
-                                }
-                                ++j;
-                            }
-                        }
-                    }
-#endif
-                    for (;j<active.size();++j) {
-                        const int c=active[j];
-                        row[c]-=multiplier*right[c];
-                        if (!all_finite(row[c])) {
-                            throw std::runtime_error("Nonfinite LDLT cached candidate row");
-                        }
+                    if (!kernel::axpy_active(active,-panel.left[base+r],panel.right.data()+base,row)) {
+                        throw std::runtime_error("Nonfinite LDLT cached candidate row");
                     }
                 }
             }
