@@ -1,18 +1,22 @@
 /**
- * @file ldlt_schur.cpp
- * @brief Regression tests for signed tiled LDLT Schur updates.
+ * @file blas3.cpp
+ * @brief Regression tests for the signed syrk and gemmt updates.
  *
  * Covers both signs of D, negative/positive corrections, 2x2 rank columns,
  * active-index holes, inherited packed origins, SIMD tails and OpenMP tasks.
  */
-#include "ldlt_schur.h"
-#include "dense.h"
 #include "dense_panel.h"
-#include <limits>
-#include "ldlt_indexed_schur.h"
+#include "kernel/blas3/gemmt.h"
+#include "kernel/blas3/gemmt_indexed.h"
+#include "kernel/blas3/gemmt_rows.h"
+#include "kernel/blas3/gemmt_tiled.h"
+#include "kernel/blas3/syrk.h"
+#include "kernel/blas3/syrk_direct.h"
+#include "kernel/blas3/syrk_tiled.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,19 +56,21 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
             expected[offset+col] = v;
         }
     }
-    // Exercise both the incumbent and the new index-aware packed panel
-    // implementation, including the threaded taskloop for sufficiently large
-    // matrix/rank combinations. All inactive and guard positions must remain.
-    for (int variant=0; variant<2; ++variant) {
+    // Exercise every variant and the function that picks one, including the
+    // threaded taskloop for sufficiently large matrix/rank combinations. All
+    // inactive and guard positions must remain.
+    const char* const names[]={"gemmt_rows","gemmt_tiled","gemmt_indexed","gemmt"};
+    std::vector<double> scratch;
+    for (int variant=0; variant<4; ++variant) {
         std::vector<double> actual(expected.size(),1.25);
         auto update = [&] {
-            if (variant==0) {
-                mf::dense::rank_k_ldlt_tiled(
-                    origin,dim,active,rank,left.data(),right.data(),actual.data());
-            } else {
-                mf::dense::rank_k_ldlt_indexed_packed(
-                    origin,dim,active,rank,left.data(),right.data(),actual.data());
-            }
+            const mf::Panel<const double> l{left.data(),dim,rank,dim};
+            const mf::Panel<const double> r{right.data(),dim,rank,dim};
+            const mf::PackedLower<> c{actual.data(),origin};
+            if (variant==0) { mf::kernel::gemmt_rows(l,r,active,c); }
+            if (variant==1) { mf::kernel::gemmt_tiled(l,r,active,c); }
+            if (variant==2) { mf::kernel::gemmt_indexed(l,r,active,c,scratch); }
+            if (variant==3) { mf::kernel::gemmt(l,r,active,c,scratch); }
         };
 #ifdef _OPENMP
         if (parallel_run) {
@@ -79,8 +85,7 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
             if (!std::isfinite(actual[i]) ||
                 diff>2e-12*std::max(1.0,std::abs(expected[i]))) {
                 throw std::runtime_error(
-                    std::string(variant==0?"Tiled":"Indexed packed")+
-                    " LDLT Schur update differs from scalar reference at entry "+
+                    std::string(names[variant])+" differs from scalar reference at entry "+
                     std::to_string(i));
             }
         }
@@ -128,24 +133,37 @@ static void check_normalized(int m,int k,int origin) {
         }
         suffix[j]=cols[j]+k-j;
     }
-    auto before=packed;
-    mf::dense::rank_k_subtract_normalized(m-k,k,suffix.data(),packed.data(),origin+k,scratch,found.data());
-    for (int r=0;r<dim;++r) {
-        for (int c=0;c<=r;++c) {
-            const auto idx=static_cast<std::size_t>(r)*(r+1)/2+c;
-            const double expected=(r<origin+m && c>=origin+k) ? 0.25 : before[idx];
-            if (!std::isfinite(packed[idx]) || std::abs(packed[idx]-expected)>1e-11) {
-                throw std::runtime_error("Signed normalized Schur or guard mismatch");
+    const auto before=packed;
+    const mf::ColumnPanel<const double> x{suffix.data(),m-k,k};
+    const mf::PackedLower<> trailing{packed.data(),origin+k};
+    for (int variant=0;variant<3;++variant) {
+        packed=before;
+        auto update=[&] {
+            if (variant==0) { mf::kernel::syrk_direct(x,found.data(),trailing); }
+            if (variant==1) { mf::kernel::syrk_tiled(x,found.data(),trailing,scratch); }
+            if (variant==2) { mf::kernel::syrk(x,found.data(),trailing,scratch); }
+        };
+        update();
+        for (int r=0;r<dim;++r) {
+            for (int c=0;c<=r;++c) {
+                const auto idx=static_cast<std::size_t>(r)*(r+1)/2+c;
+                const double expected=(r<origin+m && c>=origin+k) ? 0.25 : before[idx];
+                if (!std::isfinite(packed[idx]) || std::abs(packed[idx]-expected)>1e-11) {
+                    throw std::runtime_error("Signed syrk or guard mismatch");
+                }
             }
         }
-    }
-    if (m>k) {
-        at(k,k)=std::numeric_limits<double>::infinity();
-        bool rejected=false;
-        try {
-            mf::dense::rank_k_subtract_normalized(m-k,k,suffix.data(),packed.data(),origin+k,scratch,found.data());
-        } catch (const std::runtime_error&) { rejected=true; }
-        if (!rejected) { throw std::runtime_error("Nonfinite normalized Schur was accepted"); }
+        // Every entry of a small update must be checked, in all code paths
+        const int size=m-k;
+        for (int r=0;r<size;r+=(size<70 ? 1 : 97)) {
+            for (int c : {0,r/2,r}) {
+                packed=before;
+                trailing(r,c)=std::numeric_limits<double>::infinity();
+                bool rejected=false;
+                try { update(); } catch (const std::runtime_error&) { rejected=true; }
+                if (!rejected) { throw std::runtime_error("Signed syrk accepted a nonfinite entry"); }
+            }
+        }
     }
 }
 
@@ -175,7 +193,7 @@ int main() {
         // active set and a high enough rank, then exercise irregular holes.
         check(1025,64,19,0,true);
         check(1025,64,19,1,true);
-        std::cout << "PASS: " << cases+2 << " tiled and indexed packed LDLT Schur cases\n";
+        std::cout << "PASS: " << cases+2 << " gemmt cases\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << '\n';

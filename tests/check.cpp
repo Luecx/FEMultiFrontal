@@ -8,8 +8,11 @@
  */
 #include "factor.h"
 #include "ordering.h"
-#include "dense.h"
 #include "dense_panel.h"
+#include "kernel/blas2/trsv_panel.h"
+#include "kernel/blas3/syrk.h"
+#include "kernel/blas3/syrk_direct.h"
+#include "kernel/blas3/syrk_tiled.h"
 
 #include <algorithm>
 #include <cmath>
@@ -156,14 +159,8 @@ int main(int, char** argv) {
                                 expected[rows[r]] -= columns[j][r-j] * pivot;
                             }
                         }
-                        mf::dense::forward_panel(
-                            size,
-                            width,
-                            rows.data(),
-                            columns.data(),
-                            actual.data(),
-                            late_rhs ? rhs.data() : nullptr
-                        );
+                        mf::kernel::trsv_panel({columns.data(), size, width}, rows.data(), actual.data(),
+                                               late_rhs ? rhs.data() : nullptr);
                         for (int i = 0; i < n; ++i) {
                             if (!std::isfinite(actual[i]) || std::abs(expected[i]-actual[i]) > 1e-13) {
                                 throw std::runtime_error("Grouped forward substitution differs from scalar columns");
@@ -550,10 +547,13 @@ int main(int, char** argv) {
                         }
                     }
                     std::vector<double> scratch;
-                    for (int variant = 0; variant < 2; ++variant) {
+                    const mf::ColumnPanel<const double> x{pointers.data(), n, k};
+                    const mf::PackedLower<> c{actual.data(), origin};
+                    for (int variant = 0; variant < 3; ++variant) {
                         std::fill(actual.begin(), actual.end(), 2.0);
-                        if (variant == 0) { mf::dense::rank_k_subtract(n, k, pointers.data(), actual.data(), origin); }
-                        if (variant == 1) { mf::dense::rank_k_subtract_packed6(n, k, pointers.data(), actual.data(), origin, scratch); }
+                        if (variant == 0) { mf::kernel::syrk_direct(x, c); }
+                        if (variant == 1) { mf::kernel::syrk_tiled(x, c, scratch); }
+                        if (variant == 2) { mf::kernel::syrk(x, c, scratch); }
                         for (std::size_t i = 0; i < actual.size(); ++i) {
                             if (std::abs(actual[i] - expected[i]) > 1e-12) {
                                 throw std::runtime_error("Batched dense kernel mismatch");
@@ -778,11 +778,11 @@ int main(int, char** argv) {
             std::vector<double> reference(full * (full + 1) / 2, 1.0);
             auto actual = reference;
             std::vector<double> scratch;
-            mf::dense::rank_k_subtract(n, k, pointers.data(), reference.data(), origin);
+            mf::kernel::syrk_direct({pointers.data(), n, k}, {reference.data(), origin});
 #pragma omp parallel num_threads(4)
             {
 #pragma omp single
-                mf::dense::rank_k_subtract_packed6(n, k, pointers.data(), actual.data(), origin, scratch);
+                mf::kernel::syrk_tiled({pointers.data(), n, k}, {actual.data(), origin}, scratch);
             }
             for (std::size_t i = 0; i < actual.size(); ++i) {
                 if (std::abs(actual[i] - reference[i]) > 1e-11) {

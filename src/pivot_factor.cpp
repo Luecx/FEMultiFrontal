@@ -11,8 +11,11 @@
 #include "pivot_factor.h"
 #include "solve_engine.h"
 #include "blocked_ldlt.h"
-#include "dense.h"
-#include "dense_panel.h"
+#include "kernel/blas1/amax.h"
+#include "kernel/blas1/axpy_indexed.h"
+#include "kernel/blas1/dot_indexed.h"
+#include "kernel/blas2/ger.h"
+#include "kernel/blas2/trsv_panel.h"
 #include "math/pivot_root.h"
 
 #include <algorithm>
@@ -194,9 +197,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
                 // General pivots compete independently in row and column space
                 std::vector<double> row_max(nr, 0.0);
                 std::vector<double> column_max(nc, 0.0);
-                for (int r : eligible_rows) {
-                    for (int c : active_columns) { row_max[r] = std::max(row_max[r], std::abs(at(r,c))); }
-                }
+                for (int r : eligible_rows) { row_max[r] = kernel::amax(active_columns,&at(r,0)); }
                 for (int c : eligible_columns) {
                     for (int r : active_rows) { column_max[c] = std::max(column_max[c], std::abs(at(r,c))); }
                 }
@@ -220,12 +221,16 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
             block.diagonal[0]=at(pivot_rows[0],pivot_columns[0]);
             const double scale=std::abs(block.diagonal[0]);
             const double det=block.diagonal[0]/scale;
+            std::vector<int> lower_rows;
+            std::vector<double> lower_values;
             for (int r:active_rows) {
                 if (r==pivot_rows[0]) { continue; }
                 const double lower=(at(r,pivot_columns[0])/scale)/det;
                 if (lower!=0.0) {
                     block.lower_rows.push_back(front.rows[r]);
                     block.lower_values.push_back({lower,0.0});
+                    lower_rows.push_back(r);
+                    lower_values.push_back(lower);
                 }
             }
             std::vector<double> upper(nc);
@@ -238,12 +243,8 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
             }
             active_rows.erase(std::find(active_rows.begin(),active_rows.end(),pivot_rows[0]));
             active_columns.erase(std::find(active_columns.begin(),active_columns.end(),pivot_columns[0]));
-            for (std::size_t p=0;p<block.lower_rows.size();++p) {
-                const int r=row_position(block.lower_rows[p]);
-                for (int c:active_columns) {
-                    at(r,c)-=block.lower_values[p][0]*upper[c];
-                    if (!std::isfinite(at(r,c))) { throw std::runtime_error("Nonfinite pivoted Schur update"); }
-                }
+            if (!kernel::ger(lower_rows,lower_values.data(),active_columns,upper.data(),values,nc)) {
+                throw std::runtime_error("Nonfinite pivoted Schur update");
             }
             records[owner].push_back(std::move(block));
         }
@@ -252,9 +253,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         const bool root = symbolic.parent[owner] == -1;
         if (root) {
             double maximum = 0.0;
-            for (int r : active_rows) {
-                for (int c : active_columns) { maximum = std::max(maximum, std::abs(at(r, c))); }
-            }
+            for (int r : active_rows) { maximum = std::max(maximum,kernel::amax(active_columns,&at(r,0))); }
             if (maximum > rank_tolerance) {
                 throw std::runtime_error("Unresolved nonzero root block: reduce rank/pivot tolerance; rank is not certified");
             }
@@ -394,16 +393,16 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
                             columns[j]=packed_lower_values.data()+item.value_begin;
                             diagonal[j]=std::sqrt(std::abs(item.d(0,0)));
                         }
-                        dense::forward_normalized_panel(static_cast<int>(block.lower_count+1),width,
-                            block.rows[0],packed_lower_rows.data()+block.lower_begin,
-                            columns,diagonal,work);
+                        kernel::trsv_panel({columns,static_cast<int>(block.lower_count+1),width},
+                            diagonal,block.rows[0],packed_lower_rows.data()+block.lower_begin,work);
                         bi+=width-1;
                         continue;
                     }
                     const double root=std::sqrt(std::abs(block.d(0,0)));
-                    dense::forward_column(block.rows[0],static_cast<int>(block.lower_count),
-                        packed_lower_rows.data()+block.lower_begin,
-                        packed_lower_values.data()+block.value_begin,root,work);
+                    work[block.rows[0]]/=root;
+                    kernel::axpy_indexed(static_cast<int>(block.lower_count),-work[block.rows[0]],
+                        packed_lower_values.data()+block.value_begin,
+                        packed_lower_rows.data()+block.lower_begin,work);
                 } else {
                     const auto root=pivot_root(block.d);
                     if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }
@@ -420,10 +419,9 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
             }
             const double a = work[block.rows[0]];
             if (block.d.size == 1) {
-                for (std::size_t p = 0; p < block.lower_count; ++p) {
-                    work[packed_lower_rows[block.lower_begin + p]] -=
-                        packed_lower_values[block.value_begin + p] * a;
-                }
+                kernel::axpy_indexed(static_cast<int>(block.lower_count),-a,
+                    packed_lower_values.data()+block.value_begin,
+                    packed_lower_rows.data()+block.lower_begin,work);
             } else {
                 const double b = work[block.rows[1]];
                 for (std::size_t p = 0; p < block.lower_count; ++p) {
@@ -443,9 +441,9 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
                 if (block.d.size==1) {
                     const double root=std::sqrt(std::abs(block.d(0,0)));
                     const double signed_rhs=block.d(0,0)>0.0 ? a : -a;
-                    x[block.rows[0]]=dense::backward_column(static_cast<int>(block.lower_count),
-                        packed_lower_rows.data()+block.lower_begin,
-                        packed_lower_values.data()+block.value_begin,root,signed_rhs,x.data());
+                    x[block.rows[0]]=(signed_rhs-kernel::dot_indexed(static_cast<int>(block.lower_count),
+                        packed_lower_values.data()+block.value_begin,
+                        packed_lower_rows.data()+block.lower_begin,x.data()))/root;
                 } else {
                     const auto root=pivot_root(block.d);
                     if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }

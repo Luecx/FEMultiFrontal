@@ -12,9 +12,13 @@
  */
 #include "factor.h"
 #include "solve_engine.h"
-#include "dense.h"
+#include "kernel/blas1/axpy_indexed.h"
+#include "kernel/blas1/dot_indexed.h"
 #include "multifrontal_engine.h"
 #include "dense_panel.h"
+#include "kernel/blas2/trsv_panel.h"
+#include "kernel/blas3/syrk.h"
+#include "kernel/blas3/trsm.h"
 #include "ldlt_extend_add.h"
 #include "math/packed_lower.h"
 
@@ -352,7 +356,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
             }
             task_minimum = std::min(task_minimum, panel_minimum);
             finish_phase(Elimination);
-            dense::solve_panel(size,width,panel_columns.data(),inverse);
+            kernel::trsm({panel_columns.data(),size,width},inverse);
             finish_phase(PivotCorrection);
             task_inherited += width - 1;
             buffer.origin += width - 1;
@@ -365,12 +369,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
             for (int local = 0; local < width; ++local) {
                 update_columns.push_back(panel_columns[local] + width - local);
             }
-            if (trailing >= 512 && width >= 8) {
-                dense::rank_k_subtract_packed6(trailing, width, update_columns.data(),
-                                              update.data(), buffer.origin, schur_scratch);
-            } else {
-                dense::rank_k_subtract(trailing, width, update_columns.data(),update.data(),buffer.origin);
-            }
+            kernel::syrk({update_columns.data(), trailing, width}, buffer.lower(), schur_scratch);
             finish_phase(SchurUpdate);
             if (symbolic.parent[pivot] == -1) {
                 release_bytes(update.size() * sizeof(double));
@@ -447,8 +446,9 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
     // elimination tree, so independent subtrees cannot update one another.
     auto forward = [&](int c, double* work) {
         const std::size_t begin = symbolic.ptr[c];
-        dense::forward_column(c,static_cast<int>(symbolic.ptr[c+1]-begin-1),
-            symbolic.row.data()+begin+1,value.data()+begin+1,value[begin],work);
+        work[c] /= value[begin];
+        kernel::axpy_indexed(static_cast<int>(symbolic.ptr[c+1]-begin-1),-work[c],
+            value.data()+begin+1,symbolic.row.data()+begin+1,work);
     };
     // Add private RHS entries at the same point as the scalar algorithm. A
     // group cannot cross a frontier branch because every link has one child.
@@ -465,13 +465,13 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
         for (int j = 0; j < width; ++j) { columns[j] = value.data() + symbolic.ptr[first + j]; }
         const std::size_t begin = symbolic.ptr[first];
         const int         size  = static_cast<int>(symbolic.ptr[first + 1] - begin);
-        dense::forward_panel(size, width, symbolic.row.data() + begin, columns, work, input);
+        kernel::trsv_panel({columns, size, width}, symbolic.row.data() + begin, work, input);
     };
     auto backward = [&](int c) {
         const std::size_t begin   = symbolic.ptr[c];
         const int         entries = static_cast<int>(symbolic.ptr[c + 1] - begin - 1);
-        x[c]=dense::backward_column(entries,symbolic.row.data()+begin+1,
-            value.data()+begin+1,value[begin],x[c],x.data());
+        x[c]=(x[c]-kernel::dot_indexed(entries,value.data()+begin+1,
+            symbolic.row.data()+begin+1,x.data()))/value[begin];
     };
 
     const auto rows=[&](std::size_t i,auto visit) {
