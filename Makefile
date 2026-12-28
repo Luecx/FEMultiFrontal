@@ -18,7 +18,7 @@ LDFLAGS  += -fopenmp
 endif
 BUILD_DIR := build/$(VARIANT)
 
-LIB_SOURCES := $(filter-out src/main.cpp,$(wildcard src/*.cpp))
+LIB_SOURCES := $(filter-out src/main.cpp,$(wildcard src/*.cpp src/kernel/*/*.cpp))
 LIB_OBJECTS := $(LIB_SOURCES:src/%.cpp=$(BUILD_DIR)/%.o)
 TEST_OBJECTS := $(BUILD_DIR)/tests/math.o $(BUILD_DIR)/tests/check.o $(BUILD_DIR)/tests/robustness.o $(BUILD_DIR)/tests/pivot_update.o $(BUILD_DIR)/tests/ldlt_schur.o $(BUILD_DIR)/tests/ldlt_extend_add.o $(BUILD_DIR)/tests/parallel_solve.o
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/main.o $(TEST_OBJECTS)
