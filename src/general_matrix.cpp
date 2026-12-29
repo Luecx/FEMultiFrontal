@@ -63,8 +63,8 @@ GeneralMatrix GeneralMatrix::read_market(const std::string& path) {
     int columns = 0;
     std::size_t count = 0;
     number(rows); number(columns); number(count);
-    if (rows <= 0 || rows != columns || count > input.size() / 5) {
-        throw std::runtime_error("Invalid square matrix dimensions or entry count");
+    if (rows < 0 || columns < 0 || (symmetric && (rows <= 0 || rows != columns)) || count > input.size() / 5) {
+        throw std::runtime_error("Invalid matrix dimensions or entry count");
     }
     std::vector<std::tuple<int, int, double>> entries;
     entries.reserve(count * (symmetric ? 2 : 1));
@@ -94,8 +94,9 @@ GeneralMatrix GeneralMatrix::read_market(const std::string& path) {
 
     // Sum duplicates in each actual coordinate, without comparing opposite entries
     GeneralMatrix matrix;
-    matrix.n = rows;
-    matrix.ptr.assign(static_cast<std::size_t>(rows) + 1, 0);
+    matrix.m = rows;
+    matrix.n = columns;
+    matrix.ptr.assign(static_cast<std::size_t>(columns) + 1, 0);
     matrix.row.reserve(entries.size());
     matrix.value.reserve(entries.size());
     for (std::size_t p = 0; p < entries.size();) {
@@ -125,6 +126,7 @@ GeneralMatrix GeneralMatrix::from_symmetric(const Matrix& matrix) {
     // Count every original entry and the transpose of each off-diagonal entry
     GeneralMatrix result;
     result.n = matrix.n;
+    result.m = matrix.n;
     result.ptr.assign(static_cast<std::size_t>(matrix.n) + 1, 0);
     for (int c = 0; c < matrix.n; ++c) {
         for (std::size_t p = matrix.ptr[c]; p < matrix.ptr[c + 1]; ++p) {
@@ -158,7 +160,7 @@ GeneralMatrix GeneralMatrix::from_symmetric(const Matrix& matrix) {
 std::vector<double> GeneralMatrix::multiply(const std::vector<double>& x) const {
     // Check dimensions before applying the full nonsymmetric operator
     if (x.size() != static_cast<std::size_t>(n)) { throw std::runtime_error("Matrix-vector dimension mismatch"); }
-    std::vector<double> result(n, 0.0);
+    std::vector<double> result(rows(), 0.0);
     for (int c = 0; c < n; ++c) {
         for (std::size_t p = ptr[c]; p < ptr[c + 1]; ++p) { result[row[p]] += value[p] * x[c]; }
     }
@@ -172,24 +174,23 @@ std::vector<double> GeneralMatrix::multiply(const std::vector<double>& x) const 
  * inverse row map remaps entries; each resulting column is sorted afterward.
  */
 GeneralMatrix GeneralMatrix::permute(const std::vector<int>& rows, const std::vector<int>& columns) const {
-    // Validate two independent bijections, including equation and variable spaces
-    if (rows.size() != static_cast<std::size_t>(n) || columns.size() != static_cast<std::size_t>(n)) {
+    if (rows.size() != static_cast<std::size_t>(this->rows()) || columns.size() != static_cast<std::size_t>(n)) {
         throw std::runtime_error("General permutation dimension mismatch");
     }
-    std::vector<int> inverse_rows(n, -1);
-    std::vector<int> inverse_columns(n, -1);
-    for (int i = 0; i < n; ++i) {
-        if (rows[i] < 0 || rows[i] >= n || columns[i] < 0 || columns[i] >= n ||
-            inverse_rows[rows[i]] != -1 || inverse_columns[columns[i]] != -1) {
-            throw std::runtime_error("Invalid general matrix permutation");
+    std::vector<int> inverse_rows(this->rows(), -1), inverse_columns(n, -1);
+    auto invert = [](const std::vector<int>& order, std::vector<int>& inverse) {
+        for (int i=0; i<static_cast<int>(order.size()); ++i) {
+            if (order[i]<0 || order[i]>=static_cast<int>(order.size()) || inverse[order[i]]!=-1)
+                throw std::runtime_error("Invalid general matrix permutation");
+            inverse[order[i]]=i;
         }
-        inverse_rows[rows[i]] = i;
-        inverse_columns[columns[i]] = i;
-    }
+    };
+    invert(rows,inverse_rows); invert(columns,inverse_columns);
 
     // Rebuild columns without folding or mirroring numerical coordinates
     GeneralMatrix result;
     result.n = n;
+    result.m = this->rows();
     result.ptr.push_back(0);
     std::vector<std::pair<int, double>> column;
     for (int c = 0; c < n; ++c) {
@@ -211,7 +212,7 @@ GeneralMatrix GeneralMatrix::permute(const std::vector<int>& rows, const std::ve
  * Column lengths are invariant under the simultaneous row/column permutation.
  */
 GeneralMatrix GeneralMatrix::permute_symmetric(const std::vector<int>& order) const {
-    if (order.size()!=static_cast<std::size_t>(n)) {
+    if (!square() || order.size()!=static_cast<std::size_t>(n)) {
         throw std::runtime_error("Symmetric permutation dimension mismatch");
     }
     std::vector<int> inverse(n,-1);
@@ -248,6 +249,7 @@ GeneralMatrix GeneralMatrix::permute_symmetric(const std::vector<int>& order) co
  * unchanged; neither A+A^T values nor normal equations are used in a solve.
  */
 Matrix GeneralMatrix::ordering_graph() const {
+    if (!square()) throw std::runtime_error("A+A^T ordering requires a square matrix");
     // Fold coordinates structurally, deduplicating opposite numerical entries
     std::vector<std::pair<int, int>> edges;
     edges.reserve(row.size());
@@ -265,6 +267,42 @@ Matrix GeneralMatrix::ordering_graph() const {
     std::partial_sum(result.ptr.begin(), result.ptr.end(), result.ptr.begin());
     result.value.assign(result.row.size(), 1.0);
     return result;
+}
+
+void GeneralMatrix::validate() const {
+    if (n<0 || rows()<0 || ptr.size()!=static_cast<std::size_t>(n)+1 || ptr.front()!=0 ||
+        ptr.back()!=row.size() || row.size()!=value.size()) throw std::runtime_error("Invalid general CSC shape");
+    for (int c=0;c<n;++c) {
+        if(ptr[c]>ptr[c+1] || ptr[c+1]>row.size()) throw std::runtime_error("Invalid CSC pointers");
+        int previous=-1;
+        for(auto p=ptr[c];p<ptr[c+1];++p) {
+            if(row[p]<=previous || row[p]>=rows() || !std::isfinite(value[p]))
+                throw std::runtime_error("Invalid CSC row or value");
+            previous=row[p];
+        }
+    }
+}
+
+GeneralMatrix GeneralMatrix::transpose() const {
+    validate();
+    GeneralMatrix out;
+    out.m=n; out.n=rows();
+    out.ptr.assign(static_cast<std::size_t>(out.n)+1,0);
+    for(int r:row) ++out.ptr[r+1];
+    std::partial_sum(out.ptr.begin(),out.ptr.end(),out.ptr.begin());
+    out.row.resize(row.size()); out.value.resize(value.size());
+    auto next=out.ptr;
+    for(int c=0;c<n;++c) for(auto p=ptr[c];p<ptr[c+1];++p) {
+        auto q=next[row[p]]++; out.row[q]=c; out.value[q]=value[p];
+    }
+    return out;
+}
+
+std::vector<double> GeneralMatrix::multiply_transpose(const std::vector<double>& x) const {
+    if(x.size()!=static_cast<std::size_t>(rows())) throw std::runtime_error("Transpose multiply dimension mismatch");
+    std::vector<double> out(n,0.);
+    for(int c=0;c<n;++c) for(auto p=ptr[c];p<ptr[c+1];++p) out[c]+=value[p]*x[row[p]];
+    return out;
 }
 
 } // namespace mf

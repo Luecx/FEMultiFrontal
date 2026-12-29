@@ -1,0 +1,53 @@
+#pragma once
+#include "general_matrix.h"
+#include <cstddef>
+#include <vector>
+
+namespace mf {
+
+enum class QROrdering { Natural, NestedDissection };
+struct QROptions {
+    QROrdering ordering=QROrdering::NestedDissection;
+    int supernode_size=96;
+    int block_size=32;
+    int threads=1;
+    bool relaxed_amalgamation=true;
+    // A tolerance is used only as a diagnostic after factorization.
+    double rank_tolerance=0.0;
+    bool profile=false; // opt-in QR phase timings, no LLT/LDLT effect
+};
+
+struct QRFrontPlan {
+    int first=0, pivots=0;
+    std::vector<int> columns; // ordered column IDs, pivot prefix
+    std::vector<int> original_rows;
+    std::vector<int> original_first; // row's first local column
+    struct Entry { std::size_t source; int row, column; };
+    std::vector<Entry> entries;
+    struct Child { int id; std::vector<int> map; }; // child separator -> local columns
+    std::vector<Child> children;
+    // Conservative, no numerical dependence assumptions. A child contribution
+    // has at most its separator width rows after orthogonal compression.
+    std::size_t row_bound=0;
+    std::size_t generic_rows=0;
+    int generic_pivots=0;
+    std::vector<int> staircase; // generic full structural rank simulation
+    std::vector<int> contribution_first;
+    double work=0;
+};
+
+struct QRSymbolic {
+    int m=0,n=0;
+    std::vector<int> order, inverse_order, column_parent, owner;
+    std::vector<QRFrontPlan> fronts;
+    // Common task scheduler interface; indexes fronts rather than scalar columns.
+    std::vector<int> parent,first_child,next_child,roots,postorder,subtree_begin,subtree_size;
+    std::vector<double> subtree_work;
+    std::vector<std::size_t> r_ptr; // persistent upper factor row capacity per ordered column
+    std::vector<std::size_t> input_ptr;
+    std::vector<int> input_row; // exact pattern verification for refactorization
+    std::size_t max_rows=0,max_columns=0;
+    double factor_flops=0.0;
+    static QRSymbolic analyze(const GeneralMatrix&, const QROptions& options={});
+};
+} // namespace mf
