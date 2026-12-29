@@ -31,6 +31,7 @@ int run_qr_driver(int argc,char** argv){
         else if(arg=="--minimum-norm")minimum=true;
         else if(arg=="--fixed-panel-size")opt.adaptive_panels=false;
         else if(arg=="--profile-qr")opt.profile=true;
+        else if(arg=="--profile-compression"){opt.profile_compression=true;opt.profile=true;}
         else if(arg=="--no-relaxed-amalgamation")opt.relaxed_amalgamation=false;
         else throw std::runtime_error("Unknown QR option: "+arg);
     }
@@ -66,6 +67,20 @@ int run_qr_driver(int argc,char** argv){
             std::cout<<"profile_front_sum_s assembly="<<p[QRFactor::Assembly]
                 <<" pivot_panel="<<p[QRFactor::PivotPanel]<<" compression="<<p[QRFactor::Compression]
                 <<" export="<<p[QRFactor::Export]<<'\n';
+        }
+        if(opt.profile_compression){
+            const auto& d=factor.compression_profile();
+            const char* names[]={"larfg","larf","scratch","build_v","larft","pack_v","larfb"};
+            static_assert(sizeof(names)/sizeof(names[0])==QRCompressionProfile::Count);
+            double measured=0.;
+            std::cout<<"profile_compression_detail_s";
+            for(int i=0;i<QRCompressionProfile::Count;++i){std::cout<<' '<<names[i]<<'='<<d.seconds[i];measured+=d.seconds[i];}
+            std::cout<<" measured="<<measured<<" other="<<factor.profile_seconds()[QRFactor::Compression]-measured<<'\n';
+            std::cout<<"profile_compression_calls";
+            for(int i=0;i<QRCompressionProfile::Count;++i)std::cout<<' '<<names[i]<<'='<<d.calls[i];
+            std::cout<<" fronts="<<d.fronts<<" panels="<<d.panels
+                <<" rows_sum="<<d.rows_sum<<" columns_sum="<<d.columns_sum
+                <<" max_rows="<<d.max_rows<<" max_columns="<<d.max_columns<<'\n';
         }
         if(!std::isfinite(relative)||relative>1e-8)throw std::runtime_error("QR manufactured-solution residual check failed");
         times.push_back(sec(t,factored));

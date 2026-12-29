@@ -247,6 +247,35 @@ int main(){
             }
             ++cases;
         }
+        // Instrument only the tall contribution compression. The numerical
+        // outputs are unchanged and counters reset on refactorization.
+        {
+            auto a=random_matrix(420,96,173,100);
+            QROptions opt;opt.ordering=QROrdering::Natural;opt.supernode_size=8;
+            auto p=QRSymbolic::analyze(a,opt);QRFactor plain,profiled;
+#ifdef _OPENMP
+            opt.threads=4;
+#endif
+            plain.factorize(a,p,opt);
+            opt.profile_compression=true;profiled.factorize(a,p,opt);
+            const auto& d=profiled.compression_profile();
+            require(d.fronts>0&&d.panels>0&&d.max_rows>d.max_columns,"compression detail shape");
+            for(int i=0;i<QRCompressionProfile::Count;++i)
+                require(d.calls[i]>0&&d.seconds[i]>0,"missing compression kernel timing");
+            double sum=0;for(double v:d.seconds)sum+=v;
+            require(sum<=profiled.profile_seconds()[QRFactor::Compression],"compression detail exceeds enclosing phase");
+            auto r=plain.R(),q=profiled.R();require(r.ptr==q.ptr&&r.row==q.row,"profile changed R pattern");
+            close(std::vector<double>(r.value.begin(),r.value.end()),std::vector<double>(q.value.begin(),q.value.end()));
+            auto rhs=wave(a.rows()*5);
+            close(plain.apply_QT(rhs,5),profiled.apply_QT(rhs,5));
+            opt.profile_compression=false;profiled.factorize(a,p,opt);
+            require(profiled.compression_profile().fronts==0,"profile counter not reset");
+            // A root-only matrix has pivot panels but no compression.
+            auto root=random_matrix(50,1,7,100);
+            auto root_plan=QRSymbolic::analyze(root,opt);
+            opt.profile_compression=true;profiled.factorize(root,root_plan,opt);
+            require(profiled.compression_profile().fronts==0,"pivot panel counted as compression");
+        }
         // Multi-column blocks and nontrivial scaling; no tiny pivot is discarded.
         {
             QROptions opt;opt.rank_tolerance=1e-9;auto a=matrix(3,3,{1e-20,0.,0.,0.,1.,0.,0.,0.,1e-10});auto p=QRSymbolic::analyze(a,opt);

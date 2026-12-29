@@ -71,13 +71,37 @@ template<class F> void qr_ranges(int count,double work,int threads,int grain,F&&
 #endif
     fn(0,count);
 }
+// The uninstrumented instantiation has no clock calls or counters.
+template<bool Enabled> struct CompressionTimer {
+    CompressionTimer(QRCompressionProfile*,QRCompressionProfile::Stage) noexcept {}
+};
+template<> struct CompressionTimer<true> {
+    using Clock=std::chrono::steady_clock;
+    QRCompressionProfile* p;
+    QRCompressionProfile::Stage stage;
+    Clock::time_point start;
+    CompressionTimer(QRCompressionProfile* profile,QRCompressionProfile::Stage s)
+        :p(profile),stage(s),start(Clock::now()){}
+    ~CompressionTimer(){
+        p->seconds[stage]+=std::chrono::duration<double>(Clock::now()-start).count();
+        ++p->calls[stage];
+    }
+};
+
 // Factor a panel with Householder updates restricted to its staircase, then
 // use compact WY on the remaining columns. Accepted rows occupy a contiguous
 // prefix even if a pivot column is identically zero.
+template<bool Detail=false>
 void factor_range(double* f,int m,int ld,int n,const std::vector<int>& end,int begin,int finish,int width,
-        int& row,std::vector<ActiveHouseholder>& all,std::vector<int>& accepted,int threads,PanelScratch& scratch,bool adaptive) {
+        int& row,std::vector<ActiveHouseholder>& all,std::vector<int>& accepted,int threads,PanelScratch& scratch,bool adaptive,QRCompressionProfile* detail=nullptr) {
     if(m==0)return;
+    if constexpr(Detail){
+        ++detail->fronts;detail->rows_sum+=m-row;detail->columns_sum+=finish-begin;
+        detail->max_rows=std::max(detail->max_rows,m-row);
+        detail->max_columns=std::max(detail->max_columns,finish-begin);
+    }
     for(int left=begin;left<finish;){
+        if constexpr(Detail)++detail->panels;
         int panel=width;
         if(adaptive){
             int height=m-row,remaining=n-left;
@@ -91,12 +115,16 @@ void factor_range(double* f,int m,int ld,int n,const std::vector<int>& end,int b
             int h=end[j]-row;
             if(h<=0)continue;
             double* col=f+static_cast<std::size_t>(j)*ld+row;
-            auto hh=kernel::larfg(h,col);
+            kernel::QRReflectorResult hh;
+            {CompressionTimer<Detail> timer(detail,QRCompressionProfile::Larfg);hh=kernel::larfg(h,col);}
             if(!hh.nonzero)continue;
             accepted.push_back(j);
             if(hh.tau!=0){
                 all.push_back({j,row,end[j],hh.tau});
-                if(j+1<right)kernel::larf_columns(h,col,hh.tau,f+static_cast<std::size_t>(j+1)*ld+row,ld,right-j-1);
+                if(j+1<right){
+                    CompressionTimer<Detail> timer(detail,QRCompressionProfile::Larf);
+                    kernel::larf_columns(h,col,hh.tau,f+static_cast<std::size_t>(j+1)*ld+row,ld,right-j-1);
+                }
             }
             ++row;
         }
@@ -104,13 +132,16 @@ void factor_range(double* f,int m,int ld,int n,const std::vector<int>& end,int b
         if(!b||right==n)continue;
         if(b==1){
             auto h=all.back();auto* v=f+static_cast<std::size_t>(h.column)*ld+h.first;
+            CompressionTimer<Detail> timer(detail,QRCompressionProfile::Larf);
             kernel::larf_columns(h.end-h.first,v,h.tau,f+static_cast<std::size_t>(right)*ld+h.first,ld,n-right);
             continue;
         }
         int stop=all.back().end, height=stop-start;
         auto& v=scratch.v;auto& t=scratch.t;auto& tau=scratch.tau;
+        {CompressionTimer<Detail> timer(detail,QRCompressionProfile::Scratch);
         scratch.resize(v,static_cast<std::size_t>(height)*b);
-        scratch.resize(t,static_cast<std::size_t>(b)*b);scratch.resize(tau,b);scratch.first.resize(b);scratch.last.resize(b);
+        scratch.resize(t,static_cast<std::size_t>(b)*b);scratch.resize(tau,b);scratch.first.resize(b);scratch.last.resize(b);}
+        {CompressionTimer<Detail> timer(detail,QRCompressionProfile::BuildV);
         for(int j=0;j<b;++j){
             auto h=all[first_h+j];scratch.first[j]=h.first-start;scratch.last[j]=h.end-start;auto* base=v.data()+static_cast<std::size_t>(j)*height;
             auto* dest=base+h.first-start;
@@ -119,15 +150,19 @@ void factor_range(double* f,int m,int ld,int n,const std::vector<int>& end,int b
             std::copy(src+1,src+h.end-h.first,dest+1);
             std::fill(base+h.end-start,base+height,0.);tau[j]=h.tau;
         }
-        kernel::larft(height,b,v.data(),tau.data(),t.data(),scratch.first.data(),scratch.last.data());
+        }
+        {CompressionTimer<Detail> timer(detail,QRCompressionProfile::Larft);
+        kernel::larft(height,b,v.data(),tau.data(),t.data(),scratch.first.data(),scratch.last.data());}
         const bool pack=height>=8&&static_cast<double>(height)*b>=1024&&n-right>=16;
-        if(pack)scratch.pack(height,b);
+        if(pack){CompressionTimer<Detail> timer(detail,QRCompressionProfile::PackV);scratch.pack(height,b);}
         // A single existing OpenMP team handles tree tasks and disjoint
         // trailing-column tiles. Work is allocated before spawning tasks.
         // Aim for several tiles per worker, with a work-based lower bound
         // to amortize task cost even for narrow/tall rectangular fronts.
         int tile=64;
-        auto& work=scratch.work;scratch.resize(work,static_cast<std::size_t>(n-right)*b);
+        auto& work=scratch.work;
+        {CompressionTimer<Detail> timer(detail,QRCompressionProfile::Scratch);scratch.resize(work,static_cast<std::size_t>(n-right)*b);}
+        CompressionTimer<Detail> update_timer(detail,QRCompressionProfile::Larfb);
 #ifdef _OPENMP
         const double per_col=static_cast<double>(height)*b;
         int target=std::max(4,static_cast<int>(std::ceil(static_cast<double>(n-right)/(2.0*threads))));
@@ -170,7 +205,9 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
     WorkspaceCounter memory;
     std::atomic<std::size_t> inherited{0};
     using Clock=std::chrono::steady_clock;
-    std::vector<std::array<double,PhaseCount>> profile(options.profile?nf:0);
+    std::vector<std::array<double,PhaseCount>> profile((options.profile||options.profile_compression)?nf:0);
+    std::vector<QRCompressionProfile> compression_detail(options.profile_compression?nf:0);
+    compression_profile_={};
     profile_seconds_.fill(0.);
     std::atomic<bool> failed{false};std::exception_ptr failure;
     auto process=[&](const int* ids,int count){
@@ -179,9 +216,9 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
             int id=ids?ids[ii]:ii;const auto& fp=plan.fronts[id];const int n=static_cast<int>(fp.columns.size());
             auto& record=records_[id];record.reflectors.clear();
             Clock::time_point stamp;
-            if(options.profile)stamp=Clock::now();
+            if(options.profile||options.profile_compression)stamp=Clock::now();
             auto phase=[&](Phase p){
-                if(options.profile){auto now=Clock::now();profile[id][p]+=std::chrono::duration<double>(now-stamp).count();stamp=now;}
+                if(options.profile||options.profile_compression){auto now=Clock::now();profile[id][p]+=std::chrono::duration<double>(now-stamp).count();stamp=now;}
             };
             // The compatible unary path owns the child's backing storage.
             // Other fronts count-sort rows, then assemble disjoint column tiles.
@@ -281,7 +318,10 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
             auto& c=contributions[id];const int s=n-fp.pivots;
             c.ptr.assign(static_cast<std::size_t>(s)+1,0);
             if(s && m-pivots>s){
-                factor_range(f,m,ld,n,end,fp.pivots,n,options.block_size,row,all,accepted,options.threads,scratch,options.adaptive_panels);
+                if(options.profile_compression)
+                    factor_range<true>(f,m,ld,n,end,fp.pivots,n,options.block_size,row,all,accepted,options.threads,scratch,options.adaptive_panels,&compression_detail[id]);
+                else
+                    factor_range(f,m,ld,n,end,fp.pivots,n,options.block_size,row,all,accepted,options.threads,scratch,options.adaptive_panels);
                 for(int r=pivots;r<row;++r){c.slots.push_back(record.slots[r]);c.first.push_back(accepted[r]-fp.pivots);}
             }else if(s){
                 int first=fp.pivots;
@@ -333,6 +373,7 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
     };
     engine::traverse<2,2000000>(plan,options.threads,true,process,failed,failure,&threads_used_);
     for(const auto& p:profile)for(int j=0;j<PhaseCount;++j)profile_seconds_[j]+=p[j];
+    for(const auto& p:compression_detail)compression_profile_.add(p);
     peak_workspace_bytes_=memory.peak.load();inherited_fronts_=inherited.load();
     std::vector<char> used(plan.m,0);
     double max_pivot=0;minimum_pivot_=std::numeric_limits<double>::infinity();

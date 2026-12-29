@@ -217,3 +217,47 @@ square matrices and the two constraint matrices for 1 and 16 threads.
 The unchanged baseline and the fixed-width option allow us to identify
 whether an optimization regresses a particular shape. A comparison
 with SuiteSparseQR requires a separate matched benchmark.
+
+## Compression-only kernel profiling
+
+The V3 classical compression can now be instrumented independently using
+`--profile-compression`, which also enables the enclosing QR phase timer.
+No changes to the numerical operations, panel sizes or scheduling.
+Uninstrumented factorization instantiates the timer-free code path.
+
+Each trial reports `profile_compression_detail_s`:
+
+- `larfg`: scaled Householder generation.
+- `larf`: unblocked panel and single-reflector trailing updates.
+- `scratch`: explicit V, T, tau and work-buffer resizing.
+- `build_v`: materialization of V (leading one, zeros and active tails).
+- `larft`: compact WY triangular factor.
+- `pack_v`: optional eight-row packed V construction, including its
+  internal scratch resizing.
+- `larfb`: complete trailing WY update, including task dispatch and wait.
+- `other`: enclosing compression time minus the listed timers (loop,
+  metadata, forwarding short contributions, timer overhead).
+
+The companion `profile_compression_calls` line reports call counts
+(`larfb` counts panels, not tiles), number of actual tall compressions,
+panels and input shape statistics. Each front owns its counters; reduction
+happens after traversal. The timers measure sums of front-local durations,
+not CPU time and not parallel wall-clock time. In particular a parent may
+execute other tasks during a WY taskgroup. Fine-grained clocks have
+overhead: compare profiled runs against an enclosing-phase-only run, and
+use only uninstrumented runs for final performance decisions.
+
+```bash
+export OMP_DYNAMIC=FALSE OMP_PROC_BIND=close OMP_PLACES=cores
+for matrix in constraints_local constraints_distributed least_squares_tall; do
+    for t in 1 4 16; do
+        for mode in --profile-qr --profile-compression; do
+            echo "MATRIX=$matrix THREADS=$t PROFILE=$mode"
+            ./build/native-omp/mfsolve "benchmark/qr_matrices/$matrix.mtx" \
+                --factorization qr --threads "$t" --repeat 5 "$mode"
+        done
+    done
+done | tee qr-compression-detail.log
+```
+
+The TPQRT experiment is not included in this branch.

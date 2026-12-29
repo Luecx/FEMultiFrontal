@@ -2,9 +2,25 @@
 #include "qr_symbolic.h"
 #include <memory>
 #include <array>
+#include <algorithm>
 #include <vector>
 
 namespace mf {
+
+// Detailed timers are local to the compression front owner. The WY
+// update includes task-group elapsed time, not worker CPU time.
+struct QRCompressionProfile {
+    enum Stage { Larfg, Larf, Scratch, BuildV, Larft, PackV, Larfb, Count };
+    std::array<double,Count> seconds{};
+    std::array<std::size_t,Count> calls{};
+    std::size_t fronts=0,panels=0,rows_sum=0,columns_sum=0;
+    int max_rows=0,max_columns=0;
+    void add(const QRCompressionProfile& p){
+        for(int i=0;i<Count;++i){seconds[i]+=p.seconds[i];calls[i]+=p.calls[i];}
+        fronts+=p.fronts;panels+=p.panels;rows_sum+=p.rows_sum;columns_sum+=p.columns_sum;
+        max_rows=std::max(max_rows,p.max_rows);max_columns=std::max(max_columns,p.max_columns);
+    }
+};
 
 class QRFactor {
 public:
@@ -37,6 +53,7 @@ public:
     bool ready() const {return ready_;}
     // Sum of front-local elapsed times; concurrent phases may overlap.
     const std::array<double,PhaseCount>& profile_seconds() const {return profile_seconds_;}
+    const QRCompressionProfile& compression_profile() const {return compression_profile_;}
 private:
     struct Reflector {int first,end;std::size_t offset;double tau;};
     struct Record {
@@ -54,6 +71,7 @@ private:
     std::size_t peak_workspace_bytes_=0,inherited_fronts_=0;
     bool ready_=false;
     std::array<double,PhaseCount> profile_seconds_{};
+    QRCompressionProfile compression_profile_;
     std::unique_ptr<QRSymbolic> minimum_plan_;
     std::unique_ptr<QRFactor> minimum_factor_;
     void require_ready() const;
