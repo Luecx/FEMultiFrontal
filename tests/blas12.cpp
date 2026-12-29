@@ -37,11 +37,14 @@ static std::vector<double> wave(std::size_t n, double step) {
     return result;
 }
 
-// Sorted indices below n: without holes, with a few and with many
+// Sorted indices below n: dense, isolated holes, sparse and clustered runs
 static std::vector<int> indices(int n, int layout) {
     std::vector<int> result;
     for (int i = 0; i < n; ++i) {
-        if ((layout == 1 && i % 13 == 2) || (layout == 2 && i % 3 == 1)) { continue; }
+        if ((layout == 1 && i % 13 == 2) || (layout == 2 && i % 3 == 1) ||
+            (layout == 3 && i % 5 != 2) || (layout == 4 && (i < 3 || i % 41 >= 17))) {
+            continue;
+        }
         result.push_back(i);
     }
     return result;
@@ -76,6 +79,17 @@ static void check_blas1(int n, int layout) {
     require(std::abs(kernel::dot_indexed(count, x.data(), active.data(), start.data()) - sum) < 1e-12,
             "dot_indexed mismatch");
     require(kernel::amax(active, x.data()) == largest, "amax mismatch");
+    if (count > 0) {
+        auto special = x;
+        // An ignored NaN must never hide an earlier/later finite maximum.
+        special[active.front()] = std::numeric_limits<double>::quiet_NaN();
+        if (count > 1) { special[active.back()] = -std::numeric_limits<double>::infinity(); }
+        require(kernel::amax(active, special.data()) ==
+                    (count > 1 ? std::numeric_limits<double>::infinity() : 0.0),
+                "amax nonfinite mismatch");
+        std::fill(special.begin(), special.end(), std::numeric_limits<double>::quiet_NaN());
+        require(kernel::amax(active, special.data()) == 0.0, "amax all NaN mismatch");
+    }
 
     for (int i : active) {
         actual    = start;
@@ -84,10 +98,9 @@ static void check_blas1(int n, int layout) {
     }
 }
 
-static void check_gemv(int n, int k, int layout) {
+static void check_gemv(int n, int k, int layout, int x_stride = 5) {
     const auto active   = indices(n, layout);
     const int  stride   = n + 3;
-    const int  x_stride = 5;
     const auto a        = wave(static_cast<std::size_t>(stride) * k, 0.31);
     const auto x        = wave(static_cast<std::size_t>(x_stride) * k, 0.9);
     const auto start    = wave(n, 0.2);
@@ -111,14 +124,31 @@ static void check_ger(int n, int layout) {
     const auto columns = indices(n, layout);
     const auto x       = wave(rows.size(), 0.4);
     const auto y       = wave(n, 0.8);
-    const auto start   = wave(static_cast<std::size_t>(n) * n, 0.05);
+    const int stride = n + 3;
+    const auto start   = wave(static_cast<std::size_t>(n) * stride, 0.05);
 
     auto actual = start, expected = start;
-    require(kernel::ger(rows, x.data(), columns, y.data(), actual.data(), n), "ger rejected finite values");
+    require(kernel::ger(rows, x.data(), columns, y.data(), actual.data(), stride), "ger rejected finite values");
     for (std::size_t i = 0; i < rows.size(); ++i) {
-        for (int c : columns) { expected[static_cast<std::size_t>(rows[i]) * n + c] -= x[i] * y[c]; }
+        for (int c : columns) { expected[static_cast<std::size_t>(rows[i]) * stride + c] -= x[i] * y[c]; }
     }
     compare(actual, expected, "ger mismatch");
+    if (!rows.empty() && !columns.empty()) {
+        // Check an invalid output in each of the first four rows and columns
+        // plus the last row/column, covering tile bodies, holes and tails.
+        auto probe = [&](std::size_t r, std::size_t c, double invalid) {
+            actual = start;
+            actual[static_cast<std::size_t>(rows[r]) * stride + columns[c]] = invalid;
+            require(!kernel::ger(rows, x.data(), columns, y.data(), actual.data(), stride),
+                    "ger accepted nonfinite output");
+        };
+        for (std::size_t r = 0; r < std::min<std::size_t>(4, rows.size()); ++r) {
+            for (std::size_t c = 0; c < std::min<std::size_t>(4, columns.size()); ++c) {
+                probe(r, c, std::numeric_limits<double>::quiet_NaN());
+            }
+        }
+        probe(rows.size() - 1, columns.size() - 1, std::numeric_limits<double>::infinity());
+    }
 }
 
 static void check_spr(int n, int origin) {
@@ -167,17 +197,19 @@ static void check_trsv_panel(int size, int width, int layout) {
 
 int main() {
     try {
-        for (int layout : {0, 1, 2}) {
-            for (int n : {0, 1, 3, 4, 5, 8, 15, 16, 17, 31, 32, 33, 64, 101}) {
+        for (int layout : {0, 1, 2, 3, 4}) {
+            for (int n : {0, 1, 3, 4, 5, 7, 8, 9, 15, 16, 17, 31, 32, 33, 64, 101, 257}) {
                 check_blas1(n, layout);
                 check_ger(n, layout);
                 for (int k : {0, 1, 2, 7, 32}) { check_gemv(n, k, layout); }
             }
+            check_gemv(129, 32, layout, 132);
+            if (layout >= 3) { continue; } // the TRSV fixture requires at least one third of the rows
             for (int size : {1, 2, 8, 9, 16, 17, 40}) {
                 for (int width = 1; width <= std::min(8, size); ++width) { check_trsv_panel(size, width, layout); }
             }
         }
-        for (int n : {0, 1, 4, 9, 33}) {
+        for (int n : {0, 1, 4, 9, 33, 1023, 1024, 1027}) {
             check_spr(n, 0);
             check_spr(n, 7);
         }
