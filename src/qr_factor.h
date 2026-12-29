@@ -30,6 +30,8 @@ public:
     std::size_t r_entries() const;
     std::size_t peak_workspace_bytes() const {return peak_workspace_bytes_;}
     std::size_t inherited_fronts() const {return inherited_fronts_;}
+    std::size_t tpqrt_fronts() const {return tpqrt_fronts_;}
+    std::size_t tpqrt_fallbacks() const {return tpqrt_fallbacks_;}
     int threads_used() const {return threads_used_;}
     std::size_t fronts() const {return records_.size();}
     std::size_t maximum_front() const {return ready_?symbolic_->max_columns:0;}
@@ -38,7 +40,7 @@ public:
     // Sum of front-local elapsed times; concurrent phases may overlap.
     const std::array<double,PhaseCount>& profile_seconds() const {return profile_seconds_;}
 private:
-    struct Reflector {int first,end;std::size_t offset;double tau;};
+    struct Reflector {int first,end;std::size_t offset;double tau;int tail_first;int tail_begin()const{return tail_first;}};
     struct Record {
         std::vector<int> slots;
         std::vector<Reflector> reflectors;
@@ -51,7 +53,7 @@ private:
     std::vector<int> pivot_slot_,pivot_columns_,output_slots_;
     int estimated_rank_=0,threads_used_=1;
     double minimum_pivot_=0;
-    std::size_t peak_workspace_bytes_=0,inherited_fronts_=0;
+    std::size_t peak_workspace_bytes_=0,inherited_fronts_=0,tpqrt_fronts_=0,tpqrt_fallbacks_=0;
     bool ready_=false;
     std::array<double,PhaseCount> profile_seconds_{};
     std::unique_ptr<QRSymbolic> minimum_plan_;

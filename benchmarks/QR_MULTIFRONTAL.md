@@ -217,3 +217,47 @@ square matrices and the two constraint matrices for 1 and 16 threads.
 The unchanged baseline and the fixed-width option allow us to identify
 whether an optimization regresses a particular shape. A comparison
 with SuiteSparseQR requires a separate matched benchmark.
+
+## Isolated compression experiment (V4)
+
+`--qr-compression classic` (default) retains V3 compression.
+`--qr-compression tpqrt` first QR-factorizes the leading square of a tall
+separator contribution, then merges the remaining pentagonal rows with
+that upper triangular R using blocked triangular-pentagonal QR. Each
+merge reflector has one implicit unit in R and a contiguous lower tail;
+the zero gap is not stored or used in the WY products. The leading-square
+factorization is attempted in scratch so an exact missing pivot can
+fall back to the original rank-safe path without modifying the front.
+The full Q includes both stages. No numerical threshold or approximation
+is used, and the column ordering and pivot-panel path are unchanged.
+The different floating-point operation order may change rounding and
+computed rank for nearly/exactly dependent input.
+
+The output includes `tpqrt_fronts` (successful specialized compressions)
+and `tpqrt_fallbacks` (requested compressions handled classically).
+Both use the same panel-size option, scheduler, and input. Compare
+compression phase times as well as overall factor and solve times;
+the profile is a sum of front-local elapsed times, not parallel wall
+time. Scratch for the square QR and packed kernels is not included in
+the existing front/contribution workspace metric.
+
+Suggested Warp9 experiment on the existing generated matrices:
+
+```bash
+export OMP_DYNAMIC=FALSE OMP_PROC_BIND=close OMP_PLACES=cores
+for matrix in constraints_local constraints_distributed least_squares_tall; do
+    for t in 1 4 16; do
+        for mode in classic tpqrt; do
+            echo "MATRIX=$matrix THREADS=$t COMPRESSION=$mode"
+            ./build/native-omp/mfsolve "benchmark/qr_matrices/$matrix.mtx" \
+                --factorization qr --threads "$t" --repeat 7 \
+                --qr-compression "$mode" --profile-qr
+        done
+    done
+done | tee qr-compression-v4.log
+```
+
+This experiment does not change LLT/LDLT, the symbolic analysis, main
+pivot panels, assembly or contribution export layout. The only necessary
+change outside compression is retaining and replaying split-support Q
+reflectors. The classic mode remains the default until benchmarked.

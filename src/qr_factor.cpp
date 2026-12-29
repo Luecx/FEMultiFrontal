@@ -1,5 +1,6 @@
 #include "qr_factor.h"
 #include "kernel/lapack/householder.h"
+#include "kernel/lapack/qr_tpqrt.h"
 #include "multifrontal_engine.h"
 #include <algorithm>
 #include <atomic>
@@ -20,7 +21,10 @@ struct Contribution {
     std::size_t offset=0;
     std::size_t bytes() const {return values.size()*sizeof(double)+ptr.size()*sizeof(std::size_t)+(slots.size()+first.size())*sizeof(int);}
 };
-struct ActiveHouseholder {int column,first,end;double tau;};
+struct ActiveHouseholder {
+    int column,first,end;double tau;int tail_first=-1;
+    int tail_begin()const{return tail_first<0?first+1:tail_first;}
+};
 struct WorkspaceCounter {
     std::atomic<std::size_t> live{0},peak{0};
     void add(std::size_t n){auto x=live.fetch_add(n)+n;auto p=peak.load();while(p<x&&!peak.compare_exchange_weak(p,x)){}}
@@ -152,6 +156,83 @@ void factor_range(double* f,int m,int ld,int n,const std::vector<int>& end,int b
         }
     }
 }
+// Exact triangular-pentagonal compression. First QR the leading s rows
+// on a private square copy, then merge the remaining pentagonal rows with
+// R using reflectors [e_j; v_j]. Never form A^T A or discard a direction.
+// If the leading square has an exact zero pivot, leave the original front
+// untouched and use the general rank-safe compression instead.
+bool compress_tpqrt(double* f,int m,int ld,int n,const std::vector<int>& end,int begin,
+                    int& row,std::vector<ActiveHouseholder>& all,std::vector<int>& accepted,
+                    const QROptions& options,PanelScratch& scratch){
+    const int s=n-begin,start=row,split=start+s;
+    if(s<2||split>=m)return false;
+    std::vector<int> top_end(s);
+    for(int j=0;j<s;++j){
+        top_end[j]=std::min(s,end[begin+j]-start);
+        if(top_end[j]<=j)return false; // no structural full-rank leading triangle
+    }
+    memory::UninitializedValues square(static_cast<std::size_t>(s)*s);
+    for(int j=0;j<s;++j)std::copy_n(f+static_cast<std::size_t>(begin+j)*ld+start,top_end[j],square.data()+static_cast<std::size_t>(j)*s);
+    std::vector<ActiveHouseholder> top_h;std::vector<int> top_accepted;
+    int rank=0;
+    factor_range(square.data(),s,s,s,top_end,0,s,options.block_size,rank,top_h,top_accepted,options.threads,scratch,options.adaptive_panels);
+    if(rank!=s)return false;
+    for(int j=0;j<s;++j)std::copy_n(square.data()+static_cast<std::size_t>(j)*s,top_end[j],f+static_cast<std::size_t>(begin+j)*ld+start);
+    for(auto h:top_h)all.push_back({begin+h.column,start+h.first,start+h.end,h.tau});
+    // The top R is full rank. Its lower triangle holds the first-stage Q
+    // tails and is never read or overwritten by the TPQRT merge.
+    std::vector<int> top_rows;
+    for(int left=begin;left<n;){
+        int width=options.block_size;
+        if(options.adaptive_panels){
+            if(m-split<=64||n-left<=32)width=std::min(width,8);
+            else if(m-split<=256||n-left<=96)width=std::min(width,16);
+        }
+        const int right=std::min(n,left+width);
+        const auto first_h=all.size();
+        for(int j=left;j<right;++j){
+            double* col=f+static_cast<std::size_t>(j)*ld;
+            int first=start+j-begin,h=std::max(0,end[j]-split);
+            auto hh=kernel::tp_larfg(col[first],h,col+split);
+            if(hh.tau!=0){
+                all.push_back({j,first,end[j],hh.tau,split});
+                if(j+1<right)kernel::tp_larf_columns(h,col+split,hh.tau,col+ld+first,col+ld+split,ld,right-j-1);
+            }
+            accepted.push_back(j);
+        }
+        const int b=static_cast<int>(all.size()-first_h);
+        if(b&&right<n){
+            const int height=all.back().end-split;
+            auto& v=scratch.v;auto& t=scratch.t;auto& tau=scratch.tau;
+            scratch.resize(v,static_cast<std::size_t>(height)*b);
+            scratch.resize(t,static_cast<std::size_t>(b)*b);scratch.resize(tau,b);
+            scratch.first.assign(b,0);scratch.last.resize(b);top_rows.resize(b);
+            for(int j=0;j<b;++j){
+                const auto h=all[first_h+j];const int len=h.end-split;
+                auto* dest=v.data()+static_cast<std::size_t>(j)*height;
+                std::copy_n(f+static_cast<std::size_t>(h.column)*ld+split,len,dest);
+                std::fill(dest+len,dest+height,0.);
+                scratch.last[j]=len;top_rows[j]=h.first-start;tau[j]=h.tau;
+            }
+            kernel::larft(height,b,v.data(),tau.data(),t.data(),scratch.first.data(),scratch.last.data());
+            const bool pack=height>=8&&static_cast<double>(height)*b>=1024&&n-right>=16;
+            if(pack)scratch.pack(height,b);
+            auto& work=scratch.work;scratch.resize(work,static_cast<std::size_t>(n-right)*b);
+            qr_ranges(n-right,static_cast<double>(height)*b*(n-right),options.threads,4,[&](int lo,int hi){
+                for(int c=lo;c<hi;c+=64){
+                    int count=std::min(64,hi-c);
+                    auto* col=f+static_cast<std::size_t>(right+c)*ld;
+                    kernel::tp_larfb(height,b,count,v.data(),t.data(),top_rows.data(),scratch.last.data(),col+start,col+split,ld,
+                        work.data()+static_cast<std::size_t>(c)*b,pack?scratch.packed.data():nullptr,scratch.offsets.data(),scratch.block_first.data());
+                }
+            });
+        }
+        left=right;
+    }
+    row=split;
+    return true;
+}
+
 }
 
 void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QROptions& options){
@@ -168,7 +249,7 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
     records_.resize(nf);pivot_slot_.assign(a.n,-1);pivot_columns_.clear();output_slots_.clear();
     std::vector<Contribution> contributions(nf);
     WorkspaceCounter memory;
-    std::atomic<std::size_t> inherited{0};
+    std::atomic<std::size_t> inherited{0},tpqrt_count{0},tpqrt_fallback{0};
     using Clock=std::chrono::steady_clock;
     std::vector<std::array<double,PhaseCount>> profile(options.profile?nf:0);
     profile_seconds_.fill(0.);
@@ -281,7 +362,12 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
             auto& c=contributions[id];const int s=n-fp.pivots;
             c.ptr.assign(static_cast<std::size_t>(s)+1,0);
             if(s && m-pivots>s){
-                factor_range(f,m,ld,n,end,fp.pivots,n,options.block_size,row,all,accepted,options.threads,scratch,options.adaptive_panels);
+                bool specialized=false;
+                if(options.tpqrt_compression){
+                    specialized=compress_tpqrt(f,m,ld,n,end,fp.pivots,row,all,accepted,options,scratch);
+                    (specialized?tpqrt_count:tpqrt_fallback).fetch_add(1,std::memory_order_relaxed);
+                }
+                if(!specialized)factor_range(f,m,ld,n,end,fp.pivots,n,options.block_size,row,all,accepted,options.threads,scratch,options.adaptive_panels);
                 for(int r=pivots;r<row;++r){c.slots.push_back(record.slots[r]);c.first.push_back(accepted[r]-fp.pivots);}
             }else if(s){
                 int first=fp.pivots;
@@ -306,13 +392,13 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
                 }
             });
             std::size_t tails=0;
-            for(auto h:all)tails+=h.end-h.first-1;
+            for(auto h:all)tails+=h.end-h.tail_begin();
             record.tails.clear();record.tails.resize(tails);record.reflectors.reserve(all.size());std::size_t offset=0;
-            for(auto h:all){record.reflectors.push_back({h.first,h.end,offset,h.tau});offset+=h.end-h.first-1;}
+            for(auto h:all){record.reflectors.push_back({h.first,h.end,offset,h.tau,h.tail_begin()});offset+=h.end-h.tail_begin();}
             qr_ranges(static_cast<int>(all.size()),static_cast<double>(tails),options.threads,8,[&](int lo,int hi){
                 for(int j=lo;j<hi;++j){
-                    auto h=all[j];int len=h.end-h.first-1;
-                    if(len)std::copy_n(f+static_cast<std::size_t>(h.column)*ld+h.first+1,len,record.tails.data()+record.reflectors[j].offset);
+                    auto h=all[j];int len=h.end-h.tail_begin();
+                    if(len)std::copy_n(f+static_cast<std::size_t>(h.column)*ld+h.tail_begin(),len,record.tails.data()+record.reflectors[j].offset);
                 }
             });
             std::atomic<bool> bad{false};
@@ -333,7 +419,7 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
     };
     engine::traverse<2,2000000>(plan,options.threads,true,process,failed,failure,&threads_used_);
     for(const auto& p:profile)for(int j=0;j<PhaseCount;++j)profile_seconds_[j]+=p[j];
-    peak_workspace_bytes_=memory.peak.load();inherited_fronts_=inherited.load();
+    peak_workspace_bytes_=memory.peak.load();inherited_fronts_=inherited.load();tpqrt_fronts_=tpqrt_count.load();tpqrt_fallbacks_=tpqrt_fallback.load();
     std::vector<char> used(plan.m,0);
     double max_pivot=0;minimum_pivot_=std::numeric_limits<double>::infinity();
     for(int j=0;j<a.n;++j)if(pivot_slot_[j]>=0){
@@ -356,10 +442,10 @@ void QRFactor::apply_front(const Record& record,double* w,int nrhs,bool transpos
     for(int c=0;c<nrhs;++c)for(int r=0;r<m;++r)local[static_cast<std::size_t>(c)*m+r]=w[static_cast<std::size_t>(c)*symbolic_->m+record.slots[r]];
     const int count=static_cast<int>(record.reflectors.size());
     auto one=[&](int i){
-        const auto& h=record.reflectors[i];int tail=h.end-h.first-1;
+        const auto& h=record.reflectors[i];int tail=h.end-h.tail_begin();
         for(int c=0;c<nrhs;++c){
             auto* x=local.data()+static_cast<std::size_t>(c)*m+h.first;const auto* v=record.tails.data()+h.offset;
-            double a=-h.tau*(x[0]+kernel::qr_dot(tail,v,x+1));x[0]+=a;kernel::qr_axpy(tail,a,v,x+1);
+            double* y=x+h.tail_begin()-h.first;double a=-h.tau*(x[0]+kernel::qr_dot(tail,v,y));x[0]+=a;kernel::qr_axpy(tail,a,v,y);
         }
     };
     if(nrhs<4){
@@ -369,12 +455,12 @@ void QRFactor::apply_front(const Record& record,double* w,int nrhs,bool transpos
         const int width=options_.block_size;
         auto block=[&](int begin,int end){
             int b=end-begin,first=record.reflectors[begin].first,last=first;
-            for(int j=begin;j<end;++j)last=std::max(last,record.reflectors[j].end);
+            for(int j=begin;j<end;++j){first=std::min(first,record.reflectors[j].first);last=std::max(last,record.reflectors[j].end);}
             int height=last-first;
             memory::Values v(static_cast<std::size_t>(height)*b,0.),tau(b),t(static_cast<std::size_t>(b)*b),work(static_cast<std::size_t>(b)*nrhs);
             for(int j=0;j<b;++j){const auto& h=record.reflectors[begin+j];
                 auto* dest=v.data()+static_cast<std::size_t>(j)*height+h.first-first;dest[0]=1.;
-                std::copy_n(record.tails.data()+h.offset,h.end-h.first-1,dest+1);tau[j]=h.tau;
+                std::copy_n(record.tails.data()+h.offset,h.end-h.tail_begin(),dest+h.tail_begin()-h.first);tau[j]=h.tau;
             }
             kernel::larft(height,b,v.data(),tau.data(),t.data());
             kernel::larfb(height,b,nrhs,v.data(),t.data(),local.data()+first,m,transpose,work.data());

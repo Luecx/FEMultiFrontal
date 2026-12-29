@@ -16,6 +16,7 @@ struct QROptions {
     double rank_tolerance=0.0;
     bool adaptive_panels=true; // block_size is the upper bound
     bool profile=false; // opt-in QR phase timings, no LLT/LDLT effect
+    bool tpqrt_compression=false; // opt-in isolated compression experiment
 };
 
 struct QRFrontPlan {

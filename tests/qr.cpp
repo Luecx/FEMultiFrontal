@@ -247,6 +247,40 @@ int main(){
             }
             ++cases;
         }
+        // Compression-only TPQR: exact reconstruction on a tall dense
+        // natural-order front, both scalar and batched Q application,
+        // block tails and reusing an unchanged symbolic pattern.
+        {
+            constexpr int m=360,n=96;
+            auto a=random_matrix(m,n,194,100);
+            QROptions opt;opt.ordering=QROrdering::Natural;opt.supernode_size=8;
+            opt.tpqrt_compression=true;opt.block_size=16;
+#ifdef _OPENMP
+            opt.threads=4;
+#endif
+            auto p=QRSymbolic::analyze(a,opt);QRFactor q;
+            q.factorize(a,p,opt);require(q.tpqrt_fronts()>0,"TPQR compression not exercised");
+            check(a,opt,n);
+            opt.block_size=7;check(a,opt,n);
+            // Retain the CSC pattern but force the leading square after
+            // the first pivot block to be rank-deficient. The bottom is
+            // still full rank. The fallback must not consume any rows.
+            for(int j=0;j<n;++j)for(auto k=a.ptr[j];k<a.ptr[j+1];++k){
+                int r=a.row[k];
+                if(j<8)a.value[k]=(r==j?3.:0.);
+                else if(r<n)a.value[k]=0.;
+            }
+            q.factorize(a,p,opt);
+            require(q.tpqrt_fallbacks()>0,"rank-deficient leading-square fallback not exercised");
+            check(a,opt,n);
+        }
+        // Arbitrary wide and tall sparse matrices with the experiment on.
+        for(int b:{1,8,32}){
+            QROptions opt;opt.tpqrt_compression=true;opt.block_size=b;opt.supernode_size=5;
+            opt.ordering=QROrdering::Natural;
+            check(random_matrix(83,31,876,70),opt,31);
+            check(random_matrix(39,67,875,30),opt,39);
+        }
         // Multi-column blocks and nontrivial scaling; no tiny pivot is discarded.
         {
             QROptions opt;opt.rank_tolerance=1e-9;auto a=matrix(3,3,{1e-20,0.,0.,0.,1.,0.,0.,0.,1e-10});auto p=QRSymbolic::analyze(a,opt);
