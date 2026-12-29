@@ -120,3 +120,62 @@ Use `--minimum-norm` for the extra setup and solve measurements.
 
 These commands establish actual performance on Warp9; no speedup over
 LLT, LDLT or another sparse QR solver is asserted without those results.
+
+## QR tuning round 1 (after Warp9 baseline V1)
+
+Reproduce the matrix suite with NumPy and SciPy (default seed and scale):
+
+```bash
+python benchmarks/generate_qr_matrices.py --out benchmark/qr_matrices
+```
+
+The generated manifest contains known mathematical rank and SHA-256 checksums.
+Do not regenerate or change the scale/seed for a comparison against V1.
+
+Warp9 baseline V1 medians (seconds; commit 04db657, 3 repeats):
+
+| Matrix | 1 thread | 4 threads | 16 threads |
+|---|---:|---:|---:|
+| grid3d_block | 7.63345929 | 2.43731601 | 1.54933547 |
+| random_general | 9.69358386 | 4.29491505 | 2.76958208 |
+| disconnected | 1.86258130 | 0.509973112 | 0.216062392 |
+| grid2d_block | 0.249864899 | 0.086089189 | 0.058461462 |
+| least_squares_tall | 1.13736915 | 0.410529589 | 0.255762505 |
+| constraints_local | 0.194843730 | 0.068592013 | 0.042197291 |
+| constraints_distributed | 0.185926036 | 0.169017874 | 0.163983873 |
+
+The optimization batch preserves the existing ordering and symbolic factor
+patterns. It includes QR-only scheduler thresholds, adaptive column tiles,
+four-RHS / two-reflector dot-product tiles and eight-row WY updates, scaled
+Householder reciprocal fast path with extreme-value fallback, front-owned
+panel scratch reuse, staircase-only initialization/checking, contiguous
+contribution transfers, and linear-time symbolic entry assembly. LLT/LDLT/LU
+continue to instantiate the original scheduler limits (256 fronts / 20 million
+work estimate); none of their numerical kernels or grouping choices is changed.
+
+Rerun the same suite with the same compiler, thread placement, block and
+supernode sizes as V1:
+
+```bash
+make -B -j48 WITH_OPENMP=1 all check \
+    CXX=x86_64-conda-linux-gnu-c++ \
+    CXXFLAGS="-O3 -march=native -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic -fopenmp"
+export OMP_DYNAMIC=FALSE OMP_PROC_BIND=close OMP_PLACES=cores
+for matrix in grid3d_block random_general disconnected grid2d_block \
+              least_squares_tall constraints_local constraints_distributed; do
+    for t in 1 4 16; do
+        echo "MATRIX=$matrix THREADS=$t"
+        ./build/native-omp/mfsolve "benchmark/qr_matrices/$matrix.mtx" \
+            --factorization qr --threads "$t" --repeat 3
+    done
+done | tee qr-baseline-v2.log
+```
+
+For separate diagnostic runs add `--profile-qr`. The output is a **sum of
+front-local elapsed times**, not a partition of wall time for parallel runs:
+assembly, pivot panels (including WY), contribution compression, and export.
+Use only unprofiled runs to compare performance against V1.
+
+The fixed-order basic solve and rank semantics are unchanged. The wide case
+should use `--minimum-norm`; the dependent case's mathematically known rank
+is included for diagnostics, not the primary timing suite.

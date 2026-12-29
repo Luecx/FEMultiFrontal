@@ -29,6 +29,7 @@ int run_qr_driver(int argc,char** argv){
         else if(arg=="--rank-tolerance"&&i+1<argc)opt.rank_tolerance=std::stod(argv[++i]);
         else if(arg=="--analyze-only")analyze_only=true;
         else if(arg=="--minimum-norm")minimum=true;
+        else if(arg=="--profile-qr")opt.profile=true;
         else if(arg=="--no-relaxed-amalgamation")opt.relaxed_amalgamation=false;
         else throw std::runtime_error("Unknown QR option: "+arg);
     }
@@ -59,6 +60,12 @@ int run_qr_driver(int argc,char** argv){
             <<" peak_front_contribution_mib="<<factor.peak_workspace_bytes()/1048576.
             <<" threads_used="<<factor.threads_used()<<" factor_s="<<sec(t,factored)<<" minimum_norm_setup_s="<<sec(factored,prepared)
             <<" solve_s="<<sec(prepared,solved)<<" relative_residual="<<relative<<'\n';
+        if(opt.profile){
+            const auto& p=factor.profile_seconds();
+            std::cout<<"profile_front_sum_s assembly="<<p[QRFactor::Assembly]
+                <<" pivot_panel="<<p[QRFactor::PivotPanel]<<" compression="<<p[QRFactor::Compression]
+                <<" export="<<p[QRFactor::Export]<<'\n';
+        }
         if(!std::isfinite(relative)||relative>1e-8)throw std::runtime_error("QR manufactured-solution residual check failed");
         times.push_back(sec(t,factored));
     }

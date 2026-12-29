@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
                          " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n"
                          "       QR: mfsolve matrix.mtx|matrix.femf --factorization qr [--ordering nd|natural]"
                          " [--threads N] [--repeat N] [--block-size N] [--supernode-size N]"
-                         " [--minimum-norm] [--rank-tolerance R] [--no-relaxed-amalgamation] [--analyze-only]\n";
+                         " [--minimum-norm] [--profile-qr] [--rank-tolerance R] [--no-relaxed-amalgamation] [--analyze-only]\n";
             return 2;
         }
         // Conversion is independent of ordering and numeric factorization.

@@ -98,9 +98,17 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
     // column; child suffixes are merged into their parent with a marker array.
     for(int j=0;j<n;++j){
         auto add=[&](int c){if(c>j&&mark[c]!=j){mark[c]=j;update[j].push_back(c);}};
-        for(int r:owned[j])for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)add(out.inverse_order[rows.col[p]]);
-        for(int child:children[j])for(int c:update[child])add(c);
-        std::sort(update[j].begin(),update[j].end());
+        // Pure unary links inherit the already-sorted suffix, minus their
+        // own leading column. No marking or sorting of that suffix is needed.
+        if(owned[j].empty() && children[j].size()==1){
+            const auto& u=update[children[j][0]];
+            update[j].assign(u.begin()+1,u.end());
+        }else{
+            for(int r:owned[j])for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)add(out.inverse_order[rows.col[p]]);
+            for(int child:children[j])for(int c:update[child])add(c);
+            if(!std::is_sorted(update[j].begin(),update[j].end()))
+                std::sort(update[j].begin(),update[j].end());
+        }
         const int actual=update[j].empty()?-1:update[j].front();
         if(actual!=out.column_parent[j])throw std::logic_error("QR symbolic tree mismatch");
         if(actual>=0)children[actual].push_back(j);
@@ -120,13 +128,15 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
         }
         int f=static_cast<int>(out.fronts.size());out.fronts.emplace_back();
         auto& plan=out.fronts.back();plan.first=first;plan.pivots=end-first;
+        // Every absorbed column is a consecutive parent of its predecessor.
+        // The last scalar suffix already contains the union of all external
+        // columns of the chain, including relaxed amalgamations.
+        plan.columns.reserve(static_cast<std::size_t>(end-first)+update[end-1].size());
         for(int j=first;j<end;++j){
             out.owner[j]=f;plan.columns.push_back(j);
             for(int r:owned[j])plan.original_rows.push_back(r);
-            for(int c:update[j])if(c>=end && mark[c]!=-2-f){mark[c]=-2-f;plan.columns.push_back(c);}
         }
-        std::sort(plan.columns.begin(),plan.columns.end());
-        plan.columns.erase(std::unique(plan.columns.begin(),plan.columns.end()),plan.columns.end());
+        plan.columns.insert(plan.columns.end(),update[end-1].begin(),update[end-1].end());
         first=end;
     }
     const int nf=static_cast<int>(out.fronts.size());
@@ -136,12 +146,24 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
     for(int f=0;f<nf;++f){
         auto& plan=out.fronts[f];const int nc=static_cast<int>(plan.columns.size());
         for(int j=0;j<nc;++j)local[plan.columns[j]]=j;
-        for(int i=0;i<static_cast<int>(plan.original_rows.size());++i){
-            int r=plan.original_rows[i];plan.original_first.push_back(local[row_first[r]]);
+        // Stable counting sort by local column, linear in the original
+        // entries rather than a comparison sort of three-word records.
+        std::vector<std::size_t> entry_ptr(static_cast<std::size_t>(nc)+1,0);
+        plan.original_first.reserve(plan.original_rows.size());
+        for(int r:plan.original_rows){
+            plan.original_first.push_back(local[row_first[r]]);
             for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)
-                plan.entries.push_back({rows.source[p],i,local[out.inverse_order[rows.col[p]]]});
+                ++entry_ptr[local[out.inverse_order[rows.col[p]]]+1];
         }
-        std::sort(plan.entries.begin(),plan.entries.end(),[](auto x,auto y){return x.column<y.column||(x.column==y.column&&x.row<y.row);});
+        std::partial_sum(entry_ptr.begin(),entry_ptr.end(),entry_ptr.begin());
+        plan.entries.resize(entry_ptr.back());
+        for(int i=0;i<static_cast<int>(plan.original_rows.size());++i){
+            int r=plan.original_rows[i];
+            for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p){
+                int column=local[out.inverse_order[rows.col[p]]];
+                plan.entries[entry_ptr[column]++]={rows.source[p],i,column};
+            }
+        }
         plan.row_bound=plan.original_rows.size();
         std::vector<int> counts(nc,0);
         for(int j:plan.original_first)++counts[j];

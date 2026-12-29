@@ -1,4 +1,5 @@
 #include "qr_factor.h"
+#include "kernel/lapack/householder.h"
 #include "factor.h"
 #include <algorithm>
 #include <cmath>
@@ -90,8 +91,49 @@ void io(){
     require(f.statistics().rank==3,"public factor dispatch");
     std::remove(path.c_str());std::remove(bin.c_str());
 }
+// Independent scalar reference for the SIMD dot/update tiles, including odd
+// reflector counts, short tails, 1..9 RHS columns, both WY orientations.
+void test_wy_tiles(){
+    for(int h:{3,7,8,9,17,35,67}){
+        for(int b:{1,2,3,5}){
+            if(b>h)continue;
+            std::vector<double> v(static_cast<std::size_t>(h)*b,0.),tau(b),t(b*b);
+            for(int j=0;j<b;++j){
+                auto* x=v.data()+static_cast<std::size_t>(j)*h+j;
+                for(int i=j;i<h;++i)x[i-j]=std::sin(.17*(i+3*j)+.3);
+                auto hh=kernel::larfg(h-j,x);tau[j]=hh.tau;x[0]=1.;
+            }
+            kernel::larft(h,b,v.data(),tau.data(),t.data());
+            for(int nrhs:{1,3,4,5,8,9})for(bool tr:{false,true}){
+                const int lda=h+3;
+                auto a=wave(lda*nrhs,.21),ref=a,work=std::vector<double>(b*nrhs);
+                for(int c=0;c<nrhs;++c)for(int ii=0;ii<b;++ii){
+                    int j=tr?ii:b-1-ii;double w=0;
+                    for(int i=0;i<h;++i)w+=v[j*h+i]*ref[c*lda+i];
+                    for(int i=0;i<h;++i)ref[c*lda+i]-=tau[j]*w*v[j*h+i];
+                }
+                kernel::larfb(h,b,nrhs,v.data(),t.data(),a.data(),lda,tr,work.data());
+                close(a,ref,1e-12);
+            }
+        }
+        for(double scale:{1e-310,1e-150,1.,1e150,1e307}){
+            auto a=wave(h,.23),ref=a;
+            for(double& x:a)x*=scale;
+            for(int i=0;i<h;++i)ref[i]=a[i]/scale;
+            auto hh=kernel::larfg(h,a.data());
+            require(hh.nonzero&&std::isfinite(a[0]),"scaled reflector");
+            double dot=ref[0];for(int i=1;i<h;++i)dot+=a[i]*ref[i];
+            ref[0]-=hh.tau*dot;
+            for(int i=1;i<h;++i)ref[i]-=hh.tau*dot*a[i];
+            std::vector<double> expected(h,0.);expected[0]=a[0]/scale;
+            close(ref,expected,1e-11);
+        }
+    }
+}
+
 int main(){
     try{
+        test_wy_tiles();
         io();
         for(auto ordering:{QROrdering::Natural,QROrdering::NestedDissection}){
             for(int width:{1,3,16,96}){
@@ -149,7 +191,9 @@ int main(){
 #ifdef _OPENMP
             opt.threads=4;
 #endif
+            opt.profile=true;
             parallel.factorize(a,p,opt);
+            require(parallel.profile_seconds()[QRFactor::PivotPanel]>0,"QR phase profiling");
             require(parallel.rank()==n,"large-front rank");
 #ifdef _OPENMP
             require(parallel.threads_used()>1,"OpenMP team not used");

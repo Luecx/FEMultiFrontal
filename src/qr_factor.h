@@ -1,12 +1,14 @@
 #pragma once
 #include "qr_symbolic.h"
 #include <memory>
+#include <array>
 #include <vector>
 
 namespace mf {
 
 class QRFactor {
 public:
+    enum Phase { Assembly, PivotPanel, Compression, Export, PhaseCount };
     QRFactor()=default;
     QRFactor(const QRFactor&)=delete;
     QRFactor& operator=(const QRFactor&)=delete;
@@ -32,6 +34,8 @@ public:
     std::size_t maximum_front() const {return ready_?symbolic_->max_columns:0;}
     double minimum_pivot() const {return minimum_pivot_;}
     bool ready() const {return ready_;}
+    // Sum of front-local elapsed times; concurrent phases may overlap.
+    const std::array<double,PhaseCount>& profile_seconds() const {return profile_seconds_;}
 private:
     struct Reflector {int first,end;std::size_t offset;double tau;};
     struct Record {
@@ -48,6 +52,7 @@ private:
     double minimum_pivot_=0;
     std::size_t peak_workspace_bytes_=0;
     bool ready_=false;
+    std::array<double,PhaseCount> profile_seconds_{};
     std::unique_ptr<QRSymbolic> minimum_plan_;
     std::unique_ptr<QRFactor> minimum_factor_;
     void require_ready() const;
