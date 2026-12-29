@@ -5,12 +5,13 @@
  * Covers both signs of D, negative/positive corrections, 2x2 rank columns,
  * active-index holes, inherited packed origins, SIMD tails and OpenMP tasks.
  */
-#include "dense_panel.h"
+#include "kernel/assembly/extract_panel.h"
 #include "kernel/blas3/gemmt.h"
 #include "kernel/blas3/gemmt_indexed.h"
 #include "kernel/blas3/gemmt_rows.h"
 #include "kernel/blas3/gemmt_tiled.h"
 #include "kernel/blas3/syrk.h"
+#include "kernel/lapack/ldlt_panel.h"
 #include "kernel/blas3/syrk_direct.h"
 #include "kernel/blas3/syrk_tiled.h"
 #include <algorithm>
@@ -120,8 +121,8 @@ static void check_normalized(int m,int k,int origin) {
             at(r,c)=value;
         }
     }
-    mf::dense::extract_packed_panel(m,k,cols.data(),packed.data(),origin);
-    if (!mf::dense::factor_normalized_panel(m,k,cols.data(),inverse.data(),d.data(),found.data(),1e-12)) {
+    mf::kernel::extract_panel({packed.data(),origin},{cols.data(),m,k});
+    if (!mf::kernel::ldlt_panel({cols.data(),m,k},inverse.data(),d.data(),found.data(),1e-12)) {
         throw std::runtime_error("Signed normalized panel rejected");
     }
     for (int j=0;j<k;++j) {

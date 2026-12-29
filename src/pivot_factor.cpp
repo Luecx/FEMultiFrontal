@@ -11,6 +11,7 @@
 #include "pivot_factor.h"
 #include "solve_engine.h"
 #include "blocked_ldlt.h"
+#include "kernel/assembly/extend_add.h"
 #include "kernel/blas1/amax.h"
 #include "kernel/blas1/axpy_indexed.h"
 #include "kernel/blas1/dot_indexed.h"
@@ -167,11 +168,8 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
             std::vector<int> rows,columns;
             for (int id:src.rows) { rows.push_back(row_position(id)); }
             for (int id:src.columns) { columns.push_back(column_position(id)); }
-            for (std::size_t r=0;r<rows.size();++r) {
-                for (std::size_t c=0;c<columns.size();++c) {
-                    at(rows[r],columns[c])+=src.values[r*src.stride+c];
-                }
-            }
+            kernel::extend_add({src.values.data(),static_cast<int>(rows.size()),static_cast<int>(columns.size()),src.stride},
+                rows,columns,{values,nr,nc,nc});
             src=NumericFront{};
         }
         std::vector<int> active_rows(nr);

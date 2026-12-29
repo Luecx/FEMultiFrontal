@@ -17,12 +17,13 @@
 #include "math/pivot_block.h"
 #include "math/pivot_root.h"
 #include "multifrontal_engine.h"
-#include "dense_panel.h"
+#include "kernel/assembly/extend_add.h"
+#include "kernel/assembly/extract_panel.h"
 #include "kernel/blas3/gemmt.h"
 #include "kernel/blas3/syrk.h"
+#include "kernel/lapack/ldlt_panel.h"
 #include "ldlt/pivot_candidates.h"
 #include "ldlt/pivot_panel.h"
-#include "ldlt_extend_add.h"
 
 #include <algorithm>
 #include <array>
@@ -368,15 +369,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             std::vector<int> child_map;
             child_map.reserve(source.rows.size());
             for (int id : source.rows) { child_map.push_back(locate(id)); }
-            const dense::ExtendAddPlan segments =
-                dense::plan_segmented_extend_add(child_map);
-            if (profile && segments.enabled) {
+            const bool in_runs = kernel::extend_add(std::as_const(source).lower(),child_map,lower);
+            if (profile && in_runs) {
                 ++segmented_extend_add_sources[owner];
                 segmented_extend_add_rows[owner] += child_map.size();
-            }
-            const PackedLower child_lower = std::as_const(source).lower();
-            for (int r = 0; r < static_cast<int>(child_map.size()); ++r) {
-                dense::extend_add_row(lower.row(child_map[r]),child_lower.row(r),r,child_map.data(),segments);
             }
             source = BlockFront{};
         }
@@ -526,8 +522,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     for (int j=0; j<k; ++j) {
                         trial_columns[j]=trial_csc.data()+static_cast<std::size_t>(j)*m;
                     }
+                    const ColumnPanel<double> trial_panel{trial_columns.data(),m,k};
                     if (active.back()-active.front()+1==m) {
-                        dense::extract_packed_panel(m,k,trial_columns.data(),values,front.origin+active.front());
+                        kernel::extract_panel({values,front.origin+active.front()},trial_panel);
                     } else {
                         for (int r=0;r<m;++r) {
                             for (int j=0;j<k && j<=r;++j) {
@@ -535,8 +532,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                             }
                         }
                     }
-                    bool valid=dense::factor_normalized_panel(m,k,trial_columns.data(),
-                        trial_inverse.data(),trial_d.data(),trial_signs.data(),factor.rank_tolerance);
+                    bool valid=kernel::ldlt_panel(trial_panel,trial_inverse.data(),
+                        trial_d.data(),trial_signs.data(),factor.rank_tolerance);
                     if (valid) {
                         // Each completed column represents the exact signed
                         // scalar pivot before any subsequent elimination.
