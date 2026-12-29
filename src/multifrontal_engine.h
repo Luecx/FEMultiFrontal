@@ -88,10 +88,10 @@ inline FrontGroups group_fronts(const Symbolic& symbolic,int max_width,bool rela
 // Numerical policies supply a range processor. Exact and delayed-pivot
 // front layouts remain policy-owned; the assembly forest scheduler is shared.
 // The callback must skip absorbed group members and own its task workspace.
-template<class Process>
-void traverse(const Symbolic& symbolic,int threads,bool serial_postorder,
+template<int MinimumFronts=256,int MinimumWork=20000000,class Plan,class Process>
+void traverse(const Plan& symbolic,int threads,bool serial_postorder,
               Process&& process,std::atomic<bool>& failed,
-              std::exception_ptr& failure,int* threads_used=nullptr) {
+              std::exception_ptr& failure,int* threads_used=nullptr,bool reverse=false) {
     if (threads<=1) {
         if (threads_used) { *threads_used=1; }
         if (serial_postorder) {
@@ -109,8 +109,8 @@ void traverse(const Symbolic& symbolic,int threads,bool serial_postorder,
     visit=[&](int root,int depth) {
         if (failed.load(std::memory_order_relaxed)) { return; }
         try {
-            if (symbolic.subtree_work[root]<=2e7 ||
-                symbolic.subtree_size[root]<=256 || depth>=64) {
+            if (symbolic.subtree_work[root]<=MinimumWork ||
+                symbolic.subtree_size[root]<=MinimumFronts || depth>=64) {
                 process(symbolic.postorder.data()+symbolic.subtree_begin[root],
                         symbolic.subtree_size[root]);
                 return;
@@ -122,6 +122,10 @@ void traverse(const Symbolic& symbolic,int threads,bool serial_postorder,
                 head=symbolic.first_child[head];
                 chain.push_back(head);
             }
+            // A reverse processor visits the range itself in reverse order.
+            // Parent transformations must finish before independent children.
+            std::reverse(chain.begin(),chain.end());
+            if (reverse) { process(chain.data(),static_cast<int>(chain.size())); }
 #pragma omp taskgroup
             {
                 for (int child=symbolic.first_child[head];child!=-1;
@@ -131,8 +135,7 @@ void traverse(const Symbolic& symbolic,int threads,bool serial_postorder,
                 }
             }
             if (failed.load(std::memory_order_relaxed)) { return; }
-            std::reverse(chain.begin(),chain.end());
-            process(chain.data(),static_cast<int>(chain.size()));
+            if (!reverse) { process(chain.data(),static_cast<int>(chain.size())); }
         } catch (...) {
 #pragma omp critical(mf_engine_failure)
             { if (!failure) { failure=std::current_exception(); } }
@@ -155,7 +158,7 @@ void traverse(const Symbolic& symbolic,int threads,bool serial_postorder,
     }
     if (failure) { std::rethrow_exception(failure); }
 #else
-    traverse(symbolic,1,serial_postorder,process,failed,failure,threads_used);
+    traverse<MinimumFronts,MinimumWork>(symbolic,1,serial_postorder,process,failed,failure,threads_used,reverse);
 #endif
 }
 

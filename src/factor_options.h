@@ -2,7 +2,7 @@
 #include <cstddef>
 
 namespace mf {
-enum class Factorization { LLT, LDLT, LU };
+enum class Factorization { LLT, LDLT, LU, QR };
 inline constexpr double default_pivot_tolerance = 0.01;
 inline constexpr double default_rank_tolerance = 1e-9;
 
@@ -27,5 +27,6 @@ struct FactorStatistics {
     std::size_t normalized_panel_pivots=0, blocked_panels=0, relaxed_groups=0;
     std::size_t fast_path_pivots=0, fallback_searches=0;
     std::size_t solve_tasks=0;
+    int estimated_rank=0; // QR diagnostic only
 };
 } // namespace mf
