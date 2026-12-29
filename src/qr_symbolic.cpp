@@ -3,6 +3,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <utility>
 
@@ -88,57 +89,73 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
         while(k>=0&&k<j){int next=ancestor[k];ancestor[k]=j;if(next<0)out.column_parent[k]=j;k=next;}
         previous[r]=j;
     }
-    std::vector<std::vector<int>> owned(n),children(n),update(n);
+    std::vector<std::vector<int>> owned(n),children(n);
     std::vector<int> row_first(m,n),mark(n,-1);
     for(int r=0;r<m;++r){
         for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)row_first[r]=std::min(row_first[r],out.inverse_order[rows.col[p]]);
         if(row_first[r]<n)owned[row_first[r]].push_back(r);
     }
-    // Implicit row merges: no row clique. One sorted structural R suffix per
-    // column; child suffixes are merged into their parent with a marker array.
-    for(int j=0;j<n;++j){
-        auto add=[&](int c){if(c>j&&mark[c]!=j){mark[c]=j;update[j].push_back(c);}};
-        // Pure unary links inherit the already-sorted suffix, minus their
-        // own leading column. No marking or sorting of that suffix is needed.
-        if(owned[j].empty() && children[j].size()==1){
-            const auto& u=update[children[j][0]];
-            update[j].assign(u.begin()+1,u.end());
-        }else{
-            for(int r:owned[j])for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)add(out.inverse_order[rows.col[p]]);
-            for(int child:children[j])for(int c:update[child])add(c);
-            if(!std::is_sorted(update[j].begin(),update[j].end()))
-                std::sort(update[j].begin(),update[j].end());
-        }
-        const int actual=update[j].empty()?-1:update[j].front();
-        if(actual!=out.column_parent[j])throw std::logic_error("QR symbolic tree mismatch");
-        if(actual>=0)children[actual].push_back(j);
-    }
+    for(int j=0;j<n;++j)if(out.column_parent[j]>=0)children[out.column_parent[j]].push_back(j);
 
+    // Stream structural suffixes through the etree. A suffix is retained only
+    // until its parent consumes it; group finalization happens online. Pure
+    // unary links transfer ownership of a sorted suffix and advance its start
+    // rather than copying and sorting every scalar column of a dense chain.
+    struct Pending {
+        std::vector<int> values;
+        std::size_t begin=0;
+        std::span<const int> suffix()const{return std::span<const int>(values).subspan(begin);}
+        void release(){std::vector<int>().swap(values);begin=0;}
+    };
+    std::vector<Pending> pending(n);
     out.owner.resize(n);
-    // Exact supernodes; admit bounded extra structural storage on unary chains.
-    for(int first=0;first<n;){
-        int end=first+1;
-        while(end<n && end-first<options.supernode_size && out.column_parent[end-1]==end){
-            const auto& u=update[end-1];const auto& v=update[end];
-            bool exact=u.size()==v.size()+1 && std::equal(u.begin()+1,u.end(),v.begin());
-            bool relaxed=options.relaxed_amalgamation && children[end].size()==1 &&
-                u.size()<=v.size()+1 && v.size()+1-u.size()<=std::max<std::size_t>(4,u.size()/32);
-            if(!exact&&!relaxed)break;
-            ++end;
-        }
+    int first=0;
+    auto finalize=[&](int last){
         int f=static_cast<int>(out.fronts.size());out.fronts.emplace_back();
-        auto& plan=out.fronts.back();plan.first=first;plan.pivots=end-first;
-        // Every absorbed column is a consecutive parent of its predecessor.
-        // The last scalar suffix already contains the union of all external
-        // columns of the chain, including relaxed amalgamations.
-        plan.columns.reserve(static_cast<std::size_t>(end-first)+update[end-1].size());
-        for(int j=first;j<end;++j){
+        auto& plan=out.fronts.back();plan.first=first;plan.pivots=last-first+1;
+        const auto suffix=pending[last].suffix();
+        plan.columns.reserve(static_cast<std::size_t>(plan.pivots)+suffix.size());
+        for(int j=first;j<=last;++j){
             out.owner[j]=f;plan.columns.push_back(j);
             for(int r:owned[j])plan.original_rows.push_back(r);
         }
-        plan.columns.insert(plan.columns.end(),update[end-1].begin(),update[end-1].end());
-        first=end;
+        plan.columns.insert(plan.columns.end(),suffix.begin(),suffix.end());
+    };
+    for(int j=0;j<n;++j){
+        const bool candidate=j>0&&j-first<options.supernode_size&&out.column_parent[j-1]==j;
+        const bool unary=owned[j].empty()&&children[j].size()==1;
+        bool join=false;
+        if(unary){
+            int child=children[j][0];
+            // The child's first external column is j, so this is an exact
+            // suffix match when the child is the preceding scalar column.
+            join=candidate&&child==j-1;
+            if(j>0&&!join){finalize(j-1);first=j;}
+            pending[j]=std::move(pending[child]);++pending[j].begin;
+            pending[child].begin=0;
+        }else{
+            auto& v=pending[j].values;
+            auto add=[&](int c){if(c>j&&mark[c]!=j){mark[c]=j;v.push_back(c);}};
+            for(int r:owned[j])for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p)add(out.inverse_order[rows.col[p]]);
+            for(int child:children[j])for(int c:pending[child].suffix())add(c);
+            if(!std::is_sorted(v.begin(),v.end()))std::sort(v.begin(),v.end());
+            if(candidate){
+                const auto u=pending[j-1].suffix();
+                const bool exact=u.size()==v.size()+1&&std::equal(u.begin()+1,u.end(),v.begin());
+                const bool relaxed=options.relaxed_amalgamation&&children[j].size()==1&&
+                    u.size()<=v.size()+1&&v.size()+1-u.size()<=std::max<std::size_t>(4,u.size()/32);
+                join=exact||relaxed;
+            }
+            if(j>0&&!join){finalize(j-1);first=j;}
+            for(int child:children[j])pending[child].release();
+        }
+        // A root has no later consumer; its (empty) suffix can be discarded
+        // after finalization. Other live suffixes are needed by their parent.
+        if(j>0&&out.column_parent[j-1]<0)pending[j-1].release();
+        const auto v=pending[j].suffix();
+        if((v.empty()?-1:v.front())!=out.column_parent[j])throw std::logic_error("QR symbolic tree mismatch");
     }
+    if(n)finalize(n-1);
     const int nf=static_cast<int>(out.fronts.size());
     out.parent.assign(nf,-1);out.first_child.assign(nf,-1);out.next_child.assign(nf,-1);
     out.r_ptr.assign(static_cast<std::size_t>(n)+1,0);
@@ -156,7 +173,7 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
                 ++entry_ptr[local[out.inverse_order[rows.col[p]]]+1];
         }
         std::partial_sum(entry_ptr.begin(),entry_ptr.end(),entry_ptr.begin());
-        plan.entries.resize(entry_ptr.back());
+        plan.entries.resize(entry_ptr.back());plan.entry_ptr=entry_ptr;
         for(int i=0;i<static_cast<int>(plan.original_rows.size());++i){
             int r=plan.original_rows[i];
             for(auto p=rows.ptr[r];p<rows.ptr[r+1];++p){
@@ -207,6 +224,12 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
             out.next_child[f]=out.first_child[p];out.first_child[p]=f;
         }else out.roots.push_back(f);
         for(int c:plan.columns)local[c]=-1;
+    }
+    for(int f=0;f<nf;++f)if(out.parent[f]>=0){
+        auto& child=out.fronts[f];const auto& parent=out.fronts[out.parent[f]];
+        child.direct_parent=parent.original_rows.empty()&&parent.children.size()==1&&
+            parent.columns.size()==child.columns.size()-child.pivots&&
+            std::equal(child.columns.begin()+child.pivots,child.columns.end(),parent.columns.begin());
     }
     std::partial_sum(out.r_ptr.begin(),out.r_ptr.end(),out.r_ptr.begin());
     out.subtree_begin.resize(nf);out.subtree_size.resize(nf);out.subtree_work.resize(nf);

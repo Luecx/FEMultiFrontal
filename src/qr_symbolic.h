@@ -14,6 +14,7 @@ struct QROptions {
     bool relaxed_amalgamation=true;
     // A tolerance is used only as a diagnostic after factorization.
     double rank_tolerance=0.0;
+    bool adaptive_panels=true; // block_size is the upper bound
     bool profile=false; // opt-in QR phase timings, no LLT/LDLT effect
 };
 
@@ -24,6 +25,7 @@ struct QRFrontPlan {
     std::vector<int> original_first; // row's first local column
     struct Entry { std::size_t source; int row, column; };
     std::vector<Entry> entries;
+    std::vector<std::size_t> entry_ptr; // local column ranges for parallel assembly
     struct Child { int id; std::vector<int> map; }; // child separator -> local columns
     std::vector<Child> children;
     // Conservative, no numerical dependence assumptions. A child contribution
@@ -34,6 +36,7 @@ struct QRFrontPlan {
     std::vector<int> staircase; // generic full structural rank simulation
     std::vector<int> contribution_first;
     double work=0;
+    bool direct_parent=false; // parent is an exact unary continuation without original rows
 };
 
 struct QRSymbolic {

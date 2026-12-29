@@ -29,6 +29,7 @@ public:
     std::size_t reflector_entries() const;
     std::size_t r_entries() const;
     std::size_t peak_workspace_bytes() const {return peak_workspace_bytes_;}
+    std::size_t inherited_fronts() const {return inherited_fronts_;}
     int threads_used() const {return threads_used_;}
     std::size_t fronts() const {return records_.size();}
     std::size_t maximum_front() const {return ready_?symbolic_->max_columns:0;}
@@ -41,7 +42,7 @@ private:
     struct Record {
         std::vector<int> slots;
         std::vector<Reflector> reflectors;
-        memory::Values tails;
+        memory::UninitializedValues tails;
     };
     const QRSymbolic* symbolic_=nullptr; // same lifetime contract as existing Factor
     QROptions options_;
@@ -50,7 +51,7 @@ private:
     std::vector<int> pivot_slot_,pivot_columns_,output_slots_;
     int estimated_rank_=0,threads_used_=1;
     double minimum_pivot_=0;
-    std::size_t peak_workspace_bytes_=0;
+    std::size_t peak_workspace_bytes_=0,inherited_fronts_=0;
     bool ready_=false;
     std::array<double,PhaseCount> profile_seconds_{};
     std::unique_ptr<QRSymbolic> minimum_plan_;

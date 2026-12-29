@@ -64,8 +64,8 @@ regularized or truncated solution is silently returned.
   explicit column-intersection graph or A^T A matrix is constructed.
 - Symbolic row ownership, structural R suffix unions, exact and relaxed
   supernodes, separator maps, staircase simulation and work estimates.
-  The intermediate symbolic suffix storage is proportional to the
-  scalar structural fill, before supernode grouping.
+  Suffixes are consumed online; pure unary scalar links move the sorted
+  suffix and advance its start instead of copying the same fill repeatedly.
 - Each front stacks original rows and child contribution rows. It
   processes the pivot prefix with scaled Householder reflectors;
   compact WY panels update trailing columns. Staircases restrict
@@ -179,3 +179,41 @@ Use only unprofiled runs to compare performance against V1.
 The fixed-order basic solve and rank semantics are unchanged. The wide case
 should use `--minimum-norm`; the dependent case's mathematically known rank
 is included for diagnostics, not the primary timing suite.
+
+## QR tuning round 2 (V3)
+
+Changes confined to QR: column-tiled parallel initialization/assembly,
+cache-blocked parallel R export, parallel contribution/reflector export
+and finite-value checks, exact support-aware triangular/staircase WY
+contractions, packed eight-row AVX2 update panels, bounded dense-buffer
+inheritance across compatible unary fronts, streaming symbolic suffixes,
+and adaptive panel widths (8/16/requested upper bound). The staircase
+compression remains orthogonal Householder QR, not an approximate or
+rank-truncated compression. This is a support-aware WY specialization,
+not a separate LAPACK TPQRT implementation.
+
+The inherited storage retains its leading dimension and offset; transfers
+are limited to exact separator matches with no original parent rows and
+a bounded backing allocation. The `inherited_fronts` counter indicates
+how often the path runs. Peak workspace accounts for the retained backing
+storage, not just its active submatrix. `--fixed-panel-size` disables the
+adaptive width only; the other V3 optimizations remain on.
+
+Warp9 baseline V2 medians (seconds, 3 repeats; same generated matrices):
+
+| Matrix | 1 thread | 4 threads | 16 threads |
+|---|---:|---:|---:|
+| grid3d_block | 4.84399842 | 1.78088509 | 1.21792070 |
+| random_general | 5.72544618 | 3.33188719 | 2.10119167 |
+| disconnected | 1.17432750 | 0.34193731 | 0.169723834 |
+| grid2d_block | 0.162732487 | 0.074769349 | 0.04391378 |
+| least_squares_tall | 0.731154763 | 0.249440429 | 0.127960794 |
+| constraints_local | 0.146069789 | 0.037777643 | 0.015896316 |
+| constraints_distributed | 0.131440242 | 0.043392734 | 0.020430721 |
+
+Build and run the same loop above, writing `qr-baseline-v3.log`.
+Run separate `--profile-qr --repeat 1` diagnostics on the two large
+square matrices and the two constraint matrices for 1 and 16 threads.
+The unchanged baseline and the fixed-width option allow us to identify
+whether an optimization regresses a particular shape. A comparison
+with SuiteSparseQR requires a separate matched benchmark.

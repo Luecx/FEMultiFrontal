@@ -213,6 +213,40 @@ int main(){
             }
             ++cases;
         }
+        // A dense natural-order chain with small supernodes must hand off
+        // compatible buffers without losing R entries or compressed Q tails.
+        {
+            constexpr int m=200,n=160;
+            std::vector<double> dense(static_cast<std::size_t>(m)*n);
+            std::mt19937 gen(113);std::uniform_real_distribution<double> value(-.5,.5);
+            for(double& x:dense)x=value(gen);
+            for(int j=0;j<n;++j)dense[static_cast<std::size_t>(j)*m+j]+=10.;
+            auto a=matrix(m,n,dense);
+            QROptions opt;opt.ordering=QROrdering::Natural;opt.supernode_size=16;
+            auto p=QRSymbolic::analyze(a,opt);QRFactor adaptive,fixed;
+            adaptive.factorize(a,p,opt);
+            require(adaptive.inherited_fronts()>0,"compatible buffer was not inherited");
+            opt.adaptive_panels=false;
+#ifdef _OPENMP
+            opt.threads=4;
+#endif
+            fixed.factorize(a,p,opt);
+            auto rhs=wave(m*5);
+            close(adaptive.apply_Q(adaptive.apply_QT(rhs,5),5),rhs);
+            close(fixed.apply_Q(fixed.apply_QT(rhs,5),5),rhs);
+            auto b=a.multiply(wave(n));
+            close(adaptive.solve(b),fixed.solve(b));
+            for(auto* q:{&adaptive,&fixed}){
+                const auto r=q->R();
+                for(int j=0;j<n;++j){
+                    std::vector<double> v(m),expected(m);
+                    for(auto k=r.ptr[j];k<r.ptr[j+1];++k)v[r.row[k]]=r.value[k];
+                    for(auto k=a.ptr[j];k<a.ptr[j+1];++k)expected[a.row[k]]=a.value[k];
+                    close(q->apply_Q(v),expected);
+                }
+            }
+            ++cases;
+        }
         // Multi-column blocks and nontrivial scaling; no tiny pivot is discarded.
         {
             QROptions opt;opt.rank_tolerance=1e-9;auto a=matrix(3,3,{1e-20,0.,0.,0.,1.,0.,0.,0.,1e-10});auto p=QRSymbolic::analyze(a,opt);

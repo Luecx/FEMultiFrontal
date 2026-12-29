@@ -29,6 +29,7 @@ int run_qr_driver(int argc,char** argv){
         else if(arg=="--rank-tolerance"&&i+1<argc)opt.rank_tolerance=std::stod(argv[++i]);
         else if(arg=="--analyze-only")analyze_only=true;
         else if(arg=="--minimum-norm")minimum=true;
+        else if(arg=="--fixed-panel-size")opt.adaptive_panels=false;
         else if(arg=="--profile-qr")opt.profile=true;
         else if(arg=="--no-relaxed-amalgamation")opt.relaxed_amalgamation=false;
         else throw std::runtime_error("Unknown QR option: "+arg);
@@ -58,7 +59,7 @@ int run_qr_driver(int argc,char** argv){
         std::cout<<"trial="<<trial+1<<" rank="<<factor.rank()<<" estimated_rank="<<factor.estimated_rank()
             <<" r_entries="<<factor.r_entries()<<" reflector_entries="<<factor.reflector_entries()
             <<" peak_front_contribution_mib="<<factor.peak_workspace_bytes()/1048576.
-            <<" threads_used="<<factor.threads_used()<<" factor_s="<<sec(t,factored)<<" minimum_norm_setup_s="<<sec(factored,prepared)
+            <<" inherited_fronts="<<factor.inherited_fronts()<<" threads_used="<<factor.threads_used()<<" factor_s="<<sec(t,factored)<<" minimum_norm_setup_s="<<sec(factored,prepared)
             <<" solve_s="<<sec(prepared,solved)<<" relative_residual="<<relative<<'\n';
         if(opt.profile){
             const auto& p=factor.profile_seconds();

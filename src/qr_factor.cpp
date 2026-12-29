@@ -15,7 +15,9 @@ namespace {
 struct Contribution {
     std::vector<int> slots,first;
     std::vector<std::size_t> ptr;
-    memory::UninitializedValues values; // ragged column upper trapezoid
+    memory::UninitializedValues values; // packed staircase, or inherited dense storage
+    int ld=0;
+    std::size_t offset=0;
     std::size_t bytes() const {return values.size()*sizeof(double)+ptr.size()*sizeof(std::size_t)+(slots.size()+first.size())*sizeof(int);}
 };
 struct ActiveHouseholder {int column,first,end;double tau;};
@@ -28,52 +30,98 @@ struct WorkspaceCounter {
 // A front-owned scratch buffer is safe across nested OpenMP task scheduling;
 // thread-local scratch could be reentered by another task on the same thread.
 struct PanelScratch {
-    memory::UninitializedValues v,t,tau,work;
+    memory::UninitializedValues v,t,tau,work,packed;
+    std::vector<int> first,last,block_first,block_last;
+    std::vector<std::size_t> offsets;
+    void pack(int h,int b){
+        const int blocks=h/8;
+        block_first.resize(blocks);block_last.resize(blocks);offsets.resize(blocks);
+        std::size_t size=0;int lo=0,hi=0;
+        for(int i=0;i<blocks;++i){
+            while(lo<b&&last[lo]<=i*8)++lo;
+            while(hi<b&&first[hi]<(i+1)*8)++hi;
+            hi=std::max(hi,lo);
+            block_first[i]=lo;block_last[i]=hi;offsets[i]=size;
+            size+=static_cast<std::size_t>(hi-lo)*8;
+        }
+        resize(packed,size);
+        for(int i=0;i<blocks;++i)for(int j=block_first[i];j<block_last[i];++j)
+            std::copy_n(v.data()+static_cast<std::size_t>(j)*h+i*8,8,packed.data()+offsets[i]+static_cast<std::size_t>(j-block_first[i])*8);
+    }
     void resize(memory::UninitializedValues& x,std::size_t n){x.clear();x.resize(n);}
 };
 
+// All tasks below own disjoint ranges and share the existing traversal team.
+template<class F> void qr_ranges(int count,double work,int threads,int grain,F&& fn){
+#ifdef _OPENMP
+    if(threads>1&&work>=200000.&&count>grain){
+        int chunk=std::max(grain,((count+2*threads-1)/(2*threads)+grain-1)/grain*grain);
+#pragma omp taskgroup
+        {
+            for(int i=0;i<count;i+=chunk){
+                int last=std::min(count,i+chunk);
+#pragma omp task firstprivate(i,last) shared(fn)
+                fn(i,last);
+            }
+        }
+        return;
+    }
+#else
+    (void)work;(void)threads;(void)grain;
+#endif
+    fn(0,count);
+}
 // Factor a panel with Householder updates restricted to its staircase, then
 // use compact WY on the remaining columns. Accepted rows occupy a contiguous
 // prefix even if a pivot column is identically zero.
-void factor_range(memory::UninitializedValues& f,int m,int n,const std::vector<int>& end,int begin,int finish,int width,
-        int& row,std::vector<ActiveHouseholder>& all,std::vector<int>& accepted,int threads,PanelScratch& scratch) {
+void factor_range(double* f,int m,int ld,int n,const std::vector<int>& end,int begin,int finish,int width,
+        int& row,std::vector<ActiveHouseholder>& all,std::vector<int>& accepted,int threads,PanelScratch& scratch,bool adaptive) {
     if(m==0)return;
-    for(int left=begin;left<finish;left+=width){
-        int right=std::min(finish,left+width),start=row;
+    for(int left=begin;left<finish;){
+        int panel=width;
+        if(adaptive){
+            int height=m-row,remaining=n-left;
+            if(height<=64||remaining<=32)panel=std::min(panel,8);
+            else if(height<=256||remaining<=96)panel=std::min(panel,16);
+        }
+        int right=std::min(finish,left+panel),start=row,panel_start=left;
+        left=right;
         const auto first_h=all.size();
-        for(int j=left;j<right;++j){
+        for(int j=panel_start;j<right;++j){
             int h=end[j]-row;
             if(h<=0)continue;
-            double* col=f.data()+static_cast<std::size_t>(j)*m+row;
+            double* col=f+static_cast<std::size_t>(j)*ld+row;
             auto hh=kernel::larfg(h,col);
             if(!hh.nonzero)continue;
             accepted.push_back(j);
             if(hh.tau!=0){
                 all.push_back({j,row,end[j],hh.tau});
-                if(j+1<right)kernel::larf_columns(h,col,hh.tau,f.data()+static_cast<std::size_t>(j+1)*m+row,m,right-j-1);
+                if(j+1<right)kernel::larf_columns(h,col,hh.tau,f+static_cast<std::size_t>(j+1)*ld+row,ld,right-j-1);
             }
             ++row;
         }
         int b=static_cast<int>(all.size()-first_h);
         if(!b||right==n)continue;
         if(b==1){
-            auto h=all.back();auto* v=f.data()+static_cast<std::size_t>(h.column)*m+h.first;
-            kernel::larf_columns(h.end-h.first,v,h.tau,f.data()+static_cast<std::size_t>(right)*m+h.first,m,n-right);
+            auto h=all.back();auto* v=f+static_cast<std::size_t>(h.column)*ld+h.first;
+            kernel::larf_columns(h.end-h.first,v,h.tau,f+static_cast<std::size_t>(right)*ld+h.first,ld,n-right);
             continue;
         }
         int stop=all.back().end, height=stop-start;
         auto& v=scratch.v;auto& t=scratch.t;auto& tau=scratch.tau;
         scratch.resize(v,static_cast<std::size_t>(height)*b);
-        scratch.resize(t,static_cast<std::size_t>(b)*b);scratch.resize(tau,b);
+        scratch.resize(t,static_cast<std::size_t>(b)*b);scratch.resize(tau,b);scratch.first.resize(b);scratch.last.resize(b);
         for(int j=0;j<b;++j){
-            auto h=all[first_h+j];auto* base=v.data()+static_cast<std::size_t>(j)*height;
+            auto h=all[first_h+j];scratch.first[j]=h.first-start;scratch.last[j]=h.end-start;auto* base=v.data()+static_cast<std::size_t>(j)*height;
             auto* dest=base+h.first-start;
-            const auto* src=f.data()+static_cast<std::size_t>(h.column)*m+h.first;
+            const auto* src=f+static_cast<std::size_t>(h.column)*ld+h.first;
             std::fill(base,dest,0.);dest[0]=1.;
             std::copy(src+1,src+h.end-h.first,dest+1);
             std::fill(base+h.end-start,base+height,0.);tau[j]=h.tau;
         }
-        kernel::larft(height,b,v.data(),tau.data(),t.data());
+        kernel::larft(height,b,v.data(),tau.data(),t.data(),scratch.first.data(),scratch.last.data());
+        const bool pack=height>=8&&static_cast<double>(height)*b>=1024&&n-right>=16;
+        if(pack)scratch.pack(height,b);
         // A single existing OpenMP team handles tree tasks and disjoint
         // trailing-column tiles. Work is allocated before spawning tasks.
         // Aim for several tiles per worker, with a work-based lower bound
@@ -90,8 +138,8 @@ void factor_range(memory::UninitializedValues& f,int m,int n,const std::vector<i
             {
                 for(int c=right;c<n;c+=tile){
                     int count=std::min(tile,n-c);
-#pragma omp task firstprivate(c,count) shared(f,v,t,work)
-                    kernel::larfb(height,b,count,v.data(),t.data(),f.data()+static_cast<std::size_t>(c)*m+start,m,true,work.data()+static_cast<std::size_t>(c-right)*b);
+#pragma omp task firstprivate(c,count) shared(v,t,work,scratch)
+                    kernel::larfb(height,b,count,v.data(),t.data(),f+static_cast<std::size_t>(c)*ld+start,ld,true,work.data()+static_cast<std::size_t>(c-right)*b,scratch.first.data(),scratch.last.data(),pack?scratch.packed.data():nullptr,scratch.offsets.data(),scratch.block_first.data(),scratch.block_last.data());
                 }
             }
         }else
@@ -100,7 +148,7 @@ void factor_range(memory::UninitializedValues& f,int m,int n,const std::vector<i
 #endif
         {
             for(int c=right;c<n;c+=tile)kernel::larfb(height,b,std::min(tile,n-c),v.data(),t.data(),
-                f.data()+static_cast<std::size_t>(c)*m+start,m,true,work.data()+static_cast<std::size_t>(c-right)*b);
+                f+static_cast<std::size_t>(c)*ld+start,ld,true,work.data()+static_cast<std::size_t>(c-right)*b,scratch.first.data(),scratch.last.data(),pack?scratch.packed.data():nullptr,scratch.offsets.data(),scratch.block_first.data(),scratch.block_last.data());
         }
     }
 }
@@ -120,6 +168,7 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
     records_.resize(nf);pivot_slot_.assign(a.n,-1);pivot_columns_.clear();output_slots_.clear();
     std::vector<Contribution> contributions(nf);
     WorkspaceCounter memory;
+    std::atomic<std::size_t> inherited{0};
     using Clock=std::chrono::steady_clock;
     std::vector<std::array<double,PhaseCount>> profile(options.profile?nf:0);
     profile_seconds_.fill(0.);
@@ -134,61 +183,96 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
             auto phase=[&](Phase p){
                 if(options.profile){auto now=Clock::now();profile[id][p]+=std::chrono::duration<double>(now-stamp).count();stamp=now;}
             };
-            // Counting-sort row slots by leftmost possible nonzero. Each
-            // child compressed row retains its structural leading column.
-            std::vector<int> counts(n,0),end(n),original_map(fp.original_rows.size());
-            for(int j:fp.original_first)++counts[j];
-            for(const auto& child:fp.children){
-                const auto& c=contributions[child.id];
-                for(int j:c.first)++counts[child.map[j]];
-            }
-            int m=0;for(int j=0;j<n;++j){int k=counts[j];counts[j]=m;m+=k;end[j]=m;}
-            record.slots.resize(m);
-            for(std::size_t i=0;i<fp.original_rows.size();++i){
-                int dest=counts[fp.original_first[i]]++;original_map[i]=dest;record.slots[dest]=fp.original_rows[i];
-            }
-            // Only the structural staircase can ever be read or written.
-            // Avoid zeroing inactive dense storage below that staircase.
-            memory::UninitializedValues f(static_cast<std::size_t>(m)*n);
-            const auto f_bytes=f.size()*sizeof(double);memory.add(f_bytes);
-            if(m)for(int j=0;j<n;++j)std::fill_n(f.data()+static_cast<std::size_t>(j)*m,end[j],0.);
-            for(const auto& e:fp.entries)f[static_cast<std::size_t>(e.column)*m+original_map[e.row]]=a.value[e.source];
-            for(const auto& child:fp.children){
-                auto& c=contributions[child.id];std::vector<int> dest(c.slots.size());
-                for(std::size_t i=0;i<c.slots.size();++i){dest[i]=counts[child.map[c.first[i]]]++;record.slots[dest[i]]=c.slots[i];}
-                // Row destinations are monotonic. Contiguous runs can be
-                // copied directly; fall back to scatter on highly interleaved rows.
+            // The compatible unary path owns the child's backing storage.
+            // Other fronts count-sort rows, then assemble disjoint column tiles.
+            int m=0,ld=0;std::size_t base=0;
+            std::vector<int> end(n);
+            memory::UninitializedValues storage;
+            if(fp.children.size()==1&&contributions[fp.children[0].id].ld){
+                auto& c=contributions[fp.children[0].id];
+                memory.remove(c.bytes());
+                m=static_cast<int>(c.slots.size());ld=c.ld;base=c.offset;
+                record.slots=std::move(c.slots);
+                for(int j=0;j<n;++j)end[j]=static_cast<int>(c.ptr[j+1]-c.ptr[j]);
+                storage=std::move(c.values);c=Contribution{};
+                inherited.fetch_add(1,std::memory_order_relaxed);
+                memory.add(storage.size()*sizeof(double));
+            }else{
+                std::vector<int> counts(n,0),original_map(fp.original_rows.size());
+                for(int j:fp.original_first)++counts[j];
+                for(const auto& child:fp.children){
+                    const auto& c=contributions[child.id];
+                    for(int j:c.first)++counts[child.map[j]];
+                }
+                for(int j=0;j<n;++j){int k=counts[j];counts[j]=m;m+=k;end[j]=m;}
+                record.slots.resize(m);
+                for(std::size_t i=0;i<fp.original_rows.size();++i){
+                    int dest=counts[fp.original_first[i]]++;original_map[i]=dest;record.slots[dest]=fp.original_rows[i];
+                }
                 struct Run {std::size_t begin,end;};
-                std::vector<Run> runs;
-                for(std::size_t i=0;i<dest.size();){
-                    std::size_t k=i+1;while(k<dest.size()&&dest[k]==dest[k-1]+1)++k;
-                    runs.push_back({i,k});i=k;
+                struct Scatter {std::vector<int> dest;std::vector<Run> runs;bool contiguous=false;};
+                std::vector<Scatter> maps(fp.children.size());
+                for(std::size_t k=0;k<fp.children.size();++k){
+                    const auto& child=fp.children[k];const auto& c=contributions[child.id];auto& map=maps[k];
+                    auto& dest=map.dest;dest.resize(c.slots.size());
+                    for(std::size_t i=0;i<c.slots.size();++i){dest[i]=counts[child.map[c.first[i]]]++;record.slots[dest[i]]=c.slots[i];}
+                    for(std::size_t i=0;i<dest.size();){
+                        std::size_t j=i+1;while(j<dest.size()&&dest[j]==dest[j-1]+1)++j;
+                        map.runs.push_back({i,j});i=j;
+                    }
+                    map.contiguous=map.runs.size()*4<=dest.size();
                 }
-                const bool contiguous=runs.size()*4<=dest.size();
-                for(std::size_t j=0;j<child.map.size();++j){
-                    auto* target=m?f.data()+static_cast<std::size_t>(child.map[j])*m:nullptr;
-                    const auto len=c.ptr[j+1]-c.ptr[j];if(!len)continue;
-                    const auto* source=c.values.data()+c.ptr[j];
-                    if(contiguous){
-                        for(auto run:runs){
-                            if(run.begin>=len)break;
-                            std::copy_n(source+run.begin,std::min(run.end,len)-run.begin,target+dest[run.begin]);
+                ld=m;storage.resize(static_cast<std::size_t>(m)*n);
+                memory.add(storage.size()*sizeof(double));
+                if(m)qr_ranges(n,static_cast<double>(m)*n,options.threads,8,[&](int lo,int hi){
+                    for(int j=lo;j<hi;++j){
+                        auto* target=storage.data()+static_cast<std::size_t>(j)*ld;
+                        std::fill_n(target,end[j],0.);
+                        for(auto p=fp.entry_ptr[j];p<fp.entry_ptr[j+1];++p){
+                            const auto& e=fp.entries[p];target[original_map[e.row]]=a.value[e.source];
                         }
-                    }else for(std::size_t i=0;i<len;++i)target[dest[i]]=source[i];
-                }
-                memory.remove(c.bytes());c=Contribution{};
+                    }
+                    for(std::size_t k=0;k<fp.children.size();++k){
+                        const auto& child=fp.children[k];const auto& c=contributions[child.id];const auto& map=maps[k];
+                        auto it=std::lower_bound(child.map.begin(),child.map.end(),lo);
+                        for(;it!=child.map.end()&&*it<hi;++it){
+                            const auto j=static_cast<std::size_t>(it-child.map.begin());
+                            const auto len=c.ptr[j+1]-c.ptr[j];if(!len)continue;
+                            auto* target=storage.data()+static_cast<std::size_t>(*it)*ld;
+                            const auto* source=c.values.data()+c.ptr[j];
+                            if(map.contiguous){for(auto run:map.runs){
+                                if(run.begin>=len)break;
+                                std::copy_n(source+run.begin,std::min(run.end,len)-run.begin,target+map.dest[run.begin]);
+                            }}else for(std::size_t i=0;i<len;++i)target[map.dest[i]]=source[i];
+                        }
+                    }
+                });
+                for(const auto& child:fp.children){auto& c=contributions[child.id];memory.remove(c.bytes());c=Contribution{};}
             }
+            auto* f=storage.empty()?nullptr:storage.data()+base;
+            const auto f_bytes=storage.size()*sizeof(double);
             phase(Assembly);
             std::vector<ActiveHouseholder> all;std::vector<int> accepted;int row=0;
             all.reserve(std::min(m,n));accepted.reserve(std::min(m,n));PanelScratch scratch;
-            factor_range(f,m,n,end,0,fp.pivots,options.block_size,row,all,accepted,options.threads,scratch);
+            factor_range(f,m,ld,n,end,0,fp.pivots,options.block_size,row,all,accepted,options.threads,scratch,options.adaptive_panels);
             phase(PivotPanel);
             int pivots=row;
-            for(int r=0;r<pivots;++r){
-                int j=accepted[r],col=fp.columns[j];pivot_slot_[col]=record.slots[r];
-                auto* target=r_values_.data()+plan.r_ptr[col];
-                for(int c=j;c<n;++c)target[c-j]=f[static_cast<std::size_t>(c)*m+r];
-            }
+            // Cache-blocked column-major to row-major export, with disjoint R rows.
+            qr_ranges(pivots,static_cast<double>(pivots)*n,options.threads,8,[&](int lo,int hi){
+                for(int r=lo;r<hi;++r)pivot_slot_[fp.columns[accepted[r]]]=record.slots[r];
+                for(int rb=lo;rb<hi;rb+=8){
+                    int re=std::min(hi,rb+8);
+                    for(int cb=accepted[rb];cb<n;cb+=32){
+                        int ce=std::min(n,cb+32);double tile[8][32];
+                        for(int col=cb;col<ce;++col)for(int r=rb;r<re;++r)
+                            if(col>=accepted[r])tile[r-rb][col-cb]=f[static_cast<std::size_t>(col)*ld+r];
+                        for(int r=rb;r<re;++r){
+                            int start=std::max(cb,accepted[r]);
+                            if(start<ce)std::copy_n(tile[r-rb]+start-cb,ce-start,r_values_.data()+plan.r_ptr[fp.columns[accepted[r]]]+start-accepted[r]);
+                        }
+                    }
+                }
+            });
             phase(Export);
             // Only compress when the remaining row count exceeds the
             // separator width. Otherwise forward the existing staircase.
@@ -197,7 +281,7 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
             auto& c=contributions[id];const int s=n-fp.pivots;
             c.ptr.assign(static_cast<std::size_t>(s)+1,0);
             if(s && m-pivots>s){
-                factor_range(f,m,n,end,fp.pivots,n,options.block_size,row,all,accepted,options.threads,scratch);
+                factor_range(f,m,ld,n,end,fp.pivots,n,options.block_size,row,all,accepted,options.threads,scratch,options.adaptive_panels);
                 for(int r=pivots;r<row;++r){c.slots.push_back(record.slots[r]);c.first.push_back(accepted[r]-fp.pivots);}
             }else if(s){
                 int first=fp.pivots;
@@ -212,28 +296,44 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
                 while(live<c.first.size()&&c.first[live]<=j)++live;
                 c.ptr[j+1]=c.ptr[j]+live;
             }
-            c.values.resize(c.ptr.back());
-            for(int j=0;j<s;++j){
-                const auto len=c.ptr[j+1]-c.ptr[j];if(len)
-                    std::copy_n(f.data()+static_cast<std::size_t>(fp.pivots+j)*m+pivots,len,c.values.data()+c.ptr[j]);
-            }
-            if(plan.parent[id]>=0)memory.add(c.bytes());else c=Contribution{};
+            const auto logical=static_cast<std::size_t>(s)*c.slots.size();
+            const bool transfer=fp.direct_parent&&logical>=4096&&storage.size()/2<=logical;
+            if(!transfer)c.values.resize(c.ptr.back());
+            qr_ranges(s,static_cast<double>(logical),options.threads,8,[&](int lo,int hi){
+                if(!transfer)for(int j=lo;j<hi;++j){
+                    const auto len=c.ptr[j+1]-c.ptr[j];if(len)
+                        std::copy_n(f+static_cast<std::size_t>(fp.pivots+j)*ld+pivots,len,c.values.data()+c.ptr[j]);
+                }
+            });
             std::size_t tails=0;
             for(auto h:all)tails+=h.end-h.first-1;
-            record.tails.resize(tails);record.reflectors.reserve(all.size());std::size_t offset=0;
-            for(auto h:all){
-                record.reflectors.push_back({h.first,h.end,offset,h.tau});
-                const auto* src=f.data()+static_cast<std::size_t>(h.column)*m+h.first+1;
-                std::copy(src,src+(h.end-h.first-1),record.tails.data()+offset);offset+=h.end-h.first-1;
+            record.tails.clear();record.tails.resize(tails);record.reflectors.reserve(all.size());std::size_t offset=0;
+            for(auto h:all){record.reflectors.push_back({h.first,h.end,offset,h.tau});offset+=h.end-h.first-1;}
+            qr_ranges(static_cast<int>(all.size()),static_cast<double>(tails),options.threads,8,[&](int lo,int hi){
+                for(int j=lo;j<hi;++j){
+                    auto h=all[j];int len=h.end-h.first-1;
+                    if(len)std::copy_n(f+static_cast<std::size_t>(h.column)*ld+h.first+1,len,record.tails.data()+record.reflectors[j].offset);
+                }
+            });
+            std::atomic<bool> bad{false};
+            qr_ranges(n,static_cast<double>(m)*n,options.threads,8,[&](int lo,int hi){
+                for(int j=lo;j<hi;++j)for(int i=0;i<end[j];++i)
+                    if(!std::isfinite(f[static_cast<std::size_t>(j)*ld+i]))bad.store(true,std::memory_order_relaxed);
+            });
+            if(bad.load(std::memory_order_relaxed))throw std::runtime_error("Nonfinite QR update");
+            if(transfer){
+                c.ld=ld;c.offset=base+static_cast<std::size_t>(fp.pivots)*ld+pivots;
+                c.values=std::move(storage);memory.add(c.bytes()-f_bytes);
+            }else{
+                if(plan.parent[id]>=0)memory.add(c.bytes());else c=Contribution{};
+                memory.remove(f_bytes);
             }
-            for(int j=0;j<n;++j)for(int i=0;i<end[j];++i)
-                if(!std::isfinite(f[static_cast<std::size_t>(j)*m+i]))throw std::runtime_error("Nonfinite QR update");
-            memory.remove(f_bytes);phase(Export);
+            phase(Export);
         }
     };
     engine::traverse<2,2000000>(plan,options.threads,true,process,failed,failure,&threads_used_);
     for(const auto& p:profile)for(int j=0;j<PhaseCount;++j)profile_seconds_[j]+=p[j];
-    peak_workspace_bytes_=memory.peak.load();
+    peak_workspace_bytes_=memory.peak.load();inherited_fronts_=inherited.load();
     std::vector<char> used(plan.m,0);
     double max_pivot=0;minimum_pivot_=std::numeric_limits<double>::infinity();
     for(int j=0;j<a.n;++j)if(pivot_slot_[j]>=0){
