@@ -8,7 +8,7 @@
  */
 #include "factor.h"
 #include "ordering.h"
-#include "dense_panel.h"
+#include "kernel/lapack/potrf.h"
 #include "kernel/blas2/trsv_panel.h"
 #include "kernel/blas3/syrk.h"
 #include "kernel/blas3/syrk_direct.h"
@@ -204,9 +204,9 @@ int main(int, char** argv) {
 #ifdef _OPENMP
 #pragma omp parallel num_threads(workers)
 #pragma omp single
-                { bad = mf::dense::factor_pivot_block(width, columns.data(), inverse, minimum); }
+                { bad = mf::kernel::potrf({columns.data(), width, width}, inverse, minimum); }
 #else
-                bad = mf::dense::factor_pivot_block(width, columns.data(), inverse, minimum);
+                bad = mf::kernel::potrf({columns.data(), width, width}, inverse, minimum);
 #endif
                 if (bad != -1 || std::abs(minimum-4.0) > 1e-12) {
                     throw std::runtime_error("Blocked pivot factorization changed its SPD diagnostics");
@@ -237,7 +237,7 @@ int main(int, char** argv) {
             }
             double inverse[width];
             double minimum;
-            if (mf::dense::factor_pivot_block(width, columns.data(), inverse, minimum) != 32) {
+            if (mf::kernel::potrf({columns.data(), width, width}, inverse, minimum) != 32) {
                 throw std::runtime_error("Blocked pivot failure index mismatch");
             }
         }
