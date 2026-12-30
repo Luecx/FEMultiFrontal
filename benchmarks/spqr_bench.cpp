@@ -21,7 +21,7 @@ double norm(const std::vector<double>& x){
     double d=0.;for(double v:x)d=std::hypot(d,v);return d;
 }
 double median(std::vector<double> x){
-    std::sort(x.begin(),x.end());return x[x.size()/2];
+    std::sort(x.begin(),x.end());const auto k=x.size()/2;return x.size()%2?x[k]:.5*(x[k-1]+x[k]);
 }
 const char* env(const char* name){const char* x=std::getenv(name);return x?x:"unset";}
 
@@ -51,7 +51,7 @@ struct Workspace {
 
 int main(int argc,char** argv){
     try{
-        if(argc<2)throw std::runtime_error("Usage: spqr_bench matrix.mtx [--mode reuse|cold] [--ordering default|metis|colamd|amd|best] [--repeat N] [--threads N] [--tol none|default]");
+        if(argc<2)throw std::runtime_error("Usage: spqr_bench matrix.mtx [--mode reuse|cold] [--ordering default|metis|colamd|amd|best] [--repeat N] [--threads N] [--tol none|default|ABSOLUTE]");
         int repeat=3,threads=1,ordering=SPQR_ORDERING_DEFAULT;
         std::string mode="reuse",ordering_name="default",tol_name="none";
         double tol=SPQR_NO_TOL;bool allow_tol=false;
@@ -74,7 +74,14 @@ int main(int argc,char** argv){
                 tol_name=val;
                 if(val=="default"){tol=SPQR_DEFAULT_TOL;allow_tol=true;}
                 else if(val=="none"){tol=SPQR_NO_TOL;allow_tol=false;}
-                else throw std::runtime_error("Unknown tolerance: "+val);
+                else {
+                    std::size_t parsed=0;
+                    tol=std::stod(val,&parsed);
+                    if(parsed!=val.size()||!std::isfinite(tol)||tol<0.)
+                        throw std::runtime_error("Absolute tolerance must be finite and nonnegative: "+val);
+                    allow_tol=true;
+                    tol_name="absolute";
+                }
             }else throw std::runtime_error("Unknown option: "+key);
         }
         if(repeat<1||threads<1||(mode!="reuse"&&mode!="cold"))
@@ -152,7 +159,10 @@ int main(int argc,char** argv){
             const double solve=seconds(factored,solved);
             std::cout<<"trial="<<trial+1<<" rank="<<rank<<" factor_s="<<factor
                 <<" symbolic_s="<<analyze<<" analyze_factor_s="<<total<<" solve_s="<<solve
-                <<" relative_residual="<<relative<<" spqr_r_storage_stat="<<r_stat
+                <<" relative_residual="<<relative;
+            if(tol_name=="absolute")
+                std::cout<<" absolute_rank_tolerance="<<std::setprecision(17)<<tol<<std::setprecision(9);
+            std::cout<<" spqr_r_storage_stat="<<r_stat
                 <<" spqr_h_storage_stat="<<h_stat<<" fronts="<<fronts<<" spqr_tasks="<<tasks
                 <<" spqr_ordering_used="<<actual_ordering<<" spqr_flops="<<flops
                 <<" spqr_flops_bound="<<flops_bound

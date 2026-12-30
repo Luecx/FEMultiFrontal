@@ -103,7 +103,7 @@ int run_qr_driver(int argc,char** argv){
         auto residual=a.multiply(x);for(int r=0;r<a.rows();++r)residual[r]-=rhs[r];
         double relative=norm(residual)/std::max(norm(rhs),1e-300);
         std::cout<<"trial="<<trial+1<<" rank="<<factor.rank()<<" estimated_rank="<<factor.estimated_rank()
-            <<" factorization_rank="<<factor.factorization_rank()<<" delayed_pivots="<<factor.delayed_pivots()<<" numeric_max_front_rows="<<factor.numeric_max_rows()<<" numeric_max_front_cols="<<factor.numeric_max_columns()<<" absolute_rank_tolerance="<<factor.absolute_rank_tolerance()<<" minimum_pivot="<<factor.minimum_pivot()<<" r_entries="<<factor.r_entries()<<" reflector_entries="<<factor.reflector_entries()
+            <<" factorization_rank="<<factor.factorization_rank()<<" delayed_pivots="<<factor.delayed_pivots()<<" numeric_max_front_rows="<<factor.numeric_max_rows()<<" numeric_max_front_cols="<<factor.numeric_max_columns()<<" absolute_rank_tolerance="<<std::setprecision(17)<<factor.absolute_rank_tolerance()<<std::setprecision(9)<<" minimum_pivot="<<factor.minimum_pivot()<<" r_entries="<<factor.r_entries()<<" reflector_entries="<<factor.reflector_entries()
             <<" peak_front_contribution_mib="<<factor.peak_workspace_bytes()/1048576.
             <<" inherited_fronts="<<factor.inherited_fronts()<<" threads_used="<<factor.threads_used()<<" factor_s="<<sec(t,factored)<<" minimum_norm_setup_s="<<sec(factored,prepared)
             <<" solve_s="<<sec(prepared,solved)<<" relative_residual="<<relative<<'\n';

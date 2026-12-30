@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TIERS = ("quick", "dev", "extended", "full")
 ORDERINGS = ("nd", "colamd", "nd-ccolamd", "nd-ccolamd-refined")
 BASE_URL = "https://sparse.tamu.edu/MM"
-FIELDS = ("solver matrix category ordering threads status rows cols catalog_nnz catalog_numerical_rank rank_matches_catalog matrix_sha256 "
+FIELDS = ("solver matrix category ordering threads status rows cols catalog_nnz catalog_numerical_rank rank_matches_catalog matrix_sha256 implementation tolerance_policy "
           "factor_s symbolic_s ordering_s permutation_s preparation_s analyze_factor_s solve_s total_s "
           "rank estimated_rank factorization_rank delayed_pivots numeric_max_front_rows numeric_max_front_cols absolute_rank_tolerance minimum_pivot factorization_error orthogonality_error residual structural_flops r_nnz_bound r_entries reflector_entries "
           "tree_work_span_ratio peak_front_contribution_mib spqr_r_storage_stat "
@@ -171,6 +171,16 @@ def summarize(output, solver, external=False):
     for k in ("factorization_rank", "delayed_pivots", "numeric_max_front_rows", "numeric_max_front_cols",
               "absolute_rank_tolerance", "minimum_pivot"):
         result[k] = median(trials, k)
+    # A median can hide a differing rank or threshold across repetitions.
+    for key in ("rank", "absolute_rank_tolerance"):
+        if key == "rank" and solver != "qr":
+            continue
+        vals = [number(t, key) for t in trials]
+        if len(set(vals)) > 1:
+            result["message"] = f"inconsistent {key} across trials"
+            result[key] = None
+        elif vals:
+            result[key] = vals[0]
     checks = [tokens(line) for line in output.splitlines() if line.startswith("verification=")]
     for k in ("factorization_error", "orthogonality_error"):
         values = [number(check, k) for check in checks]
@@ -277,6 +287,8 @@ def benchmark(args, cases):
                     digest.update(chunk)
                 case["sha256"] = digest.hexdigest()
             eligible = False
+            thresholds = set()
+            threshold_conflict = False
             for ordering in orderings:
                 log = logs / f"{tag}__{ordering}__analyze.log"
                 cmd = femf_cmd(args, path, ordering, 1) + ["--analyze-only"]
@@ -299,21 +311,52 @@ def benchmark(args, cases):
                     if status == "ok" and (count != args.repeat or metrics["factor_s"] is None or
                                             metrics["residual"] is None or metrics["residual"] > 1e-8):
                         status = "validation_error"
-                    record(case, ordering, t, status, **metrics, wall_s=elapsed, log=str(log))
+                    if args.solver == "qr":
+                        if status == "ok" and (metrics.get("rank") is None or
+                                                metrics.get("message") or
+                                                (not args.static_pivots and metrics.get("absolute_rank_tolerance") is None)):
+                            status = "validation_error"
+                        if args.verify_qr and status == "ok" and any(
+                                metrics.get(k) is None or metrics[k] > 1e-10
+                                for k in ("factorization_error", "orthogonality_error")):
+                            status = "validation_error"
+                        # Threshold is independent of ordering and threads. Even a failed
+                        # solve can provide a valid reported threshold for rank diagnosis.
+                        if "inconsistent absolute_rank_tolerance" in metrics.get("message", ""):
+                            threshold_conflict = True
+                        threshold = metrics.get("absolute_rank_tolerance")
+                        if count == args.repeat and threshold is not None and not metrics.get("message"):
+                            thresholds.add(threshold)
+                    record(case, ordering, t, status, **metrics, wall_s=elapsed, log=str(log),
+                           implementation="femf", tolerance_policy="relative" if args.rank_tolerance is not None else "default")
             if args.spqr:
-                for t in args.threads:
-                    if not eligible:
-                        record(case, "spqr-default", t, "no_eligible_femf_ordering")
-                        continue
-                    log = logs / f"{tag}__spqr__t{t}.log"
-                    cmd = [str(args.spqr), str(path), "--ordering", "default", "--mode", "reuse",
-                           "--tol", args.spqr_tol, "--threads", str(t), "--repeat", str(args.repeat)]
-                    status, out, elapsed = invoke(cmd, t, args.timeout * args.repeat, args.memory_gib, log)
-                    metrics, count = summarize(out, "qr", external=True)
-                    if status == "ok" and (count != args.repeat or metrics["factor_s"] is None or
-                                            metrics["residual"] is None or metrics["residual"] > 1e-8):
-                        status = "validation_error"
-                    record(case, "spqr-default", t, status, **metrics, wall_s=elapsed, log=str(log))
+                for spqr_order in args.spqr_orderings:
+                    for policy in args.spqr_tol:
+                        # Keep the old default reference label for compatibility.
+                        label = f"spqr-{spqr_order}" + ("" if policy == "default" else f"-{policy}")
+                        for t in args.threads:
+                            attrs = dict(implementation="spqr", tolerance_policy=policy)
+                            if not eligible:
+                                record(case, label, t, "no_eligible_femf_ordering", **attrs)
+                                continue
+                            if policy == "same" and (len(thresholds) != 1 or threshold_conflict):
+                                record(case, label, t, "missing_or_inconsistent_femf_tolerance",
+                                       message=f"found {len(thresholds)} distinct reported thresholds; repeat_conflict={threshold_conflict}", **attrs)
+                                continue
+                            target = next(iter(thresholds)) if policy == "same" else None
+                            # Python repr round-trips the exact binary64 value from FEMF.
+                            tol_arg = repr(target) if target is not None else policy
+                            log = logs / f"{tag}__{label}__t{t}.log"
+                            cmd = [str(args.spqr), str(path), "--ordering", spqr_order, "--mode", "reuse",
+                                   "--tol", tol_arg, "--threads", str(t), "--repeat", str(args.repeat)]
+                            status, out, elapsed = invoke(cmd, t, args.timeout * args.repeat, args.memory_gib, log)
+                            metrics, count = summarize(out, "qr", external=True)
+                            if status == "ok" and (count != args.repeat or metrics["factor_s"] is None or
+                                                    metrics["residual"] is None or metrics["residual"] > 1e-8 or
+                                                    metrics["rank"] is None or metrics.get("message") or
+                                                    (target is not None and metrics["absolute_rank_tolerance"] != target)):
+                                status = "validation_error"
+                            record(case, label, t, status, **metrics, wall_s=elapsed, log=str(log), **attrs)
     print(f"BENCHMARK_COMPLETE results={args.output / 'results.csv'}", flush=True)
 
 
@@ -334,7 +377,10 @@ def main():
     p.add_argument("--base-url", default=BASE_URL)
     p.add_argument("--binary", type=Path, default=ROOT / "build/native-omp/mfsolve")
     p.add_argument("--spqr", type=Path, help="Optional external spqr_bench executable")
-    p.add_argument("--spqr-tol", choices=("default", "none"), default="default")
+    p.add_argument("--spqr-tol", nargs="+", choices=("default", "none", "same"), default=["default"],
+                   help="same = exact absolute FEMF rank tolerance; multiple reference policies allowed")
+    p.add_argument("--spqr-orderings", nargs="+", choices=("default", "colamd", "amd", "metis", "best"),
+                   default=["default"])
     p.add_argument("--verify-qr", action="store_true", help="Probe AP=QR and Q orthogonality outside timings")
     p.add_argument("--static-pivots", action="store_true", help="Legacy fixed-order numeric path, for comparison")
     p.add_argument("--rank-tolerance", type=float, help="Override relative numerical QR rank threshold")
@@ -351,6 +397,10 @@ def main():
         p.error("QR-specific options are QR only")
     if a.rank_tolerance is not None and (not math.isfinite(a.rank_tolerance) or a.rank_tolerance < 0):
         p.error("rank tolerance must be nonnegative and finite")
+    if a.spqr and a.static_pivots and "same" in a.spqr_tol:
+        p.error("the static QR path has no equivalent numerical solve rank threshold")
+    if len(set(a.spqr_tol)) != len(a.spqr_tol) or len(set(a.spqr_orderings)) != len(a.spqr_orderings):
+        p.error("duplicate SPQR policies or orderings")
     for key in ("binary", "spqr", "cache", "output"):
         if getattr(a, key) is not None:
             setattr(a, key, getattr(a, key).resolve())

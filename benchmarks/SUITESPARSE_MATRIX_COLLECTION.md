@@ -130,3 +130,39 @@ to ND. Ratios exclude unequal reported ranks and known catalog rank
 mismatches (catalog ranks use a numerical criterion; they are not proofs
 of exact rank). Comparing geometric means across different coverage is not valid;
 review skipped cases and rank disagreements or restrict to the same set.
+
+### Matched rank-tolerance experiment (QR only)
+
+On the rank-revealing branch, use the same normalized Matrix Market input,
+manufactured RHS, and **identical absolute FP64 threshold** for FEMF and
+SPQR:
+
+```bash
+python benchmarks/benchmark_suitesparse.py --solver qr --set quick \
+  --orderings colamd nd-ccolamd-refined --threads 1 16 --repeat 3 \
+  --verify-qr --spqr build/native-omp/spqr_bench \
+  --spqr-orderings colamd default --spqr-tol same default \
+  --output benchmark/results/qr-matched-rank
+python benchmarks/analyze_suitesparse.py benchmark/results/qr-matched-rank/results.csv \
+  --baseline spqr-colamd-same --require-same-tolerance --allow-catalog-mismatch --rank-report
+```
+
+The runner obtains the actual FEMF cutoff from its numeric diagnostics
+(17 significant digits), checks consistency across repetitions/orderings,
+and passes that binary64 value to the reference via `--tol ABSOLUTE`.
+It never substitutes a default for a missing or inconsistent cutoff.
+`same` and `default` reference policies have distinct result labels.
+SPQR's native default policy does not report an explicit matched cutoff.
+Ordering names describe algorithms, not guaranteed identical permutations.
+For sensitivity tests, rerun with e.g. `--rank-tolerance 1e-12` and
+`--rank-tolerance 1e-10` in different output directories. These are relative
+FEMF thresholds; SPQR receives the corresponding absolute value.
+No per-matrix fitting to the catalog rank is intended.
+
+Equal cutoffs need not produce equal ranks: the pivot sequences and rank
+criteria differ. Equal ranks also do not certify the same numerical
+subspace. SPQR can discard tiny directions at its tolerance while FEMF
+retains a complete residual factor; timing comparisons reflect these
+different factorization semantics. The benchmark is diagnostic, not a
+proof of equivalent rank-revealing quality. Residual failures remain
+marked as failures and excluded from timing ratios.
