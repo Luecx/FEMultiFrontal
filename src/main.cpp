@@ -47,7 +47,7 @@ int main(int argc, char** argv) {
                          " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n"
                          "       QR: mfsolve matrix.mtx|matrix.femf --factorization qr [--ordering colamd|nd-ccolamd|nd-ccolamd-refined|nd|natural]"
                          " [--threads N] [--repeat N] [--block-size N] [--supernode-size N]"
-                         " [--minimum-norm] [--qr-static-pivots] [--verify-qr] [--profile-qr] [--rank-tolerance R] [--no-relaxed-amalgamation] [--relaxed-min-extra N] [--relaxed-divisor N] [--front-diagnostics] [--hybrid-leaf-size N] [--analyze-only]\n";
+                         " [--minimum-norm] [--qr-static-pivots] [--verify-qr] [--profile-qr] [--rank-tolerance R] [--local-pivot-quality Q] [--no-relaxed-amalgamation] [--relaxed-min-extra N] [--relaxed-divisor N] [--front-diagnostics] [--hybrid-leaf-size N] [--analyze-only]\n";
             return 2;
         }
         // Conversion is independent of ordering and numeric factorization.

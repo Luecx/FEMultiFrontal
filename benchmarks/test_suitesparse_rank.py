@@ -20,7 +20,7 @@ class MatchedToleranceTest(unittest.TestCase):
                 threads=[1], spqr=Path("spqr"), spqr_orderings=["colamd", "default"],
                 spqr_tol=["same", "default"], binary=Path("femf"), repeat=2,
                 supernode=96, leaf=128, verify_qr=True, static_pivots=False,
-                rank_tolerance=None, cache=root, base_url="", offline=True,
+                rank_tolerance=None, local_pivot_quality=None, cache=root, base_url="", offline=True,
                 timeout=1, memory_gib=1, max_gflops=1)
             case = dict(matrix="Test/A", category="test", rows="3", cols="3",
                         nnz="3", catalog_numerical_rank="2")

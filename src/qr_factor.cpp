@@ -161,6 +161,8 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
         throw std::runtime_error("QR factorization requires the analyzed CSC pattern");
     if(options.block_size<1||options.block_size>256||options.threads<1||!std::isfinite(options.rank_tolerance)||options.rank_tolerance< -1.0 || (options.rank_tolerance<0. && options.rank_tolerance!=-1.0))
         throw std::runtime_error("Invalid QR numerical options");
+    if(!std::isfinite(options.local_pivot_quality)||options.local_pivot_quality<0.||options.local_pivot_quality>1.)
+        throw std::runtime_error("QR local pivot quality must be in [0,1]");
     symbolic_=&plan;options_=options;
     numeric_rows_.clear();numeric_order_.clear();numeric_inverse_.clear();
     delayed_pivots_=0;absolute_rank_tolerance_=0.;numeric_max_rows_=plan.max_rows;numeric_max_columns_=plan.max_columns;
@@ -382,7 +384,7 @@ void QRFactor::factorize_rank_revealing(const GeneralMatrix& a,const QRSymbolic&
     if(!std::isfinite(absolute_rank_tolerance_))throw std::runtime_error("QR rank threshold overflow");
     // A weak but non-null local direction is delayed, not discarded. The
     // root accepts it if it exceeds the numerical rank threshold.
-    constexpr double local_quality=0.01;
+    const double local_quality=options.local_pivot_quality;
     WorkspaceCounter memory;
     using Clock=std::chrono::steady_clock;
     std::vector<std::array<double,PhaseCount>> profile(options.profile?nf:0);

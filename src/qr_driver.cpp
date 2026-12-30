@@ -44,7 +44,7 @@ void front_diagnostics(const QRSymbolic& plan) {
 }
 }
 int run_qr_driver(int argc,char** argv){
-    QROptions opt;int repeat=1;bool analyze_only=false,minimum=false,diagnostics=false,verify=false;
+    QROptions opt;int repeat=1;bool analyze_only=false,minimum=false,diagnostics=false,verify=false,quality_set=false;
     for(int i=2;i<argc;++i){
         std::string arg=argv[i];
         if(arg=="--matrix-type"||arg=="--factorization"){
@@ -65,6 +65,12 @@ int run_qr_driver(int argc,char** argv){
         else if(arg=="--hybrid-leaf-size"&&i+1<argc)opt.hybrid_leaf_size=std::stoi(argv[++i]);
         else if(arg=="--front-diagnostics")diagnostics=true;
         else if(arg=="--rank-tolerance"&&i+1<argc)opt.rank_tolerance=std::stod(argv[++i]);
+        else if(arg=="--local-pivot-quality"&&i+1<argc){
+            const std::string value=argv[++i];std::size_t parsed=0;
+            opt.local_pivot_quality=std::stod(value,&parsed);quality_set=true;
+            if(parsed!=value.size()||!std::isfinite(opt.local_pivot_quality)||opt.local_pivot_quality<0.||opt.local_pivot_quality>1.)
+                throw std::runtime_error("QR local pivot quality must be in [0,1]");
+        }
         else if(arg=="--analyze-only")analyze_only=true;
         else if(arg=="--qr-static-pivots")opt.rank_revealing=false;
         else if(arg=="--verify-qr")verify=true;
@@ -74,6 +80,7 @@ int run_qr_driver(int argc,char** argv){
         else if(arg=="--no-relaxed-amalgamation")opt.relaxed_amalgamation=false;
         else throw std::runtime_error("Unknown QR option: "+arg);
     }
+    if(quality_set&&!opt.rank_revealing)throw std::runtime_error("Local pivot quality requires rank-revealing QR");
     if(repeat<1)throw std::runtime_error("Invalid repeat");
 #ifndef _OPENMP
     if(opt.threads>1)throw std::runtime_error("Build with WITH_OPENMP=1 for multiple threads");
@@ -85,7 +92,7 @@ int run_qr_driver(int argc,char** argv){
     std::cout<<std::setprecision(9)<<"solver=multifrontal_qr ordering="<<(opt.ordering==QROrdering::COLAMD?"colamd":opt.ordering==QROrdering::NDCCOLAMD?"nd-ccolamd":opt.ordering==QROrdering::RefinedNDCCOLAMD?"nd-ccolamd-refined":opt.ordering==QROrdering::Natural?"natural":"nd")<<" matrix_m="<<a.rows()<<" matrix_n="<<a.n<<" nnz="<<a.row.size()
         <<" fronts="<<plan.fronts.size()<<" max_front_rows_bound="<<plan.max_rows<<" max_front_cols="<<plan.max_columns
         <<" r_nnz_bound="<<plan.r_ptr.back()<<" factor_flops_structural="<<plan.factor_flops
-        <<" rank_revealing="<<opt.rank_revealing<<" load_s="<<sec(start,loaded)<<" symbolic_s="<<sec(loaded,analyzed)<<'\n';
+        <<" rank_revealing="<<opt.rank_revealing<<" local_pivot_quality="<<std::setprecision(17)<<opt.local_pivot_quality<<std::setprecision(9)<<" load_s="<<sec(start,loaded)<<" symbolic_s="<<sec(loaded,analyzed)<<'\n';
     if(diagnostics) {
         std::cout<<"front_options supernode_size="<<opt.supernode_size
             <<" relaxed="<<opt.relaxed_amalgamation<<" relaxed_min_extra="<<opt.relaxed_min_extra

@@ -22,7 +22,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TIERS = ("quick", "dev", "extended", "full")
 ORDERINGS = ("nd", "colamd", "nd-ccolamd", "nd-ccolamd-refined")
 BASE_URL = "https://sparse.tamu.edu/MM"
-FIELDS = ("solver matrix category ordering threads status rows cols catalog_nnz catalog_numerical_rank rank_matches_catalog matrix_sha256 implementation tolerance_policy "
+FIELDS = ("solver matrix category ordering threads status rows cols catalog_nnz catalog_numerical_rank rank_matches_catalog matrix_sha256 implementation tolerance_policy requested_local_pivot_quality local_pivot_quality "
           "factor_s symbolic_s ordering_s permutation_s preparation_s analyze_factor_s solve_s total_s "
           "rank estimated_rank factorization_rank delayed_pivots numeric_max_front_rows numeric_max_front_cols absolute_rank_tolerance minimum_pivot factorization_error orthogonality_error residual structural_flops r_nnz_bound r_entries reflector_entries "
           "tree_work_span_ratio peak_front_contribution_mib spqr_r_storage_stat "
@@ -162,6 +162,7 @@ def summarize(output, solver, external=False):
     meta, trials = parse_output(output)
     result = {k: number(meta, k) for k in ("r_nnz_bound", "tree_work_span_ratio")}
     result["structural_flops"] = flop_count(meta)
+    result["local_pivot_quality"] = number(meta, "local_pivot_quality")
     result["factor_s"] = median(trials, "factor_s")
     result["solve_s"] = median(trials, "solve_s")
     residuals = [number(t, "relative_residual") for t in trials]
@@ -238,6 +239,8 @@ def femf_cmd(args, path, ordering, threads):
             cmd += ["--qr-static-pivots"]
         if args.rank_tolerance is not None:
             cmd += ["--rank-tolerance", str(args.rank_tolerance)]
+        if args.local_pivot_quality is not None:
+            cmd += ["--local-pivot-quality", str(args.local_pivot_quality)]
     else:
         cmd += ["--matrix-type", "spd" if args.solver == "llt" else "symmetric"]
     return cmd
@@ -265,6 +268,9 @@ def benchmark(args, cases):
             row = dict(solver=args.solver, matrix=case["matrix"], category=case["category"],
                        ordering=ordering, threads=threads, status=status,
                        rows=case["rows"], cols=case["cols"], catalog_nnz=case["nnz"], matrix_sha256=case.get("sha256"), **metrics)
+            row.setdefault("implementation", "spqr" if ordering.startswith("spqr-") else "femf")
+            if row["implementation"] == "femf" and args.solver == "qr":
+                row["requested_local_pivot_quality"] = args.local_pivot_quality
             row["catalog_numerical_rank"] = case.get("catalog_numerical_rank", "")
             if row["catalog_numerical_rank"] and row.get("rank") is not None:
                 row["rank_matches_catalog"] = int(float(row["catalog_numerical_rank"]) == row["rank"])
@@ -315,6 +321,9 @@ def benchmark(args, cases):
                         if status == "ok" and (metrics.get("rank") is None or
                                                 metrics.get("message") or
                                                 (not args.static_pivots and metrics.get("absolute_rank_tolerance") is None)):
+                            status = "validation_error"
+                        if (status == "ok" and args.local_pivot_quality is not None and
+                                metrics.get("local_pivot_quality") != args.local_pivot_quality):
                             status = "validation_error"
                         if args.verify_qr and status == "ok" and any(
                                 metrics.get(k) is None or metrics[k] > 1e-10
@@ -383,6 +392,7 @@ def main():
                    default=["default"])
     p.add_argument("--verify-qr", action="store_true", help="Probe AP=QR and Q orthogonality outside timings")
     p.add_argument("--static-pivots", action="store_true", help="Legacy fixed-order numeric path, for comparison")
+    p.add_argument("--local-pivot-quality", type=float, help="Non-root QR pivot norm floor relative to original column norm; default 0.01")
     p.add_argument("--rank-tolerance", type=float, help="Override relative numerical QR rank threshold")
     p.add_argument("--output", type=Path, default=ROOT / "benchmark/results" / time.strftime("suitesparse-%Y%m%d-%H%M%S"))
     p.add_argument("--offline", action="store_true")
@@ -393,10 +403,12 @@ def main():
         p.error("positive threads, repeat, leaf and supernode required")
     if not all(math.isfinite(x) for x in (a.max_gflops, a.timeout, a.memory_gib)) or min(a.max_gflops, a.timeout) <= 0 or a.memory_gib < 0:
         p.error("invalid resource limit")
-    if a.solver != "qr" and (a.spqr or a.verify_qr or a.static_pivots or a.rank_tolerance is not None or set(a.orderings or []) - {"nd", "natural"}):
+    if a.solver != "qr" and (a.spqr or a.verify_qr or a.static_pivots or a.rank_tolerance is not None or a.local_pivot_quality is not None or set(a.orderings or []) - {"nd", "natural"}):
         p.error("QR-specific options are QR only")
     if a.rank_tolerance is not None and (not math.isfinite(a.rank_tolerance) or a.rank_tolerance < 0):
         p.error("rank tolerance must be nonnegative and finite")
+    if a.local_pivot_quality is not None and (not math.isfinite(a.local_pivot_quality) or not 0 <= a.local_pivot_quality <= 1 or a.static_pivots):
+        p.error("local pivot quality must be in [0,1] and requires rank-revealing QR")
     if a.spqr and a.static_pivots and "same" in a.spqr_tol:
         p.error("the static QR path has no equivalent numerical solve rank threshold")
     if len(set(a.spqr_tol)) != len(a.spqr_tol) or len(set(a.spqr_orderings)) != len(a.spqr_orderings):

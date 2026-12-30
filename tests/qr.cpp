@@ -309,6 +309,37 @@ int main(){
             check(dep,opt,2);
             ++cases;
         }
+        // Local pivot quality changes the pivot sequence, not the rank
+        // threshold or the requirement to preserve the complete factor.
+        {
+            auto a=matrix(3,3,{1.,1.,0.,1.,1.001,0.,0.,1.,1.});
+            QROptions opt;opt.ordering=QROrdering::Natural;opt.supernode_size=1;
+            opt.relaxed_amalgamation=false;
+            auto p=QRSymbolic::analyze(a,opt);QRFactor f;
+            double tolerance=-1.;std::size_t delays0=0,delays1=0;
+            for(double quality:{0.,.0001,.001,.005,.01,.05}){
+                opt.local_pivot_quality=quality;f.factorize(a,p,opt);
+                if(tolerance<0.)tolerance=f.absolute_rank_tolerance();
+                require(f.absolute_rank_tolerance()==tolerance,"quality changed rank tolerance");
+                require(f.rank()==3&&f.factorization_rank()==3,"quality lost independent direction");
+                if(quality==0.)delays0=f.delayed_pivots();
+                if(quality==.01)delays1=f.delayed_pivots();
+                check(a,opt,3,false);
+                for(auto order:{QROrdering::COLAMD,QROrdering::RefinedNDCCOLAMD}){
+                    auto other=opt;other.ordering=order;
+                    check(random_matrix(17,9,142,18),other,9);
+                    check(random_matrix(9,17,143,18),other,9);
+                    auto dep=matrix(5,4,{1.,2.,3.,4.,5.,2.,4.,6.,8.,10.,0.,1.,-1.,2.,-2.,1.,3.,2.,6.,3.});
+                    check(dep,other,2);
+                }
+            }
+            require(delays1>delays0,"local pivot quality did not affect delays");
+            for(double invalid:{-0.01,1.01,std::numeric_limits<double>::quiet_NaN(),std::numeric_limits<double>::infinity()}){
+                opt.local_pivot_quality=invalid;
+                bool rejected=false;try{f.factorize(a,p,opt);}catch(const std::runtime_error&){rejected=true;}
+                require(rejected,"invalid pivot quality accepted");
+            }
+        }
         // Multi-column blocks and nontrivial scaling; no tiny pivot is discarded.
         {
             QROptions opt;opt.rank_tolerance=1e-9;opt.rank_revealing=false;auto a=matrix(3,3,{1e-20,0.,0.,0.,1.,0.,0.,0.,1e-10});auto p=QRSymbolic::analyze(a,opt);

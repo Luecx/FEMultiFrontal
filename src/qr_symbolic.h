@@ -25,6 +25,10 @@ struct QROptions {
     int relaxed_min_extra=4;
     int relaxed_divisor=32;
     int hybrid_leaf_size=128; // NDCCOLAMD variants only; fixed, not automatically selected
+    // QR-only non-root pivot acceptance floor relative to the original
+    // column norm. Zero disables this extra floor, not the rank tolerance.
+    // Rejected columns and their residuals are still passed to the parent.
+    double local_pivot_quality=0.01;
 };
 
 struct QRFrontPlan {

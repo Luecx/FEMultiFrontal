@@ -71,3 +71,38 @@ The rank issue is not certified resolved, and catalog ranks are themselves
 numerical. Existing LLT/LDLT tests pass and QR unit tests exercise
 refactorization, rank deficiency, preservation of tiny nonzero R entries,
 inconsistent least squares, basic and minimum-norm solves, and Q/R probes.
+
+## Local pivot-quality experiment
+
+`QROptions::local_pivot_quality` / `--local-pivot-quality Q` is a
+dimensionless value in [0,1], default 0.01 (unchanged). At non-root
+fronts the exact acceptance test is
+`active_norm > max(absolute_rank_tolerance, Q * original_column_norm)`.
+At roots it remains `active_norm > absolute_rank_tolerance`.
+Zero removes the extra local quality floor only; it does not disable
+the numerical rank threshold, full residual factorization or delayed
+columns that are necessary for the rank decision.
+
+Run the six fixed values 0, 0.0001, 0.001, 0.005, 0.01, 0.05, using
+the same matrix, ordering, thread count and numerical rank tolerance.
+For example:
+
+```bash
+OUT=benchmark/results/qr-quality-$(date +%Y%m%d-%H%M%S)
+for q in 0.01 0 0.0001 0.001 0.005 0.05; do
+    python benchmarks/benchmark_suitesparse.py --solver qr --set quick \
+        --orderings colamd nd-ccolamd-refined --threads 1 16 --repeat 2 \
+        --verify-qr --local-pivot-quality "$q" --output "$OUT-q$q"
+done
+python benchmarks/analyze_qr_pivot_quality.py "$OUT"-q*/results.csv
+```
+
+The runner validates the actual reported quality and records the numeric
+rank, absolute rank tolerance, delays (including repeated delays), actual
+maximum front dimensions, factor storage, contribution-memory peak, solve
+residual and factorization/orthogonality probes. The report compares each
+case against 0.01, suppressing speedup for failures or unequal input
+checksum/rank/absolute tolerance. Raw timings and ranks remain visible.
+An equal cutoff does not force an identical numerical rank, and equal
+ranks alone do not prove an equivalent numerical basis. No auto-tuning,
+ordering change, entry dropping, LLT/LDLT or BLAS kernel modifications.
