@@ -107,7 +107,8 @@ void postorder_columns(std::vector<int>& order,std::vector<int>& parent) {
 
 QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) {
     a.validate();
-    if(options.supernode_size<1||options.supernode_size>256||options.block_size<1||options.block_size>256||options.threads<1)
+    if(options.supernode_size<1||options.supernode_size>256||options.block_size<1||options.block_size>256||options.threads<1||
+       options.relaxed_min_extra<0||options.relaxed_divisor<1)
         throw std::runtime_error("Invalid QR options");
     QRSymbolic out;out.m=a.rows();out.n=a.n;out.input_ptr=a.ptr;out.input_row=a.row;
     Incidence rows(a);
@@ -173,7 +174,7 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
                 const auto u=pending[j-1].suffix();
                 const bool exact=u.size()==v.size()+1&&std::equal(u.begin()+1,u.end(),v.begin());
                 const bool relaxed=options.relaxed_amalgamation&&children[j].size()==1&&
-                    u.size()<=v.size()+1&&v.size()+1-u.size()<=std::max<std::size_t>(4,u.size()/32);
+                    u.size()<=v.size()+1&&v.size()+1-u.size()<=std::max<std::size_t>(options.relaxed_min_extra,u.size()/options.relaxed_divisor);
                 join=exact||relaxed;
             }
             if(j>0&&!join){finalize(j-1);first=j;}

@@ -163,6 +163,14 @@ int main(){
                 check(matrix(80,5,tall),opt,5);
             }
         }
+        // Exercise the new relaxed-fill controls on branching, rectangular
+        // patterns. Every variant must preserve AP=QR and the full rank.
+        for(int width:{16,96,256})for(auto limits:std::vector<std::pair<int,int>>{{1,128},{4,32},{16,8}}){
+            QROptions opt;opt.supernode_size=width;
+            opt.relaxed_min_extra=limits.first;opt.relaxed_divisor=limits.second;
+            check(random_matrix(83,61,23,12),opt,61);
+            check(random_matrix(40,76,45,25),opt,40);
+        }
         // Random larger connected and branching patterns, multiple block widths.
         for(int block:{1,2,7,32}){
             QROptions opt;opt.block_size=block;opt.supernode_size=96;

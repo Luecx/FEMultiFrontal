@@ -16,6 +16,11 @@ struct QROptions {
     double rank_tolerance=0.0;
     bool adaptive_panels=true; // block_size is the upper bound
     bool profile=false; // opt-in QR phase timings, no LLT/LDLT effect
+    // Relaxed unary amalgamation allows this many extra separator columns:
+    // max(relaxed_min_extra, previous_suffix_size / relaxed_divisor).
+    // Both knobs are QR-only and default to the prior heuristic.
+    int relaxed_min_extra=4;
+    int relaxed_divisor=32;
 };
 
 struct QRFrontPlan {

@@ -11,9 +11,40 @@
 namespace mf {
 namespace {
 double norm(const std::vector<double>& x){double d=0;for(double v:x)d=std::hypot(d,v);return d;}
+
+// Work/span model treats each front as one serial task. It diagnoses the
+// tree's available inter-front parallelism; actual numeric scheduling can
+// also parallelize the dense work inside a single front.
+void front_diagnostics(const QRSymbolic& plan) {
+    const auto nf=plan.fronts.size();
+    std::vector<double> span(nf,0.);
+    std::vector<int> depth(nf,0),level_count(nf+1,0);
+    double max_work=0.,critical_work=0.;
+    int leaves=0,max_depth=0,max_level_width=0;
+    for(int f:plan.postorder) {
+        double predecessor=0.;
+        int level=0;
+        for(int c=plan.first_child[f];c>=0;c=plan.next_child[c]){
+            predecessor=std::max(predecessor,span[c]);
+            level=std::max(level,depth[c]);
+        }
+        if(plan.first_child[f]<0)++leaves;
+        depth[f]=level+1;
+        span[f]=predecessor+plan.fronts[f].work;
+        max_work=std::max(max_work,plan.fronts[f].work);
+        critical_work=std::max(critical_work,span[f]);
+        max_depth=std::max(max_depth,depth[f]);
+        max_level_width=std::max(max_level_width,++level_count[depth[f]]);
+    }
+    std::cout<<"front_diagnostics roots="<<plan.roots.size()<<" leaves="<<leaves
+        <<" tree_depth="<<max_depth<<" max_level_width="<<max_level_width
+        <<" critical_path_flops="<<critical_work<<" max_front_flops="<<max_work
+        <<" tree_work_span_ratio="<<(critical_work>0.?plan.factor_flops/critical_work:0.)
+        <<" max_front_work_fraction="<<(plan.factor_flops>0.?max_work/plan.factor_flops:0.)<<'\n';
+}
 }
 int run_qr_driver(int argc,char** argv){
-    QROptions opt;int repeat=1;bool analyze_only=false,minimum=false;
+    QROptions opt;int repeat=1;bool analyze_only=false,minimum=false,diagnostics=false;
     for(int i=2;i<argc;++i){
         std::string arg=argv[i];
         if(arg=="--matrix-type"||arg=="--factorization"){
@@ -27,6 +58,9 @@ int run_qr_driver(int argc,char** argv){
         else if(arg=="--threads"&&i+1<argc)opt.threads=std::stoi(argv[++i]);
         else if(arg=="--block-size"&&i+1<argc)opt.block_size=std::stoi(argv[++i]);
         else if(arg=="--supernode-size"&&i+1<argc)opt.supernode_size=std::stoi(argv[++i]);
+        else if(arg=="--relaxed-min-extra"&&i+1<argc)opt.relaxed_min_extra=std::stoi(argv[++i]);
+        else if(arg=="--relaxed-divisor"&&i+1<argc)opt.relaxed_divisor=std::stoi(argv[++i]);
+        else if(arg=="--front-diagnostics")diagnostics=true;
         else if(arg=="--rank-tolerance"&&i+1<argc)opt.rank_tolerance=std::stod(argv[++i]);
         else if(arg=="--analyze-only")analyze_only=true;
         else if(arg=="--minimum-norm")minimum=true;
@@ -47,6 +81,12 @@ int run_qr_driver(int argc,char** argv){
         <<" fronts="<<plan.fronts.size()<<" max_front_rows_bound="<<plan.max_rows<<" max_front_cols="<<plan.max_columns
         <<" r_nnz_bound="<<plan.r_ptr.back()<<" factor_flops_structural="<<plan.factor_flops
         <<" load_s="<<sec(start,loaded)<<" symbolic_s="<<sec(loaded,analyzed)<<'\n';
+    if(diagnostics) {
+        std::cout<<"front_options supernode_size="<<opt.supernode_size
+            <<" relaxed="<<opt.relaxed_amalgamation<<" relaxed_min_extra="<<opt.relaxed_min_extra
+            <<" relaxed_divisor="<<opt.relaxed_divisor<<'\n';
+        front_diagnostics(plan);
+    }
     if(analyze_only)return 0;
     std::vector<double> exact(a.n);for(int j=0;j<a.n;++j)exact[j]=std::sin(.17*j)+.5*std::cos(.031*j);
     const auto rhs=a.multiply(exact);
