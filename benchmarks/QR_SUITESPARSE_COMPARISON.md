@@ -72,3 +72,36 @@ Specify `--spqr-modes reuse` for a shorter refactorization-only run.
 Reference interfaces: [SuiteSparseQR C API](https://github.com/DrTimothyAldenDavis/SuiteSparse/blob/stable/SPQR/Include/SuiteSparseQR_C.h),
 [expert factorization](https://github.com/DrTimothyAldenDavis/SuiteSparse/blob/stable/SPQR/Source/SuiteSparseQR_expert.cpp),
 [numeric task implementation](https://github.com/DrTimothyAldenDavis/SuiteSparse/blob/stable/SPQR/Source/spqr_factorize.cpp).
+
+## Isolate ordering
+
+Optional `qr-ordering-bench` target. It builds the same FEMF symbolic
+structure for the current ND ordering and for permutations obtained by
+CHOLMOD's COLAMD, AMD and METIS on the column-intersection graph.
+No changes to FEMF numerical factorization or the production solver.
+For external orders, column permutation/copy is outside symbolic timing;
+the ordering time includes constructing the CHOLMOD pattern. The ND
+analysis includes its own ordering. All orders use FEMF's same
+supernode and staircase rules. SPQR expert symbolic analysis with
+`SPQR_ORDERING_FIXED`, no singleton preprocessing and no rank tolerance
+sees exactly the same ordered columns, distinguishing ordering from
+front construction and representation. Its reported work/storage
+statistics and FEMF's structural bounds have different counting
+conventions; compare as diagnostics, not exact operation counts.
+
+```bash
+make -f benchmarks/Makefile.spqr WITH_OPENMP=1 qr-ordering-bench
+for matrix in constraints_local constraints_distributed least_squares_tall grid3d_block random_general; do
+    for order in nd colamd amd metis; do
+        echo "MATRIX=$matrix ORDER=$order"
+        ./build/native-omp/qr_ordering_bench "benchmark/qr_matrices/$matrix.mtx" --ordering "$order"
+    done
+done
+```
+
+By default this is symbolic only. `--numeric --repeat 3` additionally
+factors the ordered matrix with both implementations and checks the
+same manufactured RHS, computed rank and residual. Use one thread
+(BLAS thread budget set to 1) to isolate numerical costs. An unavailable
+METIS implementation reports an error instead of silently substituting
+another ordering. External ordering is a benchmark dependency only.

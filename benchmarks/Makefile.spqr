@@ -23,3 +23,15 @@ $(BUILD_DIR)/benchmarks/spqr_bench.o: benchmarks/spqr_bench.cpp
 	$(CXX) $(CPPFLAGS) $(SPQR_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
 -include $(BUILD_DIR)/benchmarks/spqr_bench.d
+
+.PHONY: qr-ordering-bench
+qr-ordering-bench: $(BUILD_DIR)/qr_ordering_bench
+
+$(BUILD_DIR)/qr_ordering_bench: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/qr_ordering_bench.o
+	$(CXX) $^ $(LDFLAGS) $(SPQR_LDFLAGS) $(SPQR_LIBS) $(LDLIBS) -o $@
+
+$(BUILD_DIR)/benchmarks/qr_ordering_bench.o: benchmarks/qr_ordering_bench.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(SPQR_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(BUILD_DIR)/benchmarks/qr_ordering_bench.d
