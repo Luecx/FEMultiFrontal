@@ -20,3 +20,8 @@
 *.swo
 .DS_Store
 Thumbs.db
+
+# Local SuiteSparse downloads and benchmark output
+/benchmark/suitesparse/
+/benchmark/results/
+/benchmarks/__pycache__/
