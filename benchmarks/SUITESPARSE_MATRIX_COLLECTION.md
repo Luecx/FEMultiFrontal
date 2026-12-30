@@ -96,6 +96,14 @@ comparison. Both use a manufactured consistent RHS, a basic solution
 The test checks residual, not independent numerical rank or orthogonality.
 Actual Q/R storage and allocation statistics use solver-specific definitions.
 
+## Numerical QR verification
+
+On the rank-revealing QR experiment, add `--verify-qr` to record
+decomposition and orthogonality probe errors, actual numerical front sizes,
+delayed columns and the full computed factorization rank separately from
+solve rank. See [QR_NUMERICAL_ROBUSTNESS.md](QR_NUMERICAL_ROBUSTNESS.md).
+The symbolic bounds do not include delayed numeric columns.
+
 ## Limits and outputs
 
 Each FEMF ordering is first screened with `--analyze-only` for estimated

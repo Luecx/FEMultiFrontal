@@ -12,8 +12,11 @@ struct QROptions {
     int block_size=32;
     int threads=1;
     bool relaxed_amalgamation=true;
-    // A tolerance is used only as a diagnostic after factorization.
-    double rank_tolerance=0.0;
+    // Relative numerical rank tolerance. -1 selects a dimension-scaled
+    // machine-precision threshold; 0 accepts computed nonzero directions.
+    // The rank-revealing path retains the residual block in the exact R.
+    double rank_tolerance=-1.0;
+    bool rank_revealing=true; // false: legacy fixed-order QR, for comparison
     bool adaptive_panels=true; // block_size is the upper bound
     bool profile=false; // opt-in QR phase timings, no LLT/LDLT effect
     // Relaxed unary amalgamation allows this many extra separator columns:

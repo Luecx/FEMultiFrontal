@@ -44,7 +44,7 @@ void front_diagnostics(const QRSymbolic& plan) {
 }
 }
 int run_qr_driver(int argc,char** argv){
-    QROptions opt;int repeat=1;bool analyze_only=false,minimum=false,diagnostics=false;
+    QROptions opt;int repeat=1;bool analyze_only=false,minimum=false,diagnostics=false,verify=false;
     for(int i=2;i<argc;++i){
         std::string arg=argv[i];
         if(arg=="--matrix-type"||arg=="--factorization"){
@@ -66,6 +66,8 @@ int run_qr_driver(int argc,char** argv){
         else if(arg=="--front-diagnostics")diagnostics=true;
         else if(arg=="--rank-tolerance"&&i+1<argc)opt.rank_tolerance=std::stod(argv[++i]);
         else if(arg=="--analyze-only")analyze_only=true;
+        else if(arg=="--qr-static-pivots")opt.rank_revealing=false;
+        else if(arg=="--verify-qr")verify=true;
         else if(arg=="--minimum-norm")minimum=true;
         else if(arg=="--fixed-panel-size")opt.adaptive_panels=false;
         else if(arg=="--profile-qr")opt.profile=true;
@@ -83,7 +85,7 @@ int run_qr_driver(int argc,char** argv){
     std::cout<<std::setprecision(9)<<"solver=multifrontal_qr ordering="<<(opt.ordering==QROrdering::COLAMD?"colamd":opt.ordering==QROrdering::NDCCOLAMD?"nd-ccolamd":opt.ordering==QROrdering::RefinedNDCCOLAMD?"nd-ccolamd-refined":opt.ordering==QROrdering::Natural?"natural":"nd")<<" matrix_m="<<a.rows()<<" matrix_n="<<a.n<<" nnz="<<a.row.size()
         <<" fronts="<<plan.fronts.size()<<" max_front_rows_bound="<<plan.max_rows<<" max_front_cols="<<plan.max_columns
         <<" r_nnz_bound="<<plan.r_ptr.back()<<" factor_flops_structural="<<plan.factor_flops
-        <<" load_s="<<sec(start,loaded)<<" symbolic_s="<<sec(loaded,analyzed)<<'\n';
+        <<" rank_revealing="<<opt.rank_revealing<<" load_s="<<sec(start,loaded)<<" symbolic_s="<<sec(loaded,analyzed)<<'\n';
     if(diagnostics) {
         std::cout<<"front_options supernode_size="<<opt.supernode_size
             <<" relaxed="<<opt.relaxed_amalgamation<<" relaxed_min_extra="<<opt.relaxed_min_extra
@@ -101,10 +103,29 @@ int run_qr_driver(int argc,char** argv){
         auto residual=a.multiply(x);for(int r=0;r<a.rows();++r)residual[r]-=rhs[r];
         double relative=norm(residual)/std::max(norm(rhs),1e-300);
         std::cout<<"trial="<<trial+1<<" rank="<<factor.rank()<<" estimated_rank="<<factor.estimated_rank()
-            <<" r_entries="<<factor.r_entries()<<" reflector_entries="<<factor.reflector_entries()
+            <<" factorization_rank="<<factor.factorization_rank()<<" delayed_pivots="<<factor.delayed_pivots()<<" numeric_max_front_rows="<<factor.numeric_max_rows()<<" numeric_max_front_cols="<<factor.numeric_max_columns()<<" absolute_rank_tolerance="<<factor.absolute_rank_tolerance()<<" minimum_pivot="<<factor.minimum_pivot()<<" r_entries="<<factor.r_entries()<<" reflector_entries="<<factor.reflector_entries()
             <<" peak_front_contribution_mib="<<factor.peak_workspace_bytes()/1048576.
             <<" inherited_fronts="<<factor.inherited_fronts()<<" threads_used="<<factor.threads_used()<<" factor_s="<<sec(t,factored)<<" minimum_norm_setup_s="<<sec(factored,prepared)
             <<" solve_s="<<sec(prepared,solved)<<" relative_residual="<<relative<<'\n';
+        if(verify){
+            // Two independent deterministic probe vectors, outside timings;
+            // verify A*P*z=Q*R*z, and Q^T*Q*w=w without forming dense Q.
+            auto r=factor.R();double fact_error=0.,orth_error=0.;
+            for(double freq:{.137,.317}){
+                std::vector<double> z(a.n),original(a.n),w(a.rows());
+                for(int j=0;j<a.n;++j){z[j]=std::sin(freq*(j+1));original[factor.column_order()[j]]=z[j];}
+                for(int i=0;i<a.rows();++i)w[i]=std::cos(freq*(i+1));
+                auto lhs=a.multiply(original),rhs2=factor.apply_Q(r.multiply(z));
+                for(int i=0;i<a.rows();++i)rhs2[i]-=lhs[i];
+                fact_error=std::max(fact_error,norm(rhs2)/std::max(norm(lhs),1e-300));
+                auto q=factor.apply_QT(factor.apply_Q(w));
+                for(int i=0;i<a.rows();++i)q[i]-=w[i];
+                orth_error=std::max(orth_error,norm(q)/std::max(norm(w),1e-300));
+            }
+            std::cout<<"verification="<<trial+1<<" factorization_error="<<fact_error<<" orthogonality_error="<<orth_error<<'\n';
+            if(!std::isfinite(fact_error)||!std::isfinite(orth_error)||fact_error>1e-8||orth_error>1e-8)
+                throw std::runtime_error("QR factor verification failed");
+        }
         if(opt.profile){
             const auto& p=factor.profile_seconds();
             std::cout<<"profile_front_sum_s assembly="<<p[QRFactor::Assembly]

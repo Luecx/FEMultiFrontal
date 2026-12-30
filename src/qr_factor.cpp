@@ -159,9 +159,12 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
     a.validate();
     if(a.rows()!=plan.m||a.n!=plan.n||a.ptr!=plan.input_ptr||a.row!=plan.input_row)
         throw std::runtime_error("QR factorization requires the analyzed CSC pattern");
-    if(options.block_size<1||options.block_size>256||options.threads<1||!std::isfinite(options.rank_tolerance)||options.rank_tolerance<0)
+    if(options.block_size<1||options.block_size>256||options.threads<1||!std::isfinite(options.rank_tolerance)||options.rank_tolerance< -1.0 || (options.rank_tolerance<0. && options.rank_tolerance!=-1.0))
         throw std::runtime_error("Invalid QR numerical options");
     symbolic_=&plan;options_=options;
+    numeric_rows_.clear();numeric_order_.clear();numeric_inverse_.clear();
+    delayed_pivots_=0;absolute_rank_tolerance_=0.;numeric_max_rows_=plan.max_rows;numeric_max_columns_=plan.max_columns;
+    if(options.rank_revealing){factorize_rank_revealing(a,plan,options);return;}
     const int nf=static_cast<int>(plan.fronts.size());
     // Reuse capacity without copying uninitialized rows of skipped pivots.
     r_values_.clear();r_values_.resize(plan.r_ptr.back());
@@ -341,14 +344,240 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
         double d=std::abs(r_row(j)[0]);minimum_pivot_=std::min(minimum_pivot_,d);max_pivot=std::max(max_pivot,d);
     }
     if(pivot_columns_.empty())minimum_pivot_=0;
-    estimated_rank_=0;for(int j:pivot_columns_)if(std::abs(r_row(j)[0])>options.rank_tolerance*max_pivot)++estimated_rank_;
+    estimated_rank_=0;for(int j:pivot_columns_)if(std::abs(r_row(j)[0])>std::max(0.,options.rank_tolerance)*max_pivot)++estimated_rank_;
     for(int r=0;r<plan.m;++r)if(!used[r])output_slots_.push_back(r);
     ready_=true;
 }
+// The numerical front owns fully summed columns (original pivots and
+// delayed child pivots) and the symbolic separator. Delayed columns and
+// their actual residual entries travel to the parent, never disappear.
+void QRFactor::factorize_rank_revealing(const GeneralMatrix& a,const QRSymbolic& plan,const QROptions& options) {
+    struct Update {
+        std::vector<int> columns,slots;
+        int delayed=0;
+        memory::Values values;
+        std::size_t bytes() const {return values.size()*sizeof(double)+(columns.size()+slots.size())*sizeof(int);}
+    };
+    struct FrontRows {std::vector<NumericRow> pivots,residual;std::size_t delayed=0,m=0,n=0;};
+    const int nf=static_cast<int>(plan.fronts.size());
+    records_.resize(nf);r_values_.clear();pivot_slot_.clear();pivot_columns_.clear();output_slots_.clear();
+    std::vector<Update> updates(nf);
+    std::vector<FrontRows> rows(nf);
+    std::vector<double> column_norms(a.n,0.);
+    auto colnorm=[](const double* x,int n){
+        double scale=0.;for(int i=0;i<n;++i)scale=std::max(scale,std::abs(x[i]));
+        if(scale==0.)return 0.;
+        double ssq=0.;for(int i=0;i<n;++i){double z=x[i]/scale;ssq+=z*z;}
+        return scale*std::sqrt(ssq);
+    };
+    for(int j=0;j<a.n;++j){
+        int k=plan.order[j];auto nn=a.ptr[k+1]-a.ptr[k];
+        if(nn)column_norms[j]=colnorm(a.value.data()+a.ptr[k],static_cast<int>(nn));
+    }
+    const double scale=column_norms.empty()?0.:*std::max_element(column_norms.begin(),column_norms.end());
+    if(!std::isfinite(scale))throw std::runtime_error("QR column norm overflow");
+    const double relative=options.rank_tolerance<0.?
+        20.*(static_cast<double>(a.rows())+a.n)*std::numeric_limits<double>::epsilon():options.rank_tolerance;
+    absolute_rank_tolerance_=relative*scale;
+    if(!std::isfinite(absolute_rank_tolerance_))throw std::runtime_error("QR rank threshold overflow");
+    // A weak but non-null local direction is delayed, not discarded. The
+    // root accepts it if it exceeds the numerical rank threshold.
+    constexpr double local_quality=0.01;
+    WorkspaceCounter memory;
+    using Clock=std::chrono::steady_clock;
+    std::vector<std::array<double,PhaseCount>> profile(options.profile?nf:0);
+    profile_seconds_.fill(0.);
+    std::atomic<bool> failed{false};std::exception_ptr failure;
+    auto process=[&](const int* ids,int count){
+        for(int ii=0;ii<count;++ii){
+            if(failed.load(std::memory_order_relaxed))return;
+            int id=ids?ids[ii]:ii;const auto& fp=plan.fronts[id];
+            auto& record=records_[id];auto& rowdata=rows[id];
+            record.reflectors.clear();record.tails.clear();record.slots=fp.original_rows;
+            Clock::time_point stamp;
+            if(options.profile)stamp=Clock::now();
+            auto phase=[&](Phase p){if(options.profile){auto now=Clock::now();profile[id][p]+=std::chrono::duration<double>(now-stamp).count();stamp=now;}};
+            std::vector<int> columns(fp.columns.begin(),fp.columns.begin()+fp.pivots);
+            for(const auto& child:fp.children){
+                const auto& c=updates[child.id];
+                columns.insert(columns.end(),c.columns.begin(),c.columns.begin()+c.delayed);
+            }
+            std::sort(columns.begin(),columns.end());columns.erase(std::unique(columns.begin(),columns.end()),columns.end());
+            int candidates=static_cast<int>(columns.size());
+            columns.insert(columns.end(),fp.columns.begin()+fp.pivots,fp.columns.end());
+            int n=static_cast<int>(columns.size());
+            for(const auto& child:fp.children){
+                const auto& c=updates[child.id];record.slots.insert(record.slots.end(),c.slots.begin(),c.slots.end());
+            }
+            const int m=static_cast<int>(record.slots.size());
+            rowdata.m=m;rowdata.n=n;
+            const int ld=std::max(1,m);
+            std::vector<std::pair<int,int>> map;map.reserve(n);
+            for(int j=0;j<n;++j)map.emplace_back(columns[j],j);
+            std::sort(map.begin(),map.end());
+            auto index=[&](int column){auto it=std::lower_bound(map.begin(),map.end(),std::pair<int,int>{column,-1});
+                if(it==map.end()||it->first!=column)throw std::logic_error("Delayed QR column missing from parent");
+                return it->second;};
+            memory::Values storage(static_cast<std::size_t>(ld)*n,0.);
+            const auto bytes=storage.size()*sizeof(double);memory.add(bytes);
+            auto* f=storage.data();
+            for(const auto& e:fp.entries)f[static_cast<std::size_t>(index(fp.columns[e.column]))*ld+e.row]=a.value[e.source];
+            int offset=static_cast<int>(fp.original_rows.size());
+            for(const auto& child:fp.children){
+                auto& c=updates[child.id];int h=static_cast<int>(c.slots.size());
+                for(int j=0;j<static_cast<int>(c.columns.size());++j)
+                    if(h)std::copy_n(c.values.data()+static_cast<std::size_t>(j)*h,h,f+static_cast<std::size_t>(index(c.columns[j]))*ld+offset);
+                offset+=h;memory.remove(c.bytes());c=Update{};
+            }
+            phase(Assembly);
+            std::vector<ActiveHouseholder> all;
+            std::vector<double> norms(candidates),reference(candidates);
+            for(int j=0;j<candidates;++j)norms[j]=reference[j]=colnorm(f+static_cast<std::size_t>(j)*ld,m);
+            const bool root=plan.parent[id]<0;
+            int pivot=0;
+            // QR with column pivoting among fully summed columns, using
+            // LAPACK-style stable partial-norm downdates. Never pivot on
+            // a separator until it is fully summed.
+            for(;pivot<candidates&&pivot<m;++pivot){
+                int best=-1;double largest=0.;
+                for(int j=pivot;j<candidates;++j){
+                    const double required=root?absolute_rank_tolerance_:std::max(absolute_rank_tolerance_,local_quality*column_norms[columns[j]]);
+                    if(norms[j]>required&&norms[j]>largest){largest=norms[j];best=j;}
+                }
+                if(best<0)break;
+                // Confirm the selected residual norm before accepting the
+                // pivot; partial norms can be stale at a roundoff boundary.
+                norms[best]=reference[best]=colnorm(f+static_cast<std::size_t>(best)*ld+pivot,m-pivot);
+                const double required=root?absolute_rank_tolerance_:std::max(absolute_rank_tolerance_,local_quality*column_norms[columns[best]]);
+                if(norms[best]<=required){--pivot;continue;}
+                if(best!=pivot){
+                    std::swap_ranges(f+static_cast<std::size_t>(pivot)*ld,f+static_cast<std::size_t>(pivot+1)*ld,f+static_cast<std::size_t>(best)*ld);
+                    std::swap(columns[pivot],columns[best]);std::swap(norms[pivot],norms[best]);std::swap(reference[pivot],reference[best]);
+                }
+                auto* v=f+static_cast<std::size_t>(pivot)*ld+pivot;
+                auto hh=kernel::larfg(m-pivot,v);
+                if(!hh.nonzero)throw std::logic_error("QR norm downdate selected zero pivot");
+                if(hh.tau!=0.){
+                    all.push_back({pivot,pivot,m,hh.tau});
+                    if(n>pivot+1)qr_ranges(n-pivot-1,static_cast<double>(m-pivot)*(n-pivot-1),options.threads,16,[&](int lo,int hi){
+                        kernel::larf_columns(m-pivot,v,hh.tau,f+static_cast<std::size_t>(pivot+1+lo)*ld+pivot,ld,hi-lo);
+                    });
+                }
+                for(int j=pivot+1;j<candidates;++j){
+                    if(norms[j]==0.)continue;
+                    const double x=std::abs(f[static_cast<std::size_t>(j)*ld+pivot])/norms[j];
+                    const double t=std::max(0.,(1.+x)*(1.-x));
+                    const double ratio=reference[j]>0.?norms[j]/reference[j]:0.;
+                    if(t*ratio*ratio<=std::sqrt(std::numeric_limits<double>::epsilon()))
+                        norms[j]=reference[j]=colnorm(f+static_cast<std::size_t>(j)*ld+pivot+1,m-pivot-1);
+                    else norms[j]*=std::sqrt(t);
+                }
+            }
+            phase(PivotPanel);
+            auto export_row=[&](int col,int row,std::vector<NumericRow>& out){
+                NumericRow r;r.pivot=columns[col];r.slot=record.slots[row];
+                r.columns.reserve(n-col);r.values.reserve(n-col);
+                for(int j=col;j<n;++j){double value=f[static_cast<std::size_t>(j)*ld+row];
+                    if(j==col||value!=0.){r.columns.push_back(columns[j]);r.values.push_back(value);}}
+                if(r.columns.size()*2<static_cast<std::size_t>(n-col)){r.columns.shrink_to_fit();r.values.shrink_to_fit();}
+                out.push_back(std::move(r));
+            };
+            for(int r=0;r<pivot;++r)export_row(r,r,rowdata.pivots);
+            // An identically zero fully summed trailing column is already
+            // represented in the exported rows. No residual remains to
+            // send upward. Do not propagate such free columns through a
+            // long supernode chain (no tolerance is used here).
+            int keep=pivot;
+            for(int j=pivot;j<candidates;++j){
+                const auto* src=f+static_cast<std::size_t>(j)*ld;
+                if(colnorm(src+pivot,m-pivot)==0.)continue;
+                if(keep!=j){std::copy_n(src,ld,f+static_cast<std::size_t>(keep)*ld);columns[keep]=columns[j];}
+                ++keep;
+            }
+            const int new_candidates=keep;
+            for(int j=candidates;j<n;++j){
+                if(keep!=j){std::copy_n(f+static_cast<std::size_t>(j)*ld,ld,f+static_cast<std::size_t>(keep)*ld);columns[keep]=columns[j];}
+                ++keep;
+            }
+            candidates=new_candidates;n=keep;columns.resize(n);
+            phase(Export);
+            // Compress the trailing update using the existing blocked QR
+            // kernel. At a root retain *all* computed nonzero residual
+            // directions in R, even those not used by the numerical solve.
+            auto& c=updates[id];
+            int active=pivot;
+            std::vector<int> accepted;
+            const int remaining=n-pivot;
+            const bool compress=remaining>0&&(root||m-pivot>remaining);
+            if(compress){
+                std::vector<int> end(n,m);PanelScratch scratch;
+                factor_range(f,m,ld,n,end,pivot,n,options.block_size,active,all,accepted,options.threads,scratch,options.adaptive_panels);
+            }
+            if(root){
+                for(int r=pivot;r<active;++r)export_row(accepted[r-pivot],r,rowdata.residual);
+            }else if(remaining>0){
+                c.columns.assign(columns.begin()+pivot,columns.end());c.delayed=candidates-pivot;
+                rowdata.delayed=static_cast<std::size_t>(c.delayed);
+                const int h=compress?active-pivot:m-pivot;
+                c.slots.assign(record.slots.begin()+pivot,record.slots.begin()+pivot+h);
+                c.values.resize(static_cast<std::size_t>(h)*remaining);
+                int live=0;
+                for(int j=pivot;j<n&&h>0;++j){
+                    auto* dest=c.values.data()+static_cast<std::size_t>(j-pivot)*h;
+                    if(compress){while(live<h&&accepted[live]<=j)++live;}
+                    else live=h;
+                    if(live)std::copy_n(f+static_cast<std::size_t>(j)*ld+pivot,live,dest);
+                    if(h>live)std::fill(dest+live,dest+h,0.);
+                }
+                memory.add(c.bytes());
+            }
+            phase(Compression);
+            std::size_t tails=0;
+            for(auto h:all)tails+=h.end-h.first-1;
+            record.tails.resize(tails);record.reflectors.reserve(all.size());std::size_t tail_offset=0;
+            for(auto h:all){
+                int len=h.end-h.first-1;
+                record.reflectors.push_back({h.first,h.end,tail_offset,h.tau});
+                if(len)std::copy_n(f+static_cast<std::size_t>(h.column)*ld+h.first+1,len,record.tails.data()+tail_offset);
+                tail_offset+=len;
+            }
+            for(double value:storage)if(!std::isfinite(value))throw std::runtime_error("Nonfinite rank-revealing QR update");
+            memory.remove(bytes);
+            phase(Export);
+        }
+    };
+    engine::traverse<2,2000000>(plan,options.threads,true,process,failed,failure,&threads_used_);
+    for(const auto& p:profile)for(int j=0;j<PhaseCount;++j)profile_seconds_[j]+=p[j];
+    peak_workspace_bytes_=memory.peak.load();inherited_fronts_=0;
+    std::vector<char> used_rows(plan.m,0),used_columns(plan.n,0);
+    std::vector<int> symbolic_order;
+    minimum_pivot_=std::numeric_limits<double>::infinity();
+    auto append=[&](NumericRow& r,bool accepted){
+        if(used_rows[r.slot]||used_columns[r.pivot])throw std::logic_error("Duplicate numerical QR pivot");
+        used_rows[r.slot]=1;used_columns[r.pivot]=1;
+        output_slots_.push_back(r.slot);symbolic_order.push_back(r.pivot);
+        if(accepted){pivot_columns_.push_back(r.pivot);minimum_pivot_=std::min(minimum_pivot_,std::abs(r.values[0]));}
+        numeric_rows_.push_back(std::move(r));
+    };
+    numeric_max_rows_=numeric_max_columns_=0;
+    for(int id:plan.postorder){numeric_max_rows_=std::max(numeric_max_rows_,rows[id].m);numeric_max_columns_=std::max(numeric_max_columns_,rows[id].n);delayed_pivots_+=rows[id].delayed;for(auto& r:rows[id].pivots)append(r,true);}
+    for(int id:plan.postorder)for(auto& r:rows[id].residual)append(r,false);
+    for(int j=0;j<plan.n;++j)if(!used_columns[j])symbolic_order.push_back(j);
+    for(int i=0;i<plan.m;++i)if(!used_rows[i])output_slots_.push_back(i);
+    numeric_order_.resize(plan.n);numeric_inverse_.resize(plan.n);
+    for(int j=0;j<plan.n;++j){numeric_order_[j]=plan.order[symbolic_order[j]];numeric_inverse_[symbolic_order[j]]=j;}
+    if(pivot_columns_.empty())minimum_pivot_=0.;
+    estimated_rank_=rank();ready_=true;
+}
+
 void QRFactor::require_ready()const{if(!ready_)throw std::runtime_error("QR factor not ready");}
 const double* QRFactor::r_row(int col)const{return r_values_.data()+symbolic_->r_ptr[col];}
 std::size_t QRFactor::reflector_entries()const{std::size_t count=0;for(const auto& r:records_)count+=r.tails.size()+r.reflectors.size();return count;}
-std::size_t QRFactor::r_entries()const{if(!ready_)return 0;std::size_t count=0;for(int j:pivot_columns_)count+=symbolic_->r_ptr[j+1]-symbolic_->r_ptr[j];return count;}
+const std::vector<int>& QRFactor::column_order() const {
+    require_ready();return options_.rank_revealing?numeric_order_:symbolic_->order;
+}
+std::size_t QRFactor::r_entries()const{if(!ready_)return 0;
+    if(options_.rank_revealing){std::size_t count=0;for(const auto& r:numeric_rows_)count+=r.values.size();return count;}std::size_t count=0;for(int j:pivot_columns_)count+=symbolic_->r_ptr[j+1]-symbolic_->r_ptr[j];return count;}
 
 void QRFactor::apply_front(const Record& record,double* w,int nrhs,bool transpose) const {
     int m=static_cast<int>(record.slots.size());if(record.reflectors.empty())return;
@@ -409,6 +638,16 @@ std::vector<double> QRFactor::apply_Q(const std::vector<double>& x,int nrhs)cons
 GeneralMatrix QRFactor::R()const{
     require_ready();GeneralMatrix out;out.m=symbolic_->m;out.n=symbolic_->n;
     out.ptr.assign(static_cast<std::size_t>(out.n)+1,0);
+    if(options_.rank_revealing){
+        for(const auto& r:numeric_rows_)for(std::size_t k=0;k<r.columns.size();++k)
+            if(r.values[k]!=0.)++out.ptr[numeric_inverse_[r.columns[k]]+1];
+        for(int j=0;j<out.n;++j)out.ptr[j+1]+=out.ptr[j];
+        out.row.resize(out.ptr.back());out.value.resize(out.ptr.back());auto next=out.ptr;
+        for(int i=0;i<static_cast<int>(numeric_rows_.size());++i){const auto& r=numeric_rows_[i];
+            for(std::size_t k=0;k<r.columns.size();++k)if(r.values[k]!=0.){
+                int j=numeric_inverse_[r.columns[k]];auto p=next[j]++;out.row[p]=i;out.value[p]=r.values[k];}}
+        return out;
+    }
     for(int j:pivot_columns_){const auto& f=symbolic_->fronts[symbolic_->owner[j]];int local=j-f.first;
         for(int k=local;k<static_cast<int>(f.columns.size());++k)if(r_row(j)[k-local]!=0)++out.ptr[f.columns[k]+1];}
     std::partial_sum(out.ptr.begin(),out.ptr.end(),out.ptr.begin());out.row.resize(out.ptr.back());out.value.resize(out.ptr.back());auto next=out.ptr;
@@ -418,6 +657,13 @@ GeneralMatrix QRFactor::R()const{
 }
 std::vector<double> QRFactor::solve(const std::vector<double>& b)const{
     auto c=apply_QT(b);std::vector<double> y(symbolic_->n,0.),x(symbolic_->n);
+    if(options_.rank_revealing){
+        for(int i=rank();i-->0;){const auto& r=numeric_rows_[i];double v=c[i];
+            for(std::size_t k=1;k<r.columns.size();++k)v-=r.values[k]*y[r.columns[k]];
+            y[r.pivot]=v/r.values[0];if(!std::isfinite(y[r.pivot]))throw std::runtime_error("Nonfinite QR solution");}
+        for(int j=0;j<symbolic_->n;++j)x[symbolic_->order[j]]=y[j];
+        return x;
+    }
     for(int r=rank();r-->0;){int j=pivot_columns_[r];const auto& f=symbolic_->fronts[symbolic_->owner[j]];int local=j-f.first;
         double v=c[r];const auto* values=r_row(j);for(int k=local+1;k<static_cast<int>(f.columns.size());++k)v-=values[k-local]*y[f.columns[k]];
         y[j]=v/values[0];if(!std::isfinite(y[j]))throw std::runtime_error("Nonfinite QR solution");}
@@ -429,7 +675,12 @@ void QRFactor::prepare_minimum_norm(){
     // B = R_active^T, of shape n by rank and full column rank in the
     // computed factor. Its triangular transpose solves the constraint.
     GeneralMatrix b;b.m=symbolic_->n;b.n=rank();b.ptr.push_back(0);
-    for(int j:pivot_columns_){const auto& f=symbolic_->fronts[symbolic_->owner[j]];int local=j-f.first;
+    if(options_.rank_revealing){
+        for(int i=0;i<rank();++i){const auto& r=numeric_rows_[i];std::vector<std::pair<int,double>> entries;
+            for(std::size_t k=0;k<r.columns.size();++k)if(r.values[k]!=0.)entries.emplace_back(r.columns[k],r.values[k]);
+            std::sort(entries.begin(),entries.end());for(auto [j,v]:entries){b.row.push_back(j);b.value.push_back(v);}
+            b.ptr.push_back(b.row.size());}
+    }else for(int j:pivot_columns_){const auto& f=symbolic_->fronts[symbolic_->owner[j]];int local=j-f.first;
         for(int k=local;k<static_cast<int>(f.columns.size());++k){double v=r_row(j)[k-local];if(v!=0){b.row.push_back(f.columns[k]);b.value.push_back(v);}}
         b.ptr.push_back(b.row.size());
     }
@@ -442,6 +693,13 @@ void QRFactor::prepare_minimum_norm(){
 std::vector<double> QRFactor::solve_transposed_full_column_rank(const std::vector<double>& c)const{
     require_ready();if(rank()!=symbolic_->n||c.size()!=static_cast<std::size_t>(rank()))throw std::runtime_error("Full-column-rank transpose solve required");
     std::vector<double> y(symbolic_->m,0.);
+    if(options_.rank_revealing){
+        for(int j=0;j<rank();++j)y[j]=c[numeric_order_[j]];
+        for(int j=0;j<rank();++j){const auto& r=numeric_rows_[j];y[j]/=r.values[0];
+            if(!std::isfinite(y[j]))throw std::runtime_error("Nonfinite transpose QR solution");
+            for(std::size_t k=1;k<r.columns.size();++k)y[numeric_inverse_[r.columns[k]]]-=r.values[k]*y[j];}
+        return apply_Q(y);
+    }
     for(int j=0;j<rank();++j)y[j]=c[symbolic_->order[j]];
     for(int j=0;j<rank();++j){const auto& f=symbolic_->fronts[symbolic_->owner[j]];int local=j-f.first;
         const auto* values=r_row(j);y[j]/=values[0];if(!std::isfinite(y[j]))throw std::runtime_error("Nonfinite transpose QR solution");

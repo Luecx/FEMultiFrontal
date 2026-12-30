@@ -24,7 +24,7 @@ ORDERINGS = ("nd", "colamd", "nd-ccolamd", "nd-ccolamd-refined")
 BASE_URL = "https://sparse.tamu.edu/MM"
 FIELDS = ("solver matrix category ordering threads status rows cols catalog_nnz catalog_numerical_rank rank_matches_catalog matrix_sha256 "
           "factor_s symbolic_s ordering_s permutation_s preparation_s analyze_factor_s solve_s total_s "
-          "rank estimated_rank residual structural_flops r_nnz_bound r_entries reflector_entries "
+          "rank estimated_rank factorization_rank delayed_pivots numeric_max_front_rows numeric_max_front_cols absolute_rank_tolerance minimum_pivot factorization_error orthogonality_error residual structural_flops r_nnz_bound r_entries reflector_entries "
           "tree_work_span_ratio peak_front_contribution_mib spqr_r_storage_stat "
           "cholmod_peak_mib wall_s message log").split()
 
@@ -168,6 +168,13 @@ def summarize(output, solver, external=False):
     result["residual"] = max(residuals) if residuals and all(x is not None for x in residuals) else None
     result["rank"] = median(trials, "rank") if solver == "qr" else median(trials, "rank_estimate")
     result["estimated_rank"] = median(trials, "estimated_rank")
+    for k in ("factorization_rank", "delayed_pivots", "numeric_max_front_rows", "numeric_max_front_cols",
+              "absolute_rank_tolerance", "minimum_pivot"):
+        result[k] = median(trials, k)
+    checks = [tokens(line) for line in output.splitlines() if line.startswith("verification=")]
+    for k in ("factorization_error", "orthogonality_error"):
+        values = [number(check, k) for check in checks]
+        result[k] = max(values) if values and all(v is not None for v in values) else None
     for k in ("r_entries", "reflector_entries", "peak_front_contribution_mib",
               "spqr_r_storage_stat", "cholmod_peak_mib"):
         result[k] = median(trials, k)
@@ -215,6 +222,12 @@ def femf_cmd(args, path, ordering, threads):
     if args.solver == "qr":
         cmd += ["--factorization", "qr", "--supernode-size", str(args.supernode),
                 "--hybrid-leaf-size", str(args.leaf), "--front-diagnostics"]
+        if args.verify_qr:
+            cmd += ["--verify-qr"]
+        if args.static_pivots:
+            cmd += ["--qr-static-pivots"]
+        if args.rank_tolerance is not None:
+            cmd += ["--rank-tolerance", str(args.rank_tolerance)]
     else:
         cmd += ["--matrix-type", "spd" if args.solver == "llt" else "symmetric"]
     return cmd
@@ -322,6 +335,9 @@ def main():
     p.add_argument("--binary", type=Path, default=ROOT / "build/native-omp/mfsolve")
     p.add_argument("--spqr", type=Path, help="Optional external spqr_bench executable")
     p.add_argument("--spqr-tol", choices=("default", "none"), default="default")
+    p.add_argument("--verify-qr", action="store_true", help="Probe AP=QR and Q orthogonality outside timings")
+    p.add_argument("--static-pivots", action="store_true", help="Legacy fixed-order numeric path, for comparison")
+    p.add_argument("--rank-tolerance", type=float, help="Override relative numerical QR rank threshold")
     p.add_argument("--output", type=Path, default=ROOT / "benchmark/results" / time.strftime("suitesparse-%Y%m%d-%H%M%S"))
     p.add_argument("--offline", action="store_true")
     p.add_argument("--download-only", action="store_true")
@@ -331,8 +347,10 @@ def main():
         p.error("positive threads, repeat, leaf and supernode required")
     if not all(math.isfinite(x) for x in (a.max_gflops, a.timeout, a.memory_gib)) or min(a.max_gflops, a.timeout) <= 0 or a.memory_gib < 0:
         p.error("invalid resource limit")
-    if a.solver != "qr" and (a.spqr or set(a.orderings or []) - {"nd", "natural"}):
-        p.error("SPQR and hybrid orderings are QR only")
+    if a.solver != "qr" and (a.spqr or a.verify_qr or a.static_pivots or a.rank_tolerance is not None or set(a.orderings or []) - {"nd", "natural"}):
+        p.error("QR-specific options are QR only")
+    if a.rank_tolerance is not None and (not math.isfinite(a.rank_tolerance) or a.rank_tolerance < 0):
+        p.error("rank tolerance must be nonnegative and finite")
     for key in ("binary", "spqr", "cache", "output"):
         if getattr(a, key) is not None:
             setattr(a, key, getattr(a, key).resolve())

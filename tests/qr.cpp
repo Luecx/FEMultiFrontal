@@ -54,7 +54,7 @@ void check(const GeneralMatrix& a,QROptions opt,int expected=-1,bool minimum=tru
     // unaccepted columns, disconnected subtrees, and compressed child rows.
     for(int j=0;j<a.n;++j){
         std::vector<double> av(a.rows(),0),rv(a.rows(),0);
-        int original=p.order[j];
+        int original=qr.column_order()[j];
         for(auto k=a.ptr[original];k<a.ptr[original+1];++k)av[a.row[k]]=a.value[k];
         for(auto k=r.ptr[j];k<r.ptr[j+1];++k){require(r.row[k]<=j,"R not upper trapezoidal");rv[r.row[k]]=r.value[k];}
         close(qr.apply_QT(av),rv);
@@ -241,7 +241,7 @@ int main(){
             for(int j:{0,63,64,127,239,240,479}){
                 std::vector<double> v(m),expected(m);
                 for(auto k=r.ptr[j];k<r.ptr[j+1];++k)v[r.row[k]]=r.value[k];
-                for(auto k=a.ptr[j];k<a.ptr[j+1];++k)expected[a.row[k]]=a.value[k];
+                int orig=parallel.column_order()[j];for(auto k=a.ptr[orig];k<a.ptr[orig+1];++k)expected[a.row[k]]=a.value[k];
                 close(parallel.apply_Q(v),expected);
             }
             ++cases;
@@ -255,7 +255,7 @@ int main(){
             for(double& x:dense)x=value(gen);
             for(int j=0;j<n;++j)dense[static_cast<std::size_t>(j)*m+j]+=10.;
             auto a=matrix(m,n,dense);
-            QROptions opt;opt.ordering=QROrdering::Natural;opt.supernode_size=16;
+            QROptions opt;opt.ordering=QROrdering::Natural;opt.supernode_size=16;opt.rank_revealing=false;
             auto p=QRSymbolic::analyze(a,opt);QRFactor adaptive,fixed;
             adaptive.factorize(a,p,opt);
             require(adaptive.inherited_fronts()>0,"compatible buffer was not inherited");
@@ -280,9 +280,38 @@ int main(){
             }
             ++cases;
         }
+        // A numerically small but genuinely nonzero independent column
+        // remains in the full decomposition. Only the solve rank is reduced.
+        for(auto order:{QROrdering::Natural,QROrdering::COLAMD,QROrdering::NestedDissection}){
+            QROptions opt;opt.ordering=order;opt.rank_tolerance=1e-12;opt.supernode_size=1;
+            auto a=matrix(3,3,{1e-20,0.,0.,0.,1.,0.,0.,0.,1e-16});
+            auto p=QRSymbolic::analyze(a,opt);QRFactor f;f.factorize(a,p,opt);
+            require(f.rank()==1&&f.factorization_rank()==3,"numerical rank must not discard R");
+            auto r=f.R();
+            for(int j=0;j<a.n;++j){
+                std::vector<double> rv(a.rows()),av(a.rows());
+                for(auto k=r.ptr[j];k<r.ptr[j+1];++k)rv[r.row[k]]=r.value[k];
+                int orig=f.column_order()[j];
+                for(auto k=a.ptr[orig];k<a.ptr[orig+1];++k)av[a.row[k]]=a.value[k];
+                close(f.apply_Q(rv),av,1e-13);
+            }
+            close(a.multiply(f.solve(a.multiply({1.,2.,3.}))),a.multiply({1.,2.,3.}));
+            opt.rank_tolerance=0.;f.factorize(a,p,opt);
+            require(f.rank()==3&&f.factorization_rank()==3,"explicit zero rank tolerance lost direction");
+            close(f.solve(a.multiply({1.,2.,3.})),{1.,2.,3.});
+            // Two nearly dependent leading columns, followed by strong
+            // alternatives. The weak direction must not consume a row.
+            auto wide=matrix(3,5,{1.,1.,0.,1.,1.+1e-15,0.,0.,1.,0.,0.,0.,1.,1.,0.,1.});
+            opt.rank_tolerance=-1.;check(wide,opt,3);
+            // Exact proportional columns with nonzero FP cancellation
+            // and multiple fronts; stable minimum-norm and basic solves.
+            auto dep=matrix(5,4,{1.,2.,3.,4.,5.,2.,4.,6.,8.,10.,0.,1.,-1.,2.,-2.,1.,3.,2.,6.,3.});
+            check(dep,opt,2);
+            ++cases;
+        }
         // Multi-column blocks and nontrivial scaling; no tiny pivot is discarded.
         {
-            QROptions opt;opt.rank_tolerance=1e-9;auto a=matrix(3,3,{1e-20,0.,0.,0.,1.,0.,0.,0.,1e-10});auto p=QRSymbolic::analyze(a,opt);
+            QROptions opt;opt.rank_tolerance=1e-9;opt.rank_revealing=false;auto a=matrix(3,3,{1e-20,0.,0.,0.,1.,0.,0.,0.,1e-10});auto p=QRSymbolic::analyze(a,opt);
             QRFactor f;f.factorize(a,p,opt);require(f.rank()==3&&f.estimated_rank()==1,"diagnostic tolerance discarded pivot");
             close(f.solve(a.multiply({1,2,3})),{1,2,3});
         }
