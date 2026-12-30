@@ -36,12 +36,12 @@ GeneralMatrix random_matrix(int m,int n,int seed,int density){
     return matrix(m,n,a);
 }
 std::vector<double> wave(int n,double s=.13){std::vector<double> v(n);for(int i=0;i<n;++i)v[i]=std::sin(s*i+.4);return v;}
-void check(const GeneralMatrix& a,QROptions opt,int expected=-1,bool minimum=true){
+void check(const GeneralMatrix& a,QROptions opt,int expected=-1,bool minimum=true,bool basic=true){
     ++cases;
     auto p=QRSymbolic::analyze(a,opt);
     require(p.order.size()==static_cast<std::size_t>(a.n),"permutation dimension");
     for(int j=0;j<a.n;++j)require(p.order[j]>=0&&p.order[j]<a.n&&p.inverse_order[p.order[j]]==j,"invalid permutation");
-    if(opt.ordering==QROrdering::COLAMD){
+    if(opt.ordering==QROrdering::COLAMD||opt.ordering==QROrdering::NDCCOLAMD){
         require(p.order==QRSymbolic::analyze(a,opt).order,"non-deterministic COLAMD");
         auto pattern=a;for(double& value:pattern.value)value*=2.;
         require(p.order==QRSymbolic::analyze(pattern,opt).order,"value-dependent COLAMD");
@@ -63,9 +63,11 @@ void check(const GeneralMatrix& a,QROptions opt,int expected=-1,bool minimum=tru
     auto x=wave(a.rows()*5);
     for(int nrhs:{1,5}){auto test=x;test.resize(static_cast<std::size_t>(a.rows())*nrhs);close(qr.apply_Q(qr.apply_QT(test,nrhs),nrhs),test);close(qr.apply_QT(qr.apply_Q(test,nrhs),nrhs),test);}
     auto z=wave(a.n),b=a.multiply(z);
-    close(a.multiply(qr.solve(b)),b);
+    if(!basic)qr.prepare_minimum_norm();
+    auto solve=[&](const std::vector<double>& rhs){return basic?qr.solve(rhs):qr.solve_minimum_norm(rhs);};
+    close(a.multiply(solve(b)),b);
     // Arbitrary generally inconsistent rhs: verify least-squares normal residual.
-    auto rhs=wave(a.rows(),.41),sol=qr.solve(rhs),res=a.multiply(sol);
+    auto rhs=wave(a.rows(),.41),sol=solve(rhs),res=a.multiply(sol);
     for(int i=0;i<a.rows();++i)res[i]-=rhs[i];
     auto grad=a.multiply_transpose(res);
     double as=0;for(double v:a.value)as=std::hypot(as,v);
@@ -83,7 +85,8 @@ void check(const GeneralMatrix& a,QROptions opt,int expected=-1,bool minimum=tru
     }
     // Same sparsity, changed values: immutable plan can be reused.
     auto changed=a;for(double& v:changed.value)v*=.5;
-    qr.factorize(changed,p,opt);close(changed.multiply(qr.solve(changed.multiply(z))),changed.multiply(z));
+    qr.factorize(changed,p,opt);if(!basic)qr.prepare_minimum_norm();
+    close(changed.multiply(solve(changed.multiply(z))),changed.multiply(z));
 }
 void io(){
     const std::string path="build/qr-rectangular-test.mtx",bin="build/qr-rectangular-test.femf";
@@ -143,7 +146,7 @@ int main(){
     try{
         test_wy_tiles();
         io();
-        for(auto ordering:{QROrdering::Natural,QROrdering::NestedDissection,QROrdering::COLAMD}){
+        for(auto ordering:{QROrdering::Natural,QROrdering::NestedDissection,QROrdering::COLAMD,QROrdering::NDCCOLAMD}){
             for(int width:{1,3,16,96}){
                 QROptions opt;opt.ordering=ordering;opt.supernode_size=width;opt.block_size=3;
                 for(auto [m,n]:std::vector<std::pair<int,int>>{{1,1},{1,7},{7,1},{17,9},{9,17},{24,24},{41,67},{67,41}}){
@@ -162,6 +165,20 @@ int main(){
                 for(int j=1;j<5;++j)tall[80*j+j]+=5;
                 check(matrix(80,5,tall),opt,5);
             }
+        }
+        // Force actual recursive groups rather than only testing small
+        // matrices where the hybrid has a single CCOLAMD constraint set.
+        for(int leaf:{4,16,32,128}){
+            QROptions opt;opt.ordering=QROrdering::NDCCOLAMD;opt.hybrid_leaf_size=leaf;
+            check(random_matrix(83,61,23,4),opt,61);
+            // This full-row-rank wide case can select a nearly singular
+            // basic column basis in fixed-order ND as well as the hybrid.
+            // Verify AP=QR, orthogonality and the stable minimum-norm solve.
+            check(random_matrix(40,76,45,5),opt,40,true,false);
+        }
+        {
+            QROptions opt;opt.ordering=QROrdering::NestedDissection;
+            check(random_matrix(40,76,45,5),opt,40,true,false);
         }
         // Exercise the new relaxed-fill controls on branching, rectangular
         // patterns. Every variant must preserve AP=QR and the full rank.

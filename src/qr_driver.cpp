@@ -53,13 +53,15 @@ int run_qr_driver(int argc,char** argv){
         }else if(arg=="--ordering"&&i+1<argc){
             std::string val=argv[++i];if(val=="nd")opt.ordering=QROrdering::NestedDissection;
             else if(val=="natural")opt.ordering=QROrdering::Natural;
-            else if(val=="colamd")opt.ordering=QROrdering::COLAMD;else throw std::runtime_error("QR accepts colamd, nd or natural ordering");
+            else if(val=="colamd")opt.ordering=QROrdering::COLAMD;
+            else if(val=="nd-ccolamd")opt.ordering=QROrdering::NDCCOLAMD;else throw std::runtime_error("QR accepts colamd, nd-ccolamd, nd or natural ordering");
         }else if(arg=="--repeat"&&i+1<argc)repeat=std::stoi(argv[++i]);
         else if(arg=="--threads"&&i+1<argc)opt.threads=std::stoi(argv[++i]);
         else if(arg=="--block-size"&&i+1<argc)opt.block_size=std::stoi(argv[++i]);
         else if(arg=="--supernode-size"&&i+1<argc)opt.supernode_size=std::stoi(argv[++i]);
         else if(arg=="--relaxed-min-extra"&&i+1<argc)opt.relaxed_min_extra=std::stoi(argv[++i]);
         else if(arg=="--relaxed-divisor"&&i+1<argc)opt.relaxed_divisor=std::stoi(argv[++i]);
+        else if(arg=="--hybrid-leaf-size"&&i+1<argc)opt.hybrid_leaf_size=std::stoi(argv[++i]);
         else if(arg=="--front-diagnostics")diagnostics=true;
         else if(arg=="--rank-tolerance"&&i+1<argc)opt.rank_tolerance=std::stod(argv[++i]);
         else if(arg=="--analyze-only")analyze_only=true;
@@ -77,14 +79,14 @@ int run_qr_driver(int argc,char** argv){
     auto sec=[](auto begin,auto end){return std::chrono::duration<double>(end-begin).count();};
     auto start=Clock::now();auto a=GeneralMatrix::read(argv[1]);auto loaded=Clock::now();
     auto plan=QRSymbolic::analyze(a,opt);auto analyzed=Clock::now();
-    std::cout<<std::setprecision(9)<<"solver=multifrontal_qr ordering="<<(opt.ordering==QROrdering::COLAMD?"colamd":opt.ordering==QROrdering::Natural?"natural":"nd")<<" matrix_m="<<a.rows()<<" matrix_n="<<a.n<<" nnz="<<a.row.size()
+    std::cout<<std::setprecision(9)<<"solver=multifrontal_qr ordering="<<(opt.ordering==QROrdering::COLAMD?"colamd":opt.ordering==QROrdering::NDCCOLAMD?"nd-ccolamd":opt.ordering==QROrdering::Natural?"natural":"nd")<<" matrix_m="<<a.rows()<<" matrix_n="<<a.n<<" nnz="<<a.row.size()
         <<" fronts="<<plan.fronts.size()<<" max_front_rows_bound="<<plan.max_rows<<" max_front_cols="<<plan.max_columns
         <<" r_nnz_bound="<<plan.r_ptr.back()<<" factor_flops_structural="<<plan.factor_flops
         <<" load_s="<<sec(start,loaded)<<" symbolic_s="<<sec(loaded,analyzed)<<'\n';
     if(diagnostics) {
         std::cout<<"front_options supernode_size="<<opt.supernode_size
             <<" relaxed="<<opt.relaxed_amalgamation<<" relaxed_min_extra="<<opt.relaxed_min_extra
-            <<" relaxed_divisor="<<opt.relaxed_divisor<<'\n';
+            <<" relaxed_divisor="<<opt.relaxed_divisor<<" hybrid_leaf_size="<<opt.hybrid_leaf_size<<'\n';
         front_diagnostics(plan);
     }
     if(analyze_only)return 0;

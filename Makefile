@@ -19,7 +19,7 @@ endif
 BUILD_DIR := build/$(VARIANT)
 
 LIB_SOURCES := $(filter-out src/main.cpp,$(wildcard src/*.cpp src/ldlt/*.cpp src/kernel/*/*.cpp))
-LIB_OBJECTS := $(LIB_SOURCES:src/%.cpp=$(BUILD_DIR)/%.o) $(BUILD_DIR)/third_party/colamd/colamd.o
+LIB_OBJECTS := $(LIB_SOURCES:src/%.cpp=$(BUILD_DIR)/%.o) $(BUILD_DIR)/third_party/colamd/colamd.o $(BUILD_DIR)/third_party/ccolamd/ccolamd.o
 TEST_OBJECTS := $(BUILD_DIR)/tests/math.o $(BUILD_DIR)/tests/check.o $(BUILD_DIR)/tests/robustness.o $(BUILD_DIR)/tests/pivot_update.o $(BUILD_DIR)/tests/blas12.o $(BUILD_DIR)/tests/blas3.o $(BUILD_DIR)/tests/pivot_candidates.o $(BUILD_DIR)/tests/assembly.o $(BUILD_DIR)/tests/parallel_solve.o $(BUILD_DIR)/tests/qr.o
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/main.o $(TEST_OBJECTS)
 
@@ -62,6 +62,10 @@ $(BUILD_DIR)/tests/pivot_update: $(LIB_OBJECTS) $(BUILD_DIR)/tests/pivot_update.
 # Vendored QR-only ordering, compiled as C using the selected GCC toolchain.
 # No external COLAMD/SuiteSparse headers or libraries are needed.
 $(BUILD_DIR)/third_party/colamd/colamd.o: src/third_party/colamd/colamd.c
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(filter-out -std=%,$(CXXFLAGS)) -x c -std=c11 -DDLONG -MMD -MP -c $< -o $@
+
+$(BUILD_DIR)/third_party/ccolamd/ccolamd.o: src/third_party/ccolamd/ccolamd.c
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(filter-out -std=%,$(CXXFLAGS)) -x c -std=c11 -DDLONG -MMD -MP -c $< -o $@
 

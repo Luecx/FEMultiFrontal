@@ -1,5 +1,6 @@
 #include "qr_symbolic.h"
 #include "qr_colamd.h"
+#include "qr_ccolamd.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -29,15 +30,23 @@ struct HyperND {
     const GeneralMatrix& a; const Incidence& inc;
     std::vector<int> region,level,seen_row,order;
     int epoch=0,region_epoch=0;
+    int leaf_limit=32,group_count=0;
+    std::vector<int>* group=nullptr;
     HyperND(const GeneralMatrix& a_,const Incidence& i) : a(a_),inc(i),region(a.n,-1),level(a.n,-1),seen_row(a.rows(),-1) {}
+    void record_group(const std::vector<int>& cols) {
+        if(cols.empty())return;
+        for(int c:cols)(*group)[c]=group_count;
+        ++group_count;
+    }
     void leaf(std::vector<int>& cols) {
+        if(group){record_group(cols);return;}
         // Cheap degree heuristic, with deterministic tie break.
         std::stable_sort(cols.begin(),cols.end(),[&](int x,int y){
             return a.ptr[x+1]-a.ptr[x]<a.ptr[y+1]-a.ptr[y];});
         order.insert(order.end(),cols.begin(),cols.end());
     }
     void visit(std::vector<int> cols,int depth=0) {
-        if(cols.size()<=32 || depth>=64) { leaf(cols);return; }
+        if(cols.size()<=static_cast<std::size_t>(leaf_limit) || depth>=64) { leaf(cols);return; }
         const int tag=++region_epoch;
         for(int c:cols){region[c]=tag;level[c]=-1;}
         // Partition disconnected components without ever forming pairwise edges.
@@ -65,8 +74,10 @@ struct HyperND {
         for(int c:cols){if(level[c]<middle)left.push_back(c);else if(level[c]>middle)right.push_back(c);else sep.push_back(c);}
         if(left.empty()||right.empty()){leaf(cols);return;}
         visit(std::move(left),depth+1);visit(std::move(right),depth+1);
-        // Separator is itself ordered by the induced incidence graph.
-        visit(std::move(sep),depth+1);
+        // The hybrid allows CCOLAMD to order the entire separator as one
+        // group, after its interiors. Plain ND follows its original recursion.
+        if(group)record_group(sep);
+        else visit(std::move(sep),depth+1);
     }
 };
 
@@ -108,13 +119,22 @@ void postorder_columns(std::vector<int>& order,std::vector<int>& parent) {
 QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) {
     a.validate();
     if(options.supernode_size<1||options.supernode_size>256||options.block_size<1||options.block_size>256||options.threads<1||
-       options.relaxed_min_extra<0||options.relaxed_divisor<1)
+       options.relaxed_min_extra<0||options.relaxed_divisor<1||options.hybrid_leaf_size<1)
         throw std::runtime_error("Invalid QR options");
     QRSymbolic out;out.m=a.rows();out.n=a.n;out.input_ptr=a.ptr;out.input_row=a.row;
     Incidence rows(a);
     out.order.resize(a.n);std::iota(out.order.begin(),out.order.end(),0);
     if(options.ordering==QROrdering::NestedDissection){HyperND nd(a,rows);nd.visit(out.order);out.order=std::move(nd.order);}
     else if(options.ordering==QROrdering::COLAMD)out.order=qr_detail::colamd_order(a);
+    else if(options.ordering==QROrdering::NDCCOLAMD){
+        std::vector<int> groups(a.n,-1);
+        HyperND nd(a,rows);
+        nd.group=&groups;nd.leaf_limit=options.hybrid_leaf_size;
+        nd.visit(out.order);
+        out.order=qr_detail::ccolamd_order(a,groups);
+        // CCOLAMD already postorders subject to its group constraints.
+        // Do not reorder across those constraints here.
+    }
     out.column_parent=column_etree(a,out.order);
     if(options.ordering==QROrdering::COLAMD)postorder_columns(out.order,out.column_parent);
     const int n=a.n,m=a.rows();out.inverse_order.resize(n);
