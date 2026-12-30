@@ -1,0 +1,25 @@
+# Optional, standalone external-library benchmark. Normal FEMF builds do not
+# include this makefile or acquire a SuiteSparse dependency.
+# make -f benchmarks/Makefile.spqr WITH_OPENMP=1 all spqr-bench
+include Makefile
+
+ifneq ($(strip $(CONDA_PREFIX)),)
+SPQR_CPPFLAGS ?= -I$(CONDA_PREFIX)/include/suitesparse -I$(CONDA_PREFIX)/include
+SPQR_LDFLAGS ?= -L$(CONDA_PREFIX)/lib -Wl,-rpath,$(CONDA_PREFIX)/lib
+else
+SPQR_CPPFLAGS ?= -I/usr/include/suitesparse
+SPQR_LDFLAGS ?=
+endif
+SPQR_LIBS ?= -lspqr -lcholmod -lsuitesparseconfig
+
+.PHONY: spqr-bench
+spqr-bench: $(BUILD_DIR)/spqr_bench
+
+$(BUILD_DIR)/spqr_bench: $(LIB_OBJECTS) $(BUILD_DIR)/benchmarks/spqr_bench.o
+	$(CXX) $^ $(LDFLAGS) $(SPQR_LDFLAGS) $(SPQR_LIBS) $(LDLIBS) -o $@
+
+$(BUILD_DIR)/benchmarks/spqr_bench.o: benchmarks/spqr_bench.cpp
+	@mkdir -p $(@D)
+	$(CXX) $(CPPFLAGS) $(SPQR_CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
+
+-include $(BUILD_DIR)/benchmarks/spqr_bench.d
