@@ -41,7 +41,7 @@ void check(const GeneralMatrix& a,QROptions opt,int expected=-1,bool minimum=tru
     auto p=QRSymbolic::analyze(a,opt);
     require(p.order.size()==static_cast<std::size_t>(a.n),"permutation dimension");
     for(int j=0;j<a.n;++j)require(p.order[j]>=0&&p.order[j]<a.n&&p.inverse_order[p.order[j]]==j,"invalid permutation");
-    if(opt.ordering==QROrdering::COLAMD||opt.ordering==QROrdering::NDCCOLAMD){
+    if(opt.ordering==QROrdering::COLAMD||opt.ordering==QROrdering::NDCCOLAMD||opt.ordering==QROrdering::RefinedNDCCOLAMD){
         require(p.order==QRSymbolic::analyze(a,opt).order,"non-deterministic COLAMD");
         auto pattern=a;for(double& value:pattern.value)value*=2.;
         require(p.order==QRSymbolic::analyze(pattern,opt).order,"value-dependent COLAMD");
@@ -146,7 +146,7 @@ int main(){
     try{
         test_wy_tiles();
         io();
-        for(auto ordering:{QROrdering::Natural,QROrdering::NestedDissection,QROrdering::COLAMD,QROrdering::NDCCOLAMD}){
+        for(auto ordering:{QROrdering::Natural,QROrdering::NestedDissection,QROrdering::COLAMD,QROrdering::NDCCOLAMD,QROrdering::RefinedNDCCOLAMD}){
             for(int width:{1,3,16,96}){
                 QROptions opt;opt.ordering=ordering;opt.supernode_size=width;opt.block_size=3;
                 for(auto [m,n]:std::vector<std::pair<int,int>>{{1,1},{1,7},{7,1},{17,9},{9,17},{24,24},{41,67},{67,41}}){
@@ -168,8 +168,8 @@ int main(){
         }
         // Force actual recursive groups rather than only testing small
         // matrices where the hybrid has a single CCOLAMD constraint set.
-        for(int leaf:{4,16,32,128}){
-            QROptions opt;opt.ordering=QROrdering::NDCCOLAMD;opt.hybrid_leaf_size=leaf;
+        for(auto order:{QROrdering::NDCCOLAMD,QROrdering::RefinedNDCCOLAMD})for(int leaf:{4,16,32,128}){
+            QROptions opt;opt.ordering=order;opt.hybrid_leaf_size=leaf;
             check(random_matrix(83,61,23,4),opt,61);
             // This full-row-rank wide case can select a nearly singular
             // basic column basis in fixed-order ND as well as the hybrid.

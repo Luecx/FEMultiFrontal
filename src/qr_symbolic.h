@@ -5,7 +5,7 @@
 
 namespace mf {
 
-enum class QROrdering { Natural, NestedDissection, COLAMD, NDCCOLAMD };
+enum class QROrdering { Natural, NestedDissection, COLAMD, NDCCOLAMD, RefinedNDCCOLAMD };
 struct QROptions {
     QROrdering ordering=QROrdering::COLAMD;
     int supernode_size=96;
@@ -21,7 +21,7 @@ struct QROptions {
     // Both knobs are QR-only and default to the prior heuristic.
     int relaxed_min_extra=4;
     int relaxed_divisor=32;
-    int hybrid_leaf_size=128; // NDCCOLAMD only; fixed, not automatically selected
+    int hybrid_leaf_size=128; // NDCCOLAMD variants only; fixed, not automatically selected
 };
 
 struct QRFrontPlan {

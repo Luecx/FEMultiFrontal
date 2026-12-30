@@ -1,6 +1,7 @@
 #include "qr_symbolic.h"
 #include "qr_colamd.h"
 #include "qr_ccolamd.h"
+#include "qr_partition.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -134,6 +135,10 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
         out.order=qr_detail::ccolamd_order(a,groups);
         // CCOLAMD already postorders subject to its group constraints.
         // Do not reorder across those constraints here.
+    }
+    else if(options.ordering==QROrdering::RefinedNDCCOLAMD){
+        auto groups=qr_detail::refined_nd_groups(a,rows.ptr,options.hybrid_leaf_size);
+        out.order=qr_detail::ccolamd_order(a,groups);
     }
     out.column_parent=column_etree(a,out.order);
     if(options.ordering==QROrdering::COLAMD)postorder_columns(out.order,out.column_parent);
