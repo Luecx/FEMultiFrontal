@@ -38,7 +38,15 @@ GeneralMatrix random_matrix(int m,int n,int seed,int density){
 std::vector<double> wave(int n,double s=.13){std::vector<double> v(n);for(int i=0;i<n;++i)v[i]=std::sin(s*i+.4);return v;}
 void check(const GeneralMatrix& a,QROptions opt,int expected=-1,bool minimum=true){
     ++cases;
-    auto p=QRSymbolic::analyze(a,opt);QRFactor qr;qr.factorize(a,p,opt);
+    auto p=QRSymbolic::analyze(a,opt);
+    require(p.order.size()==static_cast<std::size_t>(a.n),"permutation dimension");
+    for(int j=0;j<a.n;++j)require(p.order[j]>=0&&p.order[j]<a.n&&p.inverse_order[p.order[j]]==j,"invalid permutation");
+    if(opt.ordering==QROrdering::COLAMD){
+        require(p.order==QRSymbolic::analyze(a,opt).order,"non-deterministic COLAMD");
+        auto pattern=a;for(double& value:pattern.value)value*=2.;
+        require(p.order==QRSymbolic::analyze(pattern,opt).order,"value-dependent COLAMD");
+    }
+    QRFactor qr;qr.factorize(a,p,opt);
     if(expected>=0)require(qr.rank()==expected,"unexpected computed rank");
     require(qr.rank()<=std::min(a.rows(),a.n),"rank exceeds dimensions");
     auto r=qr.R();r.validate();
@@ -135,7 +143,7 @@ int main(){
     try{
         test_wy_tiles();
         io();
-        for(auto ordering:{QROrdering::Natural,QROrdering::NestedDissection}){
+        for(auto ordering:{QROrdering::Natural,QROrdering::NestedDissection,QROrdering::COLAMD}){
             for(int width:{1,3,16,96}){
                 QROptions opt;opt.ordering=ordering;opt.supernode_size=width;opt.block_size=3;
                 for(auto [m,n]:std::vector<std::pair<int,int>>{{1,1},{1,7},{7,1},{17,9},{9,17},{24,24},{41,67},{67,41}}){

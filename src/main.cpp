@@ -45,7 +45,7 @@ int main(int argc, char** argv) {
                          " [--threads N] [--thread-sweep]"
                          " [--huge-pages]"
                          " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n"
-                         "       QR: mfsolve matrix.mtx|matrix.femf --factorization qr [--ordering nd|natural]"
+                         "       QR: mfsolve matrix.mtx|matrix.femf --factorization qr [--ordering colamd|nd|natural]"
                          " [--threads N] [--repeat N] [--block-size N] [--supernode-size N]"
                          " [--minimum-norm] [--profile-qr] [--rank-tolerance R] [--no-relaxed-amalgamation] [--analyze-only]\n";
             return 2;

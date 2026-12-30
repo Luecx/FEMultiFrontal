@@ -5,9 +5,9 @@
 
 namespace mf {
 
-enum class QROrdering { Natural, NestedDissection };
+enum class QROrdering { Natural, NestedDissection, COLAMD };
 struct QROptions {
-    QROrdering ordering=QROrdering::NestedDissection;
+    QROrdering ordering=QROrdering::COLAMD;
     int supernode_size=96;
     int block_size=32;
     int threads=1;

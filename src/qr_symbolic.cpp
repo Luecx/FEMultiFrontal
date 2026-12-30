@@ -1,4 +1,5 @@
 #include "qr_symbolic.h"
+#include "qr_colamd.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -68,6 +69,40 @@ struct HyperND {
         visit(std::move(sep),depth+1);
     }
 };
+
+// Liu's column elimination tree of A^T A without forming the pattern.
+std::vector<int> column_etree(const GeneralMatrix& a,const std::vector<int>& order) {
+    std::vector<int> parent(a.n,-1),ancestor(a.n,-1),previous(a.rows(),-1);
+    for(int j=0;j<a.n;++j)for(auto p=a.ptr[order[j]];p<a.ptr[order[j]+1];++p){
+        int r=a.row[p],k=previous[r];
+        while(k>=0&&k<j){int next=ancestor[k];ancestor[k]=j;if(next<0)parent[k]=j;k=next;}
+        previous[r]=j;
+    }
+    return parent;
+}
+
+// Unweighted elimination-tree postorder, with increasing child/root IDs.
+// Iterative DFS keeps even very deep elimination trees off the call stack.
+void postorder_columns(std::vector<int>& order,std::vector<int>& parent) {
+    const int n=static_cast<int>(order.size());
+    std::vector<int> head(n,-1),next(n,-1),stack,post;
+    stack.reserve(n);post.reserve(n);
+    for(int j=n-1;j>=0;--j)if(parent[j]>=0){
+        next[j]=head[parent[j]];head[parent[j]]=j;
+    }
+    for(int root=0;root<n;++root)if(parent[root]<0){
+        stack.push_back(root);
+        while(!stack.empty()){
+            int node=stack.back(),child=head[node];
+            if(child<0){post.push_back(node);stack.pop_back();}
+            else{head[node]=next[child];stack.push_back(child);}
+        }
+    }
+    std::vector<int> reordered(n),inverse(n),new_parent(n,-1);
+    for(int j=0;j<n;++j){reordered[j]=order[post[j]];inverse[post[j]]=j;}
+    for(int j=0;j<n;++j)if(parent[post[j]]>=0)new_parent[j]=inverse[parent[post[j]]];
+    order=std::move(reordered);parent=std::move(new_parent);
+}
 }
 
 QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) {
@@ -78,17 +113,12 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
     Incidence rows(a);
     out.order.resize(a.n);std::iota(out.order.begin(),out.order.end(),0);
     if(options.ordering==QROrdering::NestedDissection){HyperND nd(a,rows);nd.visit(out.order);out.order=std::move(nd.order);}
+    else if(options.ordering==QROrdering::COLAMD)out.order=qr_detail::colamd_order(a);
+    out.column_parent=column_etree(a,out.order);
+    if(options.ordering==QROrdering::COLAMD)postorder_columns(out.order,out.column_parent);
     const int n=a.n,m=a.rows();out.inverse_order.resize(n);
     for(int j=0;j<n;++j)out.inverse_order[out.order[j]]=j;
 
-    // Liu's column elimination tree of A^T A without forming the pattern.
-    out.column_parent.assign(n,-1);
-    std::vector<int> ancestor(n,-1),previous(m,-1);
-    for(int j=0;j<n;++j)for(auto p=a.ptr[out.order[j]];p<a.ptr[out.order[j]+1];++p){
-        int r=a.row[p],k=previous[r];
-        while(k>=0&&k<j){int next=ancestor[k];ancestor[k]=j;if(next<0)out.column_parent[k]=j;k=next;}
-        previous[r]=j;
-    }
     std::vector<std::vector<int>> owned(n),children(n);
     std::vector<int> row_first(m,n),mark(n,-1);
     for(int r=0;r<m;++r){
