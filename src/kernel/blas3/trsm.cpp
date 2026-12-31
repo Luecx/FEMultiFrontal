@@ -4,17 +4,16 @@
 
 namespace mf::kernel {
 
-void trsm(ColumnPanel<double> l, const double* inverse) {
-    const int            size    = l.rows;
-    const int            width   = l.cols;
-    double* const* const columns = l.data;
+void trsm(PanelLower<double> l, const double* inverse) {
+    const int size  = l.rows;
+    const int width = l.cols;
 
     auto solve_scalar = [&](int first_row, int first_column, int last_column) {
         for (int j = first_column; j < last_column; ++j) {
             for (int r = first_row; r < size; ++r) {
-                double value = columns[j][r - j];
-                for (int p = 0; p < j; ++p) { value -= columns[p][r - p] * columns[p][j - p]; }
-                columns[j][r - j] = value * inverse[j];
+                double value = l(r, j);
+                for (int p = 0; p < j; ++p) { value -= l(r, p) * l(j, p); }
+                l(r, j) = value * inverse[j];
             }
         }
     };
@@ -27,11 +26,11 @@ void trsm(ColumnPanel<double> l, const double* inverse) {
         int r = width;
         for (; r + 8 <= size; r += 8) {
             double* target[4];
-            for (int c = 0; c < 4; ++c) { target[c] = columns[j + c] + r - j - c; }
+            for (int c = 0; c < 4; ++c) { target[c] = &l(r, j + c); }
             Tile<4, 2> tile;
             tile.load(target, 0);
             tile.subtract(
-                j, [=](int p, int c) { return (columns[p] + j - p)[c]; }, [=](int p) { return columns[p] + r - p; });
+                j, [=](int p, int c) { return (&l(j, p))[c]; }, [=](int p) { return &l(r, p); });
 
             // The four columns still depend on each other. The steps are written
             // out because GCC keeps the tile in memory when they are loops.
@@ -40,7 +39,7 @@ void trsm(ColumnPanel<double> l, const double* inverse) {
                 for (int v = 0; v < 2; ++v) { tile.value[c][v] = _mm256_mul_pd(tile.value[c][v], scale); }
             };
             auto subtract = [&](int c, int from) {
-                const __m256d factor = _mm256_set1_pd(columns[j + from][c - from]);
+                const __m256d factor = _mm256_set1_pd(l(j + c, j + from));
                 for (int v = 0; v < 2; ++v) {
                     tile.value[c][v] = _mm256_fnmadd_pd(tile.value[from][v], factor, tile.value[c][v]);
                 }

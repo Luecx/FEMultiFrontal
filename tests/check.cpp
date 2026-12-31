@@ -516,7 +516,7 @@ int main(int, char** argv) {
                         }
                     }
                     std::vector<double> scratch;
-                    const mf::ColumnPanel<const double> x{pointers.data(), n, k};
+                    const mf::PanelColumn<const double> x{pointers.data(), n, k};
                     const mf::PackedLower<> c{actual.data(), origin};
                     for (int variant = 0; variant < 3; ++variant) {
                         std::fill(actual.begin(), actual.end(), 2.0);

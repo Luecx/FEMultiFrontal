@@ -2,6 +2,7 @@
 
 #include "femf/detail/pivot_block.h"
 #include "math/finite.h"
+#include "math/matrix2.h"
 
 #include <array>
 #include <cmath>
@@ -9,68 +10,86 @@
 
 namespace mf {
 
-// Signed square root of a pivot block: D = B J B^T with J = diag(+-1).
-// b and inv = B^-1 are stored row by row. A scalar uses only their first entry.
+// Signed square root of a pivot block, D = B * J * B^T with J = diag(+-1).
+// A scalar only uses the entry m00 of b and inv.
 struct PivotRoot {
-    std::array<double, 4> b{};
-    std::array<double, 4> inv{};
+    Matrix2               b;
+    Matrix2               inv; // B^-1
     std::array<double, 2> signs{};
 
-    // Row vector times B
+    // (x, y) * B
     std::array<double, 2> times_b(double x, double y) const {
-        return {x * b[0] + y * b[2], x * b[1] + y * b[3]};
+        return {x * b.m00 + y * b.m10,
+                x * b.m01 + y * b.m11};
     }
 
-    // B^-1 times a vector
+    // B^-1 * (x, y)^T
     std::array<double, 2> solve(double x, double y) const {
-        return {inv[0] * x + inv[1] * y, inv[2] * x + inv[3] * y};
+        return {inv.m00 * x + inv.m01 * y,
+                inv.m10 * x + inv.m11 * y};
     }
 
-    // B^-T times a vector
+    // B^-T * (x, y)^T
     std::array<double, 2> solve_transposed(double x, double y) const {
-        return {inv[0] * x + inv[2] * y, inv[1] * x + inv[3] * y};
+        return {inv.m00 * x + inv.m10 * y,
+                inv.m01 * x + inv.m11 * y};
     }
 };
 
-// Compute the signed square root. Empty if D is singular or not finite, or if
-// the root or its inverse leaves the range of double.
+inline double sign(double x) { return x > 0.0 ? 1.0 : -1.0; }
+
+// Whether x can be a divisor: positive and finite
+inline bool usable(double x) { return x > 0.0 && all_finite(x); }
+
+inline std::optional<PivotRoot> scalar_root(double d) {
+    const double r = std::sqrt(std::abs(d));
+    if (!usable(r) || !all_finite(1.0 / r)) { return std::nullopt; }
+    return PivotRoot{{r}, {1.0 / r}, {sign(d)}};
+}
+
+// Eigenvector (c, s) of the symmetric matrix (d00, d01; d01, d11) for the
+// eigenvalue lambda, with length one. Both rows of the matrix give a formula.
+// The longer vector suffers less from cancellation.
+inline std::array<double, 2> unit_eigenvector(double d00, double d11, double d01, double lambda) {
+    const std::array<double, 2> u{d01, lambda - d00};
+    const std::array<double, 2> v{lambda - d11, d01};
+    const double length_u = std::hypot(u[0], u[1]);
+    const double length_v = std::hypot(v[0], v[1]);
+    const bool   use_v    = length_v > length_u;
+    const auto&  longer   = use_v ? v : u;
+    const double length   = use_v ? length_v : length_u;
+    if (length == 0.0) { return {1.0, 0.0}; }
+    return {longer[0] / length, longer[1] / length};
+}
+
+/**
+ * Signed square root of a symmetric 2x2 pivot block: D = B * J * B^T
+ *
+ *        ┌       ┐ ┌       ┐
+ *    B = │ c  -s │ │ r0    │     J = diag(+-1), signs of the eigenvalues
+ *        │ s   c │ │    r1 │
+ *        └       ┘ └       ┘
+ *        eigenvectors  roots of the eigenvalue magnitudes
+ *
+ * Empty if D is singular or a value leaves the range of double.
+ */
 inline std::optional<PivotRoot> pivot_root(const PivotBlock& d) {
-    PivotRoot out;
-    if (d.size == 1) {
-        const double r = std::sqrt(std::abs(d(0, 0)));
-        if (!(r > 0.0) || !all_finite(r)) { return std::nullopt; }
-        out.b[0]     = r;
-        out.inv[0]   = 1.0 / r;
-        out.signs[0] = d(0, 0) > 0.0 ? 1.0 : -1.0;
-        if (!all_finite(out.inv[0])) { return std::nullopt; }
-        return out;
-    }
+    if (d.size == 1) { return scalar_root(d(0, 0)); }
 
     const auto [scale, large, small] = d.eigenvalues();
-    if (!(scale > 0.0) || !all_finite(scale) || small == 0.0 || !all_finite(small)) { return std::nullopt; }
+    if (!usable(scale) || !usable(std::abs(small))) { return std::nullopt; }
 
-    // Eigenvector of the large eigenvalue. Of the two equivalent formulas,
-    // the longer vector suffers less from cancellation.
-    const double d00 = d(0, 0) / scale;
-    const double d11 = d(1, 1) / scale;
-    const double d01 = d(0, 1) / scale;
-    double q0 = d01;
-    double q1 = large - d00;
-    if (std::hypot(large - d11, d01) > std::hypot(q0, q1)) { q0 = large - d11; q1 = d01; }
-    const double norm = std::hypot(q0, q1);
-    if (norm == 0.0) { q0 = 1.0;   q1 = 0.0; }
-    else             { q0 /= norm; q1 /= norm; }
+    const auto [c, s] = unit_eigenvector(d(0, 0) / scale, d(1, 1) / scale, d(0, 1) / scale, large);
+    const double r0   = std::sqrt(scale) * std::sqrt(std::abs(large));
+    const double r1   = std::sqrt(scale) * std::sqrt(std::abs(small));
+    if (!usable(r0) || !usable(r1)) { return std::nullopt; }
 
-    // Scale the orthonormal eigenvectors by the roots of the eigenvalues
-    const double root = std::sqrt(scale);
-    const double r0   = root * std::sqrt(std::abs(large));
-    const double r1   = root * std::sqrt(std::abs(small));
-    if (!(r0 > 0.0 && r1 > 0.0) || !all_finite(r0, r1)) { return std::nullopt; }
-    out.b     = {q0 * r0, -q1 * r1, q1 * r0, q0 * r1};
-    out.inv   = {q0 / r0, q1 / r0, -q1 / r1, q0 / r1};
-    out.signs = {large > 0.0 ? 1.0 : -1.0, small > 0.0 ? 1.0 : -1.0};
-    if (!all_finite(out.inv[0], out.inv[1], out.inv[2], out.inv[3])) { return std::nullopt; }
-    return out;
+    const Matrix2 b{c * r0, -s * r1,
+                    s * r0,  c * r1};
+    const Matrix2 inv{ c / r0, s / r0,
+                      -s / r1, c / r1};
+    if (!inv.finite()) { return std::nullopt; }
+    return PivotRoot{b, inv, {sign(large), sign(small)}};
 }
 
 } // namespace mf

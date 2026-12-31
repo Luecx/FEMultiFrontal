@@ -189,7 +189,7 @@ bool FrontElimination::normalize_panel() {
         columns[p]=w0;
         signs[p]=root->signs[0];
         if (block.d.size==1) {
-            for (int r=0;r<count;++r) { w0[r]=l0[r]*root->b[0]; }
+            for (int r=0;r<count;++r) { w0[r]=l0[r]*root->b.m00; }
         } else {
             const double* l1=l0+width_;
             double* w1=w0+count;

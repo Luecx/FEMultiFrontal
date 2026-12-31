@@ -277,7 +277,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
 
             // Read the group's contribution columns together. Row-wise tiles
             // turn repeated strided gathers into contiguous lower-triangle reads.
-            const ColumnPanel<double> front_panel{panel_columns.data(), size, width};
+            const PanelLower<double> front_panel{panel_columns.data(), size, width};
             kernel::add_panel(std::as_const(buffer).lower(), front_panel);
             watch.lap(Phase::ExtendAdd);
 

@@ -93,8 +93,9 @@ static void check_pivot_blocks() {
                     }
                     require(std::abs(product - unit(r, c)) < 1e-12, "Pivot root reconstruction mismatch");
                 }
-                const auto identity = root->solve(root->b[r], root->b[2 + r]);
-                const auto transposed = root->solve_transposed(root->b[2 * r], root->b[2 * r + 1]);
+                const auto& b          = root->b;
+                const auto  identity   = r == 0 ? root->solve(b.m00, b.m10) : root->solve(b.m01, b.m11);
+                const auto  transposed = r == 0 ? root->solve_transposed(b.m00, b.m01) : root->solve_transposed(b.m10, b.m11);
                 require(std::abs(identity[r] - 1.0) < 1e-12 && std::abs(identity[1 - r]) < 1e-12 &&
                         std::abs(transposed[r] - 1.0) < 1e-12 && std::abs(transposed[1 - r]) < 1e-12,
                         "Pivot root inverse mismatch");
@@ -106,7 +107,7 @@ static void check_pivot_blocks() {
     for (double value : {4.0, -4.0}) {
         const auto d    = mf::PivotBlock::scalar(value);
         const auto root = mf::pivot_root(d);
-        require(root && root->b[0] == 2.0 && root->inv[0] == 0.5 && root->signs[0] * 4.0 == value, "Scalar root mismatch");
+        require(root && root->b.m00 == 2.0 && root->inv.m00 == 0.5 && root->signs[0] * 4.0 == value, "Scalar root mismatch");
         require(d.inverse().solve(8.0, 0.0)[0] == 8.0 / value, "Scalar inverse mismatch");
         require(d.eigenvalues().min_abs() == 4.0, "Scalar eigenvalue mismatch");
     }

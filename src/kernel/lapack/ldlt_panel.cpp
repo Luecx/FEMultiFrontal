@@ -4,7 +4,7 @@
 
 namespace mf::kernel {
 
-bool ldlt_panel(ColumnPanel<double> a, double* inverse, double* d, double* signs, double tolerance) {
+bool ldlt_panel(PanelLower<double> a, double* inverse, double* d, double* signs, double tolerance) {
     const PivotOutput out{inverse, d, signs, tolerance};
     double            minimum;
     if (factor_leading_block<true>(a, out, minimum) != -1) { return false; }

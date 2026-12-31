@@ -50,7 +50,7 @@ std::vector<double> LDLTFactor::solve(const std::vector<double>& rhs) const {
                             columns[j]=lower_values.data()+item.value_begin;
                             diagonal[j]=std::sqrt(std::abs(item.d(0,0)));
                         }
-                        kernel::trsv_panel({columns,static_cast<int>(block.lower_count+1),width},
+                        kernel::trsv_panel({columns,static_cast<int>(block.lower_count),width},
                             diagonal,block.rows[0],lower_rows.data()+block.lower_begin,work);
                         bi+=width-1;
                         continue;

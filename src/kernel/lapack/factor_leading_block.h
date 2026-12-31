@@ -1,7 +1,7 @@
 #pragma once
 
 #include "kernel/blas3/trsm.h"
-#include "math/panel.h"
+#include "math/panel_lower.h"
 
 #include <algorithm>
 #include <cmath>
@@ -43,12 +43,12 @@ inline double apply_sign(double x, const double* signs, int p) {
 // trsm for the rows below the leading block. inverse already contains the sign
 // of the pivot, so the leading block needs J as well while the rows are solved.
 template<bool Signed>
-void solve_below_leading_block(ColumnPanel<double> a, const PivotOutput& out) {
+void solve_below_leading_block(PanelLower<double> a, const PivotOutput& out) {
     auto apply_signs = [&] {
         if constexpr (Signed) {
             for (int j = 0; j < a.cols; ++j) {
                 if (out.signs[j] < 0.0) {
-                    for (int r = j + 1; r < a.cols; ++r) { a.col(j)[r - j] = -a.col(j)[r - j]; }
+                    for (int r = j + 1; r < a.cols; ++r) { a(r, j) = -a(r, j); }
                 }
             }
         }
@@ -60,15 +60,14 @@ void solve_below_leading_block(ColumnPanel<double> a, const PivotOutput& out) {
 
 // Column by column, for small blocks
 template<bool Signed>
-int factor_small_block(ColumnPanel<double> a, const PivotOutput& out, double& minimum) {
-    const int             width   = a.cols;
-    double* const* const  columns = a.data;
-    const double* const   signs   = out.signs;
-    minimum                       = std::numeric_limits<double>::infinity();
+int factor_small_block(PanelLower<double> a, const PivotOutput& out, double& minimum) {
+    const int           width = a.cols;
+    const double* const signs = out.signs;
+    minimum                   = std::numeric_limits<double>::infinity();
     for (int j = 0; j < width; ++j) {
-        double pivot = columns[j][0];
+        double pivot = a(j, j);
         for (int p = 0; p < j; ++p) {
-            const double x = columns[p][j - p];
+            const double x = a(j, p);
             pivot -= apply_sign<Signed>(x, signs, p) * x;
         }
         if constexpr (Signed) {
@@ -76,44 +75,42 @@ int factor_small_block(ColumnPanel<double> a, const PivotOutput& out, double& mi
             out.d[j]       = pivot;
             out.signs[j]   = pivot > 0.0 ? 1.0 : -1.0;
             minimum        = std::min(minimum, std::abs(pivot));
-            columns[j][0]  = std::sqrt(std::abs(pivot));
-            out.inverse[j] = out.signs[j] / columns[j][0];
+            a(j, j)        = std::sqrt(std::abs(pivot));
+            out.inverse[j] = out.signs[j] / a(j, j);
         } else {
             if (!(pivot > 0.0) || !std::isfinite(pivot)) { return j; }
             minimum        = std::min(minimum, pivot);
-            columns[j][0]  = std::sqrt(pivot);
-            out.inverse[j] = 1.0 / columns[j][0];
+            a(j, j)        = std::sqrt(pivot);
+            out.inverse[j] = 1.0 / a(j, j);
         }
         for (int r = j + 1; r < width; ++r) {
-            double value = columns[j][r - j];
-            for (int p = 0; p < j; ++p) { value -= columns[p][r - p] * apply_sign<Signed>(columns[p][j - p], signs, p); }
-            columns[j][r - j] = value * out.inverse[j];
+            double value = a(r, j);
+            for (int p = 0; p < j; ++p) { value -= a(r, p) * apply_sign<Signed>(a(j, p), signs, p); }
+            a(r, j) = value * out.inverse[j];
             if constexpr (Signed) {
-                if (!std::isfinite(columns[j][r - j])) { return j; }
+                if (!std::isfinite(a(r, j))) { return j; }
             }
         }
     }
     return -1;
 }
 
-// Factor the leading a.cols x a.cols block of a. Column j starts at its
-// diagonal. Returns -1, or the index of the first pivot that is not accepted.
-// minimum becomes the smallest pivot magnitude.
+// Factor the leading a.cols x a.cols block of a. Returns -1, or the index of the
+// first pivot that is not accepted. minimum becomes the smallest pivot magnitude.
 template<bool Signed>
-int factor_leading_block(ColumnPanel<double> a, const PivotOutput& out, double& minimum) {
+int factor_leading_block(PanelLower<double> a, const PivotOutput& out, double& minimum) {
     constexpr int block_size = 32;
     const int     width      = a.cols;
     if (width <= block_size) { return factor_small_block<Signed>(a, out, minimum); }
 
-    double* const* const columns = a.data;
-    const double* const  signs   = out.signs;
-    minimum                      = std::numeric_limits<double>::infinity();
+    const double* const signs = out.signs;
+    minimum                   = std::numeric_limits<double>::infinity();
     for (int first = 0; first < width; first += block_size) {
         const int count = std::min(block_size, width - first);
         const int end   = first + count;
 
         // All earlier blocks are already subtracted from this one
-        const ColumnPanel<double> block{columns + first, width - first, count};
+        const PanelLower<double> block{a.data + first, width - first, count};
         const PivotOutput         block_out = out.from(first);
         double                    block_minimum;
         const int                 bad = factor_small_block<Signed>(block, block_out, block_minimum);
@@ -126,20 +123,20 @@ int factor_leading_block(ColumnPanel<double> a, const PivotOutput& out, double& 
             int r = c;
 #if defined(__AVX2__) && defined(__FMA__)
             for (; r + 4 <= width; r += 4) {
-                __m256d values = _mm256_loadu_pd(columns[c] + r - c);
+                __m256d values = _mm256_loadu_pd(&a(r, c));
                 for (int p = first; p < end; ++p) {
-                    values = _mm256_fnmadd_pd(_mm256_loadu_pd(columns[p] + r - p),
-                                              _mm256_set1_pd(apply_sign<Signed>(columns[p][c - p], signs, p)), values);
+                    values = _mm256_fnmadd_pd(_mm256_loadu_pd(&a(r, p)),
+                                              _mm256_set1_pd(apply_sign<Signed>(a(c, p), signs, p)), values);
                 }
-                _mm256_storeu_pd(columns[c] + r - c, values);
+                _mm256_storeu_pd(&a(r, c), values);
             }
 #endif
             for (; r < width; ++r) {
-                double value = columns[c][r - c];
+                double value = a(r, c);
                 for (int p = first; p < end; ++p) {
-                    value -= columns[p][r - p] * apply_sign<Signed>(columns[p][c - p], signs, p);
+                    value -= a(r, p) * apply_sign<Signed>(a(c, p), signs, p);
                 }
-                columns[c][r - c] = value;
+                a(r, c) = value;
             }
         };
         // Fewer than eight tasks do not pay for their creation

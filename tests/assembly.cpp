@@ -70,8 +70,8 @@ static void check_rectangle(const std::vector<int>& rows, const std::vector<int>
     const auto             child    = wave(static_cast<std::size_t>(nr) * (nc + 2), 0.7);
     std::vector<double>    actual   = wave(static_cast<std::size_t>(parent_rows) * parent_columns, 0.2);
     std::vector<double>    expected = actual;
-    const RowPanel<const double> from{child.data(), nr, nc, nc + 2};
-    const RowPanel<double>       to{expected.data(), parent_rows, parent_columns, parent_columns};
+    const PanelRow<const double> from{child.data(), nr, nc, nc + 2};
+    const PanelRow<double>       to{expected.data(), parent_rows, parent_columns, parent_columns};
     for (int r = 0; r < nr; ++r) {
         for (int c = 0; c < nc; ++c) { to(rows[r], columns[c]) += from(r, c); }
     }
@@ -94,7 +94,7 @@ static void check_panels(int size, int width, int origin) {
                 if (add && j > 0) { expected[j][r - j] += from(r - 1, j - 1); }
             }
         }
-        const ColumnPanel<double> to{columns.data(), size, width};
+        const PanelLower<double> to{columns.data(), size, width};
         add ? kernel::add_panel(from, to) : kernel::extract_panel(from, to);
         require(actual == expected, add ? "add_panel mismatch" : "extract_panel mismatch");
     }

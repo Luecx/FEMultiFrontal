@@ -5,7 +5,7 @@
 
 namespace mf::kernel {
 
-void syrk(ColumnPanel<const double> x, PackedLower<> c, std::vector<double>& scratch) {
+void syrk(PanelColumn<const double> x, PackedLower<> c, std::vector<double>& scratch) {
     // Copying X into tiles pays off only for large fronts
     if (x.rows >= 512 && x.cols >= 8) {
         syrk_tiled(x, c, scratch);
@@ -14,7 +14,7 @@ void syrk(ColumnPanel<const double> x, PackedLower<> c, std::vector<double>& scr
     }
 }
 
-void syrk(ColumnPanel<const double> x, const double* signs, PackedLower<> c, std::vector<double>& scratch) {
+void syrk(PanelColumn<const double> x, const double* signs, PackedLower<> c, std::vector<double>& scratch) {
     if (x.rows >= 64 && x.cols > 1) {
         syrk_tiled(x, signs, c, scratch);
     } else {

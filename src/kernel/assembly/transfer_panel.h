@@ -1,7 +1,7 @@
 #pragma once
 
 #include "math/packed_lower.h"
-#include "math/panel.h"
+#include "math/panel_lower.h"
 
 #include <algorithm>
 
@@ -18,10 +18,9 @@ namespace mf::kernel {
 //
 // Blocks of 4x4 are transposed, the rest is moved entry by entry.
 template<bool Add, int First>
-void transfer_panel(PackedLower<const double> from, ColumnPanel<double> to) {
-    const int            size    = to.rows;
-    const int            width   = to.cols;
-    double* const* const columns = to.data;
+void transfer_panel(PackedLower<const double> from, PanelLower<double> to) {
+    const int size  = to.rows;
+    const int width = to.cols;
     if (width <= First) { return; }
 
     auto move_rows = [&](int begin, int end, int first_column) {
@@ -29,9 +28,9 @@ void transfer_panel(PackedLower<const double> from, ColumnPanel<double> to) {
             const double* const source = from.row(r - First);
             for (int j = first_column; j < width && j <= r; ++j) {
                 if constexpr (Add) {
-                    columns[j][r - j] += source[j - First];
+                    to(r, j) += source[j - First];
                 } else {
-                    columns[j][r - j] = source[j - First];
+                    to(r, j) = source[j - First];
                 }
             }
         }
@@ -51,7 +50,7 @@ void transfer_panel(PackedLower<const double> from, ColumnPanel<double> to) {
         const __m256d values[] = {_mm256_permute2f128_pd(t0, t2, 0x20), _mm256_permute2f128_pd(t1, t3, 0x20),
                                   _mm256_permute2f128_pd(t0, t2, 0x31), _mm256_permute2f128_pd(t1, t3, 0x31)};
         for (int j = 0; j < count; ++j) {
-            double* const target = columns[c + j] + r - c - j;
+            double* const target = &to(r, c + j);
             if constexpr (Add) {
                 _mm256_storeu_pd(target, _mm256_add_pd(_mm256_loadu_pd(target), values[j]));
             } else {
