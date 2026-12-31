@@ -4,6 +4,6 @@
 
 namespace mf::kernel {
 
-void add_panel(PackedLower<const double> from, ColumnPanel<double> to) { transfer_panel<true, 1>(from, to); }
+void add_panel(PackedLower<const double> from, PanelLower<double> to) { transfer_panel<true, 1>(from, to); }
 
 } // namespace mf::kernel

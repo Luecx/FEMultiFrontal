@@ -1,7 +1,7 @@
 #pragma once
 
 #include "math/packed_lower.h"
-#include "math/panel.h"
+#include "math/panel_row.h"
 
 #include <span>
 
@@ -15,7 +15,7 @@ namespace mf::kernel {
 bool extend_add(PackedLower<const double> child, std::span<const int> map, PackedLower<double> parent);
 
 // Rectangles, with separate maps for rows and columns
-bool extend_add(RowPanel<const double> child, std::span<const int> rows, std::span<const int> columns,
-                RowPanel<double> parent);
+bool extend_add(PanelRow<const double> child, std::span<const int> rows, std::span<const int> columns,
+                PanelRow<double> parent);
 
 } // namespace mf::kernel

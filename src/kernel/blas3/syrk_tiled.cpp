@@ -17,7 +17,7 @@ namespace mf::kernel {
 // Signed applies the signs and checks the results. Returns false if one of
 // them is not finite.
 template<bool Signed>
-static bool update(ColumnPanel<const double> x, const double* signs, PackedLower<> c, std::vector<double>& scratch) {
+static bool update(PanelColumn<const double> x, const double* signs, PackedLower<> c, std::vector<double>& scratch) {
     constexpr int MR = 6;
     constexpr int NR = 8;
 
@@ -114,7 +114,7 @@ static bool update(ColumnPanel<const double> x, const double* signs, PackedLower
 }
 #endif
 
-void syrk_tiled(ColumnPanel<const double> x, PackedLower<> c, std::vector<double>& scratch) {
+void syrk_tiled(PanelColumn<const double> x, PackedLower<> c, std::vector<double>& scratch) {
 #if defined(__AVX2__) && defined(__FMA__)
     update<false>(x, nullptr, c, scratch);
 #else
@@ -123,7 +123,7 @@ void syrk_tiled(ColumnPanel<const double> x, PackedLower<> c, std::vector<double
 #endif
 }
 
-void syrk_tiled(ColumnPanel<const double> x, const double* signs, PackedLower<> c, std::vector<double>& scratch) {
+void syrk_tiled(PanelColumn<const double> x, const double* signs, PackedLower<> c, std::vector<double>& scratch) {
 #if defined(__AVX2__) && defined(__FMA__)
     if (!update<true>(x, signs, c, scratch)) { throw std::runtime_error("Nonfinite signed syrk update"); }
 #else

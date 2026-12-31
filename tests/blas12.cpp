@@ -190,7 +190,7 @@ static void check_trsv_panel(int size, int width, int layout) {
     kernel::trsv_panel({with_diagonal.data(), size, width}, rows.data(), actual.data(), nullptr);
     compare(actual, expected, "trsv_panel mismatch");
     actual = start;
-    kernel::trsv_panel({without_diagonal.data(), size, width}, diagonal.data(), rows[0], rows.data() + 1,
+    kernel::trsv_panel({without_diagonal.data(), size - 1, width}, diagonal.data(), rows[0], rows.data() + 1,
                        actual.data());
     compare(actual, expected, "trsv_panel with separate diagonal mismatch");
 }

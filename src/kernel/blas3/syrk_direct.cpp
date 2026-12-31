@@ -8,7 +8,7 @@
 
 namespace mf::kernel {
 
-void syrk_direct(ColumnPanel<const double> x, PackedLower<> c) {
+void syrk_direct(PanelColumn<const double> x, PackedLower<> c) {
     const int                  n       = x.rows;
     const int                  k       = x.cols;
     const double* const* const columns = x.data;
@@ -46,7 +46,7 @@ void syrk_direct(ColumnPanel<const double> x, PackedLower<> c) {
     }
 }
 
-void syrk_direct(ColumnPanel<const double> x, const double* signs, PackedLower<> c) {
+void syrk_direct(PanelColumn<const double> x, const double* signs, PackedLower<> c) {
     const double* const* const columns = x.data;
     for (int r = 0; r < x.rows; ++r) {
         double* const target = c.row(r);

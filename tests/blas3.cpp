@@ -130,7 +130,7 @@ static void check_normalized(int m,int k,int origin) {
         suffix[j]=cols[j]+k-j;
     }
     const auto before=packed;
-    const mf::ColumnPanel<const double> x{suffix.data(),m-k,k};
+    const mf::PanelColumn<const double> x{suffix.data(),m-k,k};
     const mf::PackedLower<> trailing{packed.data(),origin+k};
     for (int variant=0;variant<3;++variant) {
         packed=before;

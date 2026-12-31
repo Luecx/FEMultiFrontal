@@ -12,8 +12,8 @@ bool extend_add(PackedLower<const double> child, std::span<const int> map, Packe
     return in_runs;
 }
 
-bool extend_add(RowPanel<const double> child, std::span<const int> rows, std::span<const int> columns,
-                RowPanel<double> parent) {
+bool extend_add(PanelRow<const double> child, std::span<const int> rows, std::span<const int> columns,
+                PanelRow<double> parent) {
     IndexRuns  runs;
     const bool in_runs = runs.split_if_long(columns);
     const int  n       = static_cast<int>(columns.size());

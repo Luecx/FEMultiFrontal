@@ -3,7 +3,7 @@
 #include "kernel/blas3/gemmt.h"
 #include "kernel/blas3/syrk.h"
 #include "kernel/lapack/ldlt_panel.h"
-#include "math/panel.h"
+#include "math/panel_lower.h"
 #include "solve/ldlt/front_elimination.h"
 
 #include <algorithm>
@@ -22,14 +22,14 @@ bool FrontElimination::eliminate_batch(int columns) {
     for (int j=0; j<columns; ++j) {
         scratch_.batch_columns[j]=scratch_.batch.data()+static_cast<std::size_t>(j)*rows;
     }
-    const ColumnPanel<double> batch{scratch_.batch_columns.data(),rows,columns};
+    const PanelLower<double> batch{scratch_.batch_columns.data(),rows,columns};
     const PackedLower lower = front_.lower();
     if (active_.back()-active_.front()+1==rows) {
         kernel::extract_panel({front_.values.data(),front_.origin+active_.front()},batch);
     } else {
         for (int r=0;r<rows;++r) {
             for (int j=0;j<columns && j<=r;++j) {
-                scratch_.batch_columns[j][r-j]=lower(active_[r],active_[j]);
+                batch(r,j)=lower(active_[r],active_[j]);
             }
         }
     }
