@@ -2,11 +2,11 @@
  * @file dense_pivot.h
  * @brief Dense symmetric rank-one/rank-two updates for dynamic LDLT fronts.
  *
- * PivotFactor owns pivot selection, scaling and active index sets. This module
+ * LDLTFactor owns pivot selection, scaling and active index sets. This module
  * subtracts one accepted pivot's correction from the packed lower triangle.
  * The panel kernel applies a sequence of accepted scalar corrections to an
  * inherited trailing front.
- * PivotFactor materializes candidate entries before threshold tests.
+ * LDLTFactor materializes candidate entries before threshold tests.
  */
 #pragma once
 

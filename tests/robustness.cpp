@@ -9,7 +9,8 @@
  * not modify pivot selection, delays, rank tolerances or arithmetic kernels.
  */
 #include "femf/factor.h"
-#include "femf/pivot_factor.h"
+#include "femf/ldlt_factor.h"
+#include "femf/lu_factor.h"
 #include "femf/ordering.h"
 
 #include <algorithm>
@@ -20,6 +21,7 @@
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 /**
@@ -35,9 +37,6 @@ int main() {
     int failures = 0;
     // Keep the reference path and the individual ablations independent of
     // changes to the tuned production switches.
-    mf::PivotFactor reference_settings;
-    reference_settings.block_size = 32;
-    reference_settings.supernode_size = 64;
     std::vector<int> thread_counts{1};
     thread_counts.push_back(4);
     auto check = [&](const std::string& name, int n, const std::vector<double>& dense,
@@ -65,98 +64,107 @@ int main() {
         if (incompatible) { std::fill(rhs.begin(), rhs.end(), 1.0); }
         for (int threads : thread_counts) {
             const auto symbolic = mf::Symbolic::analyze(matrix.ordering_graph(), threads);
-            auto factor = reference_settings;
-            factor.kind = symmetric ? mf::PivotFactor::Kind::Symmetric : mf::PivotFactor::Kind::General;
-            factor.threads = threads;
-            // This fixture is intentionally constructed to force a delayed
-            // candidate across a 32-wide supernode boundary. Keep that
-            // topology for the targeted delay test.
-            if (name == "delayed_across_supernode") {
-                factor.supernode_size = 32;
-            }
-            bool factored_ok = false;
-            try {
-                const auto begin = Clock::now();
-                factor.factorize(matrix, symbolic);
-                factored_ok = true;
-                const auto factored = Clock::now();
-                const auto x = factor.solve(rhs);
-                const auto solved = Clock::now();
+            auto check_factor = [&](auto factor) {
+                constexpr bool is_ldlt = std::is_same_v<std::decay_t<decltype(factor)>, mf::LDLTFactor>;
+                factor.threads = threads;
+                int  pivots2     = 0;
+                bool factored_ok = false;
+                try {
+                    const auto begin = Clock::now();
+                    factor.factorize(matrix, symbolic);
+                    factored_ok = true;
+                    const auto factored = Clock::now();
+                    const auto x = factor.solve(rhs);
+                    const auto solved = Clock::now();
 
-                // Compute residuals in long double from the original permuted A
-                std::vector<long double> ax(n, 0.0L), row_norm(n, 0.0L);
-                for (int c = 0; c < n; ++c) {
-                    for (auto p = matrix.ptr[c]; p < matrix.ptr[c + 1]; ++p) {
-                        ax[matrix.row[p]] += static_cast<long double>(matrix.value[p]) * x[c];
-                        row_norm[matrix.row[p]] += std::abs(static_cast<long double>(matrix.value[p]));
-                    }
-                }
-                long double r2 = 0.0L, b2 = 0.0L, rinf = 0.0L, binf = 0.0L, xinf = 0.0L;
-                for (int i = 0; i < n; ++i) {
-                    const long double r = ax[i] - rhs[i];
-                    r2 += r * r; b2 += static_cast<long double>(rhs[i]) * rhs[i];
-                    rinf = std::max(rinf, std::abs(r));
-                    binf = std::max(binf, std::abs(static_cast<long double>(rhs[i])));
-                    xinf = std::max(xinf, std::abs(static_cast<long double>(x[i])));
-                }
-                const long double anorm = *std::max_element(row_norm.begin(), row_norm.end());
-                const double residual = std::sqrt(r2 / std::max(b2, 1e-300L));
-                const double backward = rinf / std::max(anorm * xinf + binf, 1e-300L);
-                bool pass = !incompatible && factor.rank == expected_rank &&
-                                  std::isfinite(residual) && residual < 1e-8 && backward < 1e-8;
-                // Exercise alternative numerical panel widths, comparing
-                // rank, inertia and independent original-system residuals.
-                if (symmetric && !incompatible) {
-                    for (int width : {2,8,64,128}) {
-                        auto candidate=factor;
-                        candidate.block_size=width;
-                        candidate.factorize(matrix,symbolic);
-                        const auto ax=matrix.multiply(candidate.solve(rhs));
-                        long double nr2=0.0L, nb2=0.0L;
-                        for (int i=0;i<n;++i) {
-                            const long double e=static_cast<long double>(ax[i])-rhs[i];
-                            nr2+=e*e;
-                            nb2+=static_cast<long double>(rhs[i])*rhs[i];
-                        }
-                        const double res=std::sqrt(nr2/std::max(nb2,1e-300L));
-                        if (candidate.rank!=expected_rank ||
-                            candidate.positive_directions!=factor.positive_directions ||
-                            candidate.negative_directions!=factor.negative_directions ||
-                            !std::isfinite(res) || res>=1e-8 ||
-                            (name=="signed_batch_dense" && width>=8 &&
-                             candidate.normalized_panel_pivots==0)) {
-                            std::cerr << "Panel-width regression in " << name
-                                      << " width=" << width << " residual=" << res << '\n';
-                            pass=false;
+                    // Compute residuals in long double from the original permuted A
+                    std::vector<long double> ax(n, 0.0L), row_norm(n, 0.0L);
+                    for (int c = 0; c < n; ++c) {
+                        for (auto p = matrix.ptr[c]; p < matrix.ptr[c + 1]; ++p) {
+                            ax[matrix.row[p]] += static_cast<long double>(matrix.value[p]) * x[c];
+                            row_norm[matrix.row[p]] += std::abs(static_cast<long double>(matrix.value[p]));
                         }
                     }
+                    long double r2 = 0.0L, b2 = 0.0L, rinf = 0.0L, binf = 0.0L, xinf = 0.0L;
+                    for (int i = 0; i < n; ++i) {
+                        const long double r = ax[i] - rhs[i];
+                        r2 += r * r; b2 += static_cast<long double>(rhs[i]) * rhs[i];
+                        rinf = std::max(rinf, std::abs(r));
+                        binf = std::max(binf, std::abs(static_cast<long double>(rhs[i])));
+                        xinf = std::max(xinf, std::abs(static_cast<long double>(x[i])));
+                    }
+                    const long double anorm = *std::max_element(row_norm.begin(), row_norm.end());
+                    const double residual = std::sqrt(r2 / std::max(b2, 1e-300L));
+                    const double backward = rinf / std::max(anorm * xinf + binf, 1e-300L);
+                    bool pass = !incompatible && factor.rank == expected_rank &&
+                                      std::isfinite(residual) && residual < 1e-8 && backward < 1e-8;
+                    // Exercise alternative numerical panel widths, comparing
+                    // rank, inertia and independent original-system residuals.
+                    if constexpr (is_ldlt) if (!incompatible) {
+                        for (int width : {2,8,64,128}) {
+                            auto candidate=factor;
+                            candidate.block_size=width;
+                            candidate.factorize(matrix,symbolic);
+                            const auto ax=matrix.multiply(candidate.solve(rhs));
+                            long double nr2=0.0L, nb2=0.0L;
+                            for (int i=0;i<n;++i) {
+                                const long double e=static_cast<long double>(ax[i])-rhs[i];
+                                nr2+=e*e;
+                                nb2+=static_cast<long double>(rhs[i])*rhs[i];
+                            }
+                            const double res=std::sqrt(nr2/std::max(nb2,1e-300L));
+                            if (candidate.rank!=expected_rank ||
+                                candidate.positive_directions!=factor.positive_directions ||
+                                candidate.negative_directions!=factor.negative_directions ||
+                                !std::isfinite(res) || res>=1e-8 ||
+                                (name=="signed_batch_dense" && width>=8 &&
+                                 candidate.normalized_panel_pivots==0)) {
+                                std::cerr << "Panel-width regression in " << name
+                                          << " width=" << width << " residual=" << res << '\n';
+                                pass=false;
+                            }
+                        }
+                    }
+                    if constexpr (is_ldlt) {
+                        if (name.rfind("forced_2x2",0) == 0 && factor.two_by_two_pivots == 0) { pass = false; }
+                        // A supernode may eliminate a previously delayed scalar
+                        // candidate in the same assembled panel instead of passing it
+                        // to an explicit parent front. Require the same 2x2 pivot, but
+                        // count only delays that actually cross supernode boundaries.
+                        if (name.rfind("delayed_2x2",0) == 0 &&
+                            factor.two_by_two_pivots == 0) { pass = false; }
+                        if (name == "delayed_across_supernode" &&
+                            (factor.two_by_two_pivots == 0 || factor.delayed_candidates == 0)) { pass = false; }
+                        if (name == "forced_2x2_dense" &&
+                            (factor.positive_directions != n/2 || factor.negative_directions != n/2)) { pass = false; }
+                        if (name == "dense_null6" && factor.negative_directions != 0) { pass = false; }
+                        pivots2 = factor.two_by_two_pivots;
+                    }
+                    if (!pass) { ++failures; }
+                    std::cout << "case=" << name << " mode=" << (symmetric ? "ldlt" : "lu")
+                              << " threads=" << threads << " status=" << (pass ? "PASS" : "FAIL")
+                              << " n=" << n << " rank=" << factor.rank << " expected_rank=" << expected_rank
+                              << " pivots2=" << pivots2 << " delays=" << factor.delayed_candidates
+                              << " max_front=" << factor.maximum_front
+                              << " factor_s=" << seconds(begin, factored) << " solve_s=" << seconds(factored, solved)
+                              << " residual=" << residual << " backward_error=" << backward << '\n';
+                } catch (const std::exception& error) {
+                    const bool expected_rejection = incompatible && factored_ok;
+                    if (!expected_rejection) { ++failures; }
+                    std::cout << "case=" << name << " mode=" << (symmetric ? "ldlt" : "lu")
+                              << " threads=" << threads << " status=" << (expected_rejection ? "PASS_REJECT" : "FAIL")
+                              << " error=" << error.what() << '\n';
                 }
-                if (name.rfind("forced_2x2",0) == 0 && factor.two_by_two_pivots == 0) { pass = false; }
-                // A supernode may eliminate a previously delayed scalar
-                // candidate in the same assembled panel instead of passing it
-                // to an explicit parent front. Require the same 2x2 pivot, but
-                // count only delays that actually cross supernode boundaries.
-                if (name.rfind("delayed_2x2",0) == 0 &&
-                    factor.two_by_two_pivots == 0) { pass = false; }
-                if (name == "delayed_across_supernode" &&
-                    (factor.two_by_two_pivots == 0 || factor.delayed_candidates == 0)) { pass = false; }
-                if (name == "forced_2x2_dense" &&
-                    (factor.positive_directions != n/2 || factor.negative_directions != n/2)) { pass = false; }
-                if (name == "dense_null6" && factor.negative_directions != 0) { pass = false; }
-                if (!pass) { ++failures; }
-                std::cout << "case=" << name << " mode=" << (symmetric ? "ldlt" : "lu")
-                          << " threads=" << threads << " status=" << (pass ? "PASS" : "FAIL")
-                          << " n=" << n << " rank=" << factor.rank << " expected_rank=" << expected_rank
-                          << " pivots2=" << factor.two_by_two_pivots << " delays=" << factor.delayed_candidates
-                          << " max_front=" << factor.maximum_front
-                          << " factor_s=" << seconds(begin, factored) << " solve_s=" << seconds(factored, solved)
-                          << " residual=" << residual << " backward_error=" << backward << '\n';
-            } catch (const std::exception& error) {
-                const bool expected_rejection = incompatible && factored_ok;
-                if (!expected_rejection) { ++failures; }
-                std::cout << "case=" << name << " mode=" << (symmetric ? "ldlt" : "lu")
-                          << " threads=" << threads << " status=" << (expected_rejection ? "PASS_REJECT" : "FAIL")
-                          << " error=" << error.what() << '\n';
+            };
+            if (symmetric) {
+                mf::LDLTFactor factor;
+                factor.block_size = 32;
+                // The fixture forces a delayed candidate across a 32-wide
+                // supernode boundary. Keep that topology for the delay test.
+                factor.supernode_size = name == "delayed_across_supernode" ? 32 : 64;
+                check_factor(factor);
+            } else {
+                check_factor(mf::LUFactor{});
             }
 
             // Compare the fast Cholesky path on the same positive operators
@@ -213,7 +221,7 @@ int main() {
             }
             input.ptr.push_back(input.row.size());
         }
-        mf::PivotFactor factor;
+        mf::LDLTFactor factor;
         bool rejected = false;
         try {
             factor.factorize(input, mf::Symbolic::analyze(input.ordering_graph()));
