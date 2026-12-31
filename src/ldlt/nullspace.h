@@ -1,7 +1,8 @@
 #pragma once
 
+#include "memory.h"
+
 #include <cstddef>
-#include <vector>
 
 namespace mf {
 
@@ -18,7 +19,7 @@ struct Nullspace {
 
     // Orthonormal basis, one vector after the other, in the coordinates of the
     // matrix that was factorized
-    std::vector<double> basis;
+    memory::UninitializedValues basis;
 
     // Upper bounds of the largest eigenvalue counted as zero and of the next one,
     // both as magnitudes. A wide gap means that the dimension does not depend on the

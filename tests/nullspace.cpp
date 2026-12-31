@@ -7,9 +7,12 @@
  * some of them if only the pivots are counted.
  */
 #include "factor.h"
+#include "kernel/lapack/geqr.h"
 #include "kernel/lapack/gesvj.h"
 #include "kernel/lapack/orthonormalize.h"
+#include "ldlt/solve_deflated.h"
 #include "ordering.h"
+#include "pivot_factor.h"
 
 #include <algorithm>
 #include <array>
@@ -121,6 +124,76 @@ void check(const std::string& name, const mf::Matrix& input, int nullity) {
     }
 }
 
+// Tall matrices are factored in chunks of rows, and these again in chunks
+void check_tall(int threads) {
+    const int n = 60000;
+    const int k = 40;
+    std::vector<double> x(static_cast<std::size_t>(n) * k);
+    for (int j = 0; j < k; ++j) {
+        for (int i = 0; i < n; ++i) {
+            x[static_cast<std::size_t>(j) * n + i] = std::sin(0.01 * (j + 1) * i + j) * std::pow(10.0, -0.3 * j);
+        }
+    }
+    const auto product = [&](const double* a, const double* b, int rows) {
+        double sum = 0.0;
+        for (int i = 0; i < rows; ++i) { sum += a[i] * b[i]; }
+        return sum;
+    };
+    std::vector<double> r(k * k);
+    mf::kernel::geqr(n, k, x.data(), r.data(), threads);
+    auto q = x;
+    mf::kernel::orthonormalize(n, k, q.data(), threads);
+    for (int i = 0; i < k; ++i) {
+        const double* xi = x.data() + static_cast<std::size_t>(i) * n;
+        const double* qi = q.data() + static_cast<std::size_t>(i) * n;
+        double projection = 0.0;
+        for (int j = 0; j < k; ++j) {
+            const double* xj = x.data() + static_cast<std::size_t>(j) * n;
+            const double* qj = q.data() + static_cast<std::size_t>(j) * n;
+            const double size = std::sqrt(product(xi, xi, n) * product(xj, xj, n));
+            expect(std::abs(product(&r[i * k], &r[j * k], k) - product(xi, xj, n)) < 1e-12 * size, "geqr: R^T R = X^T X");
+            expect(std::abs(product(qi, qj, n) - (i == j)) < 1e-13, "tall orthonormalize: orthonormal columns");
+            if (j <= i) { projection += std::pow(product(qj, xi, n), 2); }
+            if (j > i) { expect(r[i * k + j] == 0.0, "geqr: upper triangle"); }
+        }
+        expect(std::abs(projection - product(xi, xi, n)) < 1e-11 * product(xi, xi, n), "tall orthonormalize: span");
+    }
+}
+
+// The solve with several right-hand sides must agree with the ordinary one
+void check_solve(const std::string& name, const mf::Matrix& input) {
+    const auto matrix = input.permute(mf::nested_dissection(input));
+    const auto full   = mf::GeneralMatrix::from_symmetric(matrix);
+    const auto plan   = mf::Symbolic::analyze(matrix);
+    for (int block : {2, 64}) {
+        mf::PivotFactor factor;
+        factor.block_size = block;
+        factor.factorize(full, plan);
+        expect(factor.rank == matrix.n, name + ": regular matrix");
+        std::vector<double> work(static_cast<std::size_t>(matrix.n) * mf::solve_lanes);
+        std::vector<std::vector<double>> expected;
+        for (int l = 0; l < mf::solve_lanes; ++l) {
+            std::vector<double> rhs(matrix.n);
+            for (int i = 0; i < matrix.n; ++i) {
+                rhs[i] = std::cos(0.4 * i * (l + 1));
+                work[static_cast<std::size_t>(i) * mf::solve_lanes + l] = rhs[i] * factor.row_scale[i];
+            }
+            expected.push_back(factor.solve(rhs));
+        }
+        mf::solve_deflated(factor, {}, 1.0, work.data());
+        for (int l = 0; l < mf::solve_lanes; ++l) {
+            double largest = 0.0;
+            double error = 0.0;
+            for (int i = 0; i < matrix.n; ++i) {
+                const double x = work[static_cast<std::size_t>(i) * mf::solve_lanes + l] * factor.column_scale[i];
+                largest = std::max(largest, std::abs(expected[l][i]));
+                error   = std::max(error, std::abs(x - expected[l][i]));
+            }
+            expect(error <= 1e-10 * largest, name + ": solve with several right-hand sides");
+        }
+    }
+}
+
 void check_kernels() {
     // Almost dependent columns
     const int n = 150;
@@ -173,6 +246,10 @@ void check_kernels() {
 
 int main() {
     check_kernels();
+    check_tall(1);
+#ifdef _OPENMP
+    check_tall(4);
+#endif
     check("free body", free_body(5), 6);
 
     // Rounded entries, as in a matrix file with few digits
@@ -184,6 +261,12 @@ int main() {
     auto fixed = free_body(4);
     for (int c = 0; c < fixed.n; ++c) { fixed.value[fixed.ptr[c]] += 1.0; }
     check("supported body", fixed, 0);
+    check_solve("supported body", fixed);
+
+    // Indefinite with 1x1 and 2x2 pivots
+    auto indefinite = free_body(4);
+    for (int c = 0; c < indefinite.n; ++c) { indefinite.value[indefinite.ptr[c]] = c % 3 ? 0.0 : (c % 2 ? 0.5 : -0.7); }
+    check_solve("indefinite", indefinite);
 
     // Large nullspace: 320 separate chains of springs, and 320 variables
     // without any entry

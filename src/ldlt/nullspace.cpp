@@ -1,14 +1,17 @@
 #include "ldlt/nullspace.h"
 
+#include "kernel/blas3/gemm.h"
+#include "kernel/lapack/geqr.h"
 #include "kernel/lapack/gesvj.h"
 #include "kernel/lapack/householder.h"
 #include "kernel/lapack/orthonormalize.h"
+#include "kernel/parallel_for.h"
+#include "ldlt/solve_deflated.h"
 #include "pivot_factor.h"
 
 #include <algorithm>
 #include <chrono>
 #include <cmath>
-#include <exception>
 #include <new>
 #include <random>
 #include <stdexcept>
@@ -30,7 +33,7 @@ constexpr double deflated_pivot = 1e-6;
 struct Block {
     int n;
     int k = 0;
-    std::vector<double> value = {};
+    memory::UninitializedValues value = {};
 
     double*       col(int j)       { return value.data() + static_cast<std::size_t>(j) * n; }
     const double* col(int j) const { return value.data() + static_cast<std::size_t>(j) * n; }
@@ -40,26 +43,8 @@ struct Block {
     }
 };
 
-// Run body(j) for all columns. An exception must not leave the parallel region.
-template<class Body>
-void for_columns(int k, int threads, const Body& body) {
-    std::exception_ptr failure;
-#ifdef _OPENMP
-#pragma omp parallel for schedule(dynamic) num_threads(threads) if (threads > 1)
-#endif
-    for (int j = 0; j < k; ++j) {
-        try {
-            body(j);
-        } catch (...) {
-#ifdef _OPENMP
-#pragma omp critical(mf_nullspace_failure)
-#endif
-            { if (!failure) { failure = std::current_exception(); } }
-        }
-    }
-    static_cast<void>(threads);
-    if (failure) { std::rethrow_exception(failure); }
-}
+// Rows that one thread works on at a time
+constexpr int row_tile = 4096;
 
 class InverseIteration {
 public:
@@ -91,7 +76,7 @@ public:
                 previous = -1;
                 continue;
             }
-            if (dimension == previous) {
+            if (dimension == previous || clear_gap()) {
                 result.dimension = dimension;
                 break;
             }
@@ -106,7 +91,6 @@ private:
     int                n_;
     double             tolerance_;
     std::vector<int>   deflated_;
-    std::mt19937_64    random_{1};
     Block              x_;  // orthonormal iterates
     Block              ax_; // S A S * x
 
@@ -127,46 +111,115 @@ private:
         const int first = x_.k;
         x_.resize(first + count);
         ax_.resize(first + count);
-        for (int j = first; j < x_.k; ++j) {
-            for (int i = 0; i < n_; ++i) {
-                x_.col(j)[i] = static_cast<double>(random_() >> 11) * 0x1.0p-52 - 1.0;
-            }
-        }
+        kernel::parallel_for(count, factor_.threads, [&](int c) {
+            std::mt19937_64 random(first + c + 1);
+            double* column = x_.col(first + c);
+            for (int i = 0; i < n_; ++i) { column[i] = static_cast<double>(random() >> 11) * 0x1.0p-52 - 1.0; }
+        });
     }
 
     // One inverse iteration for the undecided columns
     void step() {
-        for_columns(undecided(), factor_.threads, [&](int c) {
-            double* column = x_.col(locked_ + c);
-            const auto z = factor_.solve_deflated({column, column + n_}, deflated_,
-                                                  deflated_pivot * tolerance_);
-            std::copy(z.begin(), z.end(), column);
-            remove_locked(column);
-        });
+        solve();
+        if (locked_ > 0) { remove_locked(); }
         // Remove the locked directions again from the orthonormal columns. The
         // inverse amplifies them so much that once is not enough.
         kernel::orthonormalize(n_, undecided(), x_.col(locked_), factor_.threads);
         if (locked_ > 0) {
-            for_columns(undecided(), factor_.threads, [&](int c) { remove_locked(x_.col(locked_ + c)); });
+            remove_locked();
             kernel::orthonormalize(n_, undecided(), x_.col(locked_), factor_.threads);
         }
-        for_columns(undecided(), factor_.threads, [&](int c) {
-            const double* column = x_.col(locked_ + c);
-            std::vector<double> y(n_);
-            for (int i = 0; i < n_; ++i) { y[i] = factor_.column_scale[i] * column[i]; }
-            const auto z = factor_.matrix->multiply(y);
-            for (int i = 0; i < n_; ++i) { ax_.col(locked_ + c)[i] = factor_.row_scale[i] * z[i]; }
+        multiply();
+    }
+
+    int groups() const { return (undecided() + solve_lanes - 1) / solve_lanes; }
+
+    // Column l of a group of undecided columns. The last group may be smaller.
+    int column(int group, int l) const {
+        const int j = locked_ + group * solve_lanes + l;
+        return j < x_.k ? j : -1;
+    }
+
+    // Apply the inverse to groups of columns, with their entries side by side
+    void solve() {
+        kernel::parallel_for(groups(), factor_.threads, [&](int group) {
+            memory::UninitializedValues work(static_cast<std::size_t>(n_) * solve_lanes);
+            for (int i = 0; i < n_; i += row_tile) {
+                const int end = std::min(n_, i + row_tile);
+                for (int l = 0; l < solve_lanes; ++l) {
+                    const int j = column(group, l);
+                    for (int r = i; r < end; ++r) {
+                        work[static_cast<std::size_t>(r) * solve_lanes + l] = j < 0 ? 0.0 : x_.col(j)[r];
+                    }
+                }
+            }
+            solve_deflated(factor_, deflated_, deflated_pivot * tolerance_, work.data());
+            for (int i = 0; i < n_; i += row_tile) {
+                const int end = std::min(n_, i + row_tile);
+                for (int l = 0; l < solve_lanes; ++l) {
+                    const int j = column(group, l);
+                    if (j < 0) { break; }
+                    for (int r = i; r < end; ++r) { x_.col(j)[r] = work[static_cast<std::size_t>(r) * solve_lanes + l]; }
+                }
+            }
         });
     }
 
-    // Subtract the projection of y on the locked columns, twice for accuracy
-    void remove_locked(double* y) const {
-        for (int pass = 0; pass < 2; ++pass) {
-            for (int j = 0; j < locked_; ++j) {
-                const double* q = x_.col(j);
-                kernel::qr_axpy(n_, -kernel::qr_dot(n_, q, y), q, y);
-            }
+    // ax = S A S x. The matrix is symmetric, so its columns are also its rows
+    // and the threads can share the rows.
+    void multiply() {
+        const auto& a = *factor_.matrix;
+        const int tiles = (n_ + row_tile - 1) / row_tile;
+        memory::UninitializedValues scaled(static_cast<std::size_t>(n_) * solve_lanes);
+        for (int group = 0; group < groups(); ++group) {
+            kernel::parallel_for(tiles, factor_.threads, [&](int tile) {
+                const int end = std::min(n_, (tile + 1) * row_tile);
+                for (int l = 0; l < solve_lanes; ++l) {
+                    const int j = column(group, l);
+                    for (int r = tile * row_tile; r < end; ++r) {
+                        scaled[static_cast<std::size_t>(r) * solve_lanes + l] =
+                            j < 0 ? 0.0 : factor_.column_scale[r] * x_.col(j)[r];
+                    }
+                }
+            });
+            kernel::parallel_for(tiles, factor_.threads, [&](int tile) {
+                const int end = std::min(n_, (tile + 1) * row_tile);
+                for (int r = tile * row_tile; r < end; ++r) {
+                    double sum[solve_lanes] = {};
+                    for (std::size_t p = a.ptr[r]; p < a.ptr[r + 1]; ++p) {
+                        const double* source = scaled.data() + static_cast<std::size_t>(a.row[p]) * solve_lanes;
+                        for (int l = 0; l < solve_lanes; ++l) { sum[l] += a.value[p] * source[l]; }
+                    }
+                    for (int l = 0; l < solve_lanes; ++l) {
+                        const int j = column(group, l);
+                        if (j >= 0) { ax_.col(j)[r] = factor_.row_scale[r] * sum[l]; }
+                    }
+                }
+            });
         }
+    }
+
+    // Whether a further iteration is unnecessary: the next singular values are too
+    // far away from the tolerance to fall below it. A direction counted as zero
+    // is certain anyway, but should be accurate enough to show the gap.
+    bool clear_gap() const {
+        return locked_value_ <= 0.1 * tolerance_ &&
+               std::none_of(values_.begin(), values_.end(), [&](double value) {
+                   return value > 0.1 * tolerance_ && value < 1e3 * tolerance_;
+               });
+    }
+
+    // Subtract the projection on the locked columns, twice for accuracy
+    void remove_locked() {
+        kernel::parallel_for(undecided(), factor_.threads, [&](int c) {
+            double* y = x_.col(locked_ + c);
+            for (int pass = 0; pass < 2; ++pass) {
+                for (int j = 0; j < locked_; ++j) {
+                    const double* q = x_.col(j);
+                    kernel::qr_axpy(n_, -kernel::qr_dot(n_, q, y), q, y);
+                }
+            }
+        });
     }
 
     // Move columns with a tiny residual to the locked ones. All of them together
@@ -185,16 +238,18 @@ private:
         }
     }
 
-    // Singular values of S A S on the span of the undecided columns. They are
+    // Singular values of S A S on the span of the undecided columns, computed
+    // from the small triangular factor of ax. They are
     // never smaller than those of the whole matrix, so no direction is counted
     // that is not there. Eigenvalues of the projected matrix do not have this
     // property: a positive and a negative one can cancel to zero.
     void project() {
         const int size = undecided();
-        std::vector<double> image(ax_.col(locked_), ax_.col(locked_) + static_cast<std::size_t>(size) * n_);
+        std::vector<double> r(static_cast<std::size_t>(size) * size);
         values_.resize(size);
-        vectors_.resize(static_cast<std::size_t>(size) * size);
-        kernel::gesvj(n_, size, image.data(), values_.data(), vectors_.data());
+        vectors_.resize(r.size());
+        kernel::geqr(n_, size, ax_.col(locked_), r.data(), factor_.threads);
+        kernel::gesvj(size, size, r.data(), values_.data(), vectors_.data());
         zero_.clear();
         for (int j = 0; j < size; ++j) {
             if (values_[j] <= tolerance_) { zero_.push_back(j); }
@@ -212,17 +267,28 @@ private:
             }
         }
         const int size = undecided();
-        result.basis.assign(static_cast<std::size_t>(n_) * result.dimension, 0.0);
-        for (int j = 0; j < result.dimension; ++j) {
-            double* out = result.basis.data() + static_cast<std::size_t>(j) * n_;
-            if (j < locked_) {
-                std::copy_n(x_.col(j), n_, out);
-            } else {
-                const double* weight = vectors_.data() + static_cast<std::size_t>(zero_[j - locked_]) * size;
-                for (int c = 0; c < size; ++c) { kernel::qr_axpy(n_, weight[c], x_.col(locked_ + c), out); }
-            }
-            for (int i = 0; i < n_; ++i) { out[i] *= factor_.column_scale[i]; }
+        const int found = static_cast<int>(zero_.size());
+        std::vector<double> weights(static_cast<std::size_t>(size) * found);
+        for (int j = 0; j < found; ++j) {
+            std::copy_n(vectors_.data() + static_cast<std::size_t>(zero_[j]) * size, size,
+                        weights.data() + static_cast<std::size_t>(j) * size);
         }
+        result.basis.resize(static_cast<std::size_t>(n_) * result.dimension);
+        kernel::parallel_for((n_ + row_tile - 1) / row_tile, factor_.threads, [&](int tile) {
+            const int first = tile * row_tile;
+            const int rows  = std::min(row_tile, n_ - first);
+            for (int j = 0; j < locked_; ++j) {
+                std::copy_n(x_.col(j) + first, rows, result.basis.data() + static_cast<std::size_t>(j) * n_ + first);
+            }
+            if (found > 0) {
+                kernel::gemm(rows, found, size, x_.col(locked_) + first, n_, weights.data(), size,
+                             result.basis.data() + static_cast<std::size_t>(locked_) * n_ + first, n_);
+            }
+            for (int j = 0; j < result.dimension; ++j) {
+                double* out = result.basis.data() + static_cast<std::size_t>(j) * n_;
+                for (int i = first; i < first + rows; ++i) { out[i] *= factor_.column_scale[i]; }
+            }
+        });
         kernel::orthonormalize(n_, result.dimension, result.basis.data(), factor_.threads);
     }
 };

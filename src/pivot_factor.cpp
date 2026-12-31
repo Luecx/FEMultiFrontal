@@ -425,14 +425,6 @@ std::vector<int> PivotFactor::deflated_variables() const {
     return result;
 }
 
-std::vector<double> PivotFactor::solve_deflated(std::vector<double> y,const std::vector<int>& deflated,double pivot) const {
-    std::vector<double> x(matrix->n,0.0);
-    forward_symmetric(0,packed_blocks.size(),y.data());
-    for (int i:deflated) { x[i]=y[i]/pivot; }
-    backward_symmetric(0,packed_blocks.size(),y.data(),x.data());
-    return x;
-}
-
 /**
  * Solve the numerical block factors and check the original unscaled equations.
  *
