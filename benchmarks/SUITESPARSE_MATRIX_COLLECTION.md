@@ -58,8 +58,9 @@ Download one time only (shared among all solvers):
 ```bash
 python benchmarks/benchmark_suitesparse.py --solver qr --set dev --download-only
 ```
-Cache defaults to `benchmark/suitesparse/<group>/<name>.mtx`, override
-with `--cache /path/to/cache`. `--offline` prohibits downloads.
+Cache defaults to `/tmp/<user>-femf/matrices/<group>/<name>.mtx`, override
+with `--cache /path/to/cache`. Matrices are downloaded again if the system
+cleans `/tmp`. `--offline` prohibits downloads.
 Official Matrix Market archives are requested sequentially, following
 redirects from the collection; only the named regular matrix member
 is copied, atomically. No archive extraction of arbitrary paths.

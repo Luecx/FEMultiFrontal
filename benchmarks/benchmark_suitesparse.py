@@ -2,6 +2,7 @@
 """Versioned SuiteSparse collection benchmark. Python standard library only."""
 import argparse
 import csv
+import getpass
 import hashlib
 import json
 import math
@@ -317,7 +318,8 @@ def main():
     p.add_argument("--max-gflops", type=float, default=150)
     p.add_argument("--timeout", type=float, default=30, help="Preflight limit; numeric process gets repeat times this budget")
     p.add_argument("--memory-gib", type=float, default=12, help="Virtual address space per child; 0 disables")
-    p.add_argument("--cache", type=Path, default=ROOT / "benchmark/suitesparse")
+    p.add_argument("--cache", type=Path, default=Path("/tmp") / f"{getpass.getuser()}-femf" / "matrices",
+                   help="Matrix cache directory (default: %(default)s)")
     p.add_argument("--base-url", default=BASE_URL)
     p.add_argument("--binary", type=Path, default=ROOT / "build/native-omp/mfsolve")
     p.add_argument("--spqr", type=Path, help="Optional external spqr_bench executable")
