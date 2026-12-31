@@ -1,8 +1,8 @@
 // Exercise the shared solve engine with large enough factors to activate it.
 // Four dense branches provide >100k stored coefficients without a large test.
-#include "factor.h"
-#include "general_matrix.h"
-#include "symbolic.h"
+#include "femf/factor.h"
+#include "femf/general_matrix.h"
+#include "femf/symbolic.h"
 
 #include <omp.h>
 #include <algorithm>

@@ -6,7 +6,7 @@
  * update index becomes its parent pivot. This mirrors numerical extend-add and
  * avoids explicit clique insertion into a mutable elimination graph.
  */
-#include "symbolic.h"
+#include "femf/symbolic.h"
 
 #include <algorithm>
 #include <numeric>

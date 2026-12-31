@@ -1,6 +1,6 @@
 /** Versioned little-endian CSC file I/O. No numeric or symbolic solver state. */
-#include "matrix.h"
-#include "general_matrix.h"
+#include "femf/matrix.h"
+#include "femf/general_matrix.h"
 #include "math/packed_lower.h"
 
 #include <array>

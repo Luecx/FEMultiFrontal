@@ -1,6 +1,6 @@
 #pragma once
 
-#include "ldlt/pivot_panel.h"
+#include "solve/ldlt/pivot_panel.h"
 #include "math/packed_lower.h"
 
 #include <array>

@@ -18,7 +18,7 @@
  */
 #pragma once
 
-#include "matrix.h"
+#include "femf/matrix.h"
 
 namespace mf {
 class Profile;

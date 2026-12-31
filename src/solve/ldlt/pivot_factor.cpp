@@ -8,10 +8,10 @@
  * upward. This preserves multifrontal ownership under independent LU row/column
  * choices and symmetric two-variable pivots.
  */
-#include "pivot_factor.h"
-#include "profile.h"
-#include "solve_engine.h"
-#include "blocked_ldlt.h"
+#include "femf/pivot_factor.h"
+#include "femf/profile.h"
+#include "solve/engine/solve_engine.h"
+#include "solve/ldlt/blocked_ldlt.h"
 #include "kernel/assembly/extend_add.h"
 #include "kernel/blas1/amax.h"
 #include "kernel/blas1/axpy_indexed.h"
@@ -19,7 +19,7 @@
 #include "kernel/blas2/ger.h"
 #include "kernel/blas2/trsv_panel.h"
 #include "math/pivot_root.h"
-#include "multifrontal_engine.h"
+#include "solve/engine/multifrontal_engine.h"
 
 #include <algorithm>
 #include <cmath>

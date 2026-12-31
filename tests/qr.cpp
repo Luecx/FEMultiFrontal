@@ -1,7 +1,7 @@
-#include "qr_factor.h"
-#include "profile.h"
+#include "femf/qr_factor.h"
+#include "femf/profile.h"
 #include "kernel/lapack/householder.h"
-#include "factor.h"
+#include "femf/factor.h"
 #include <algorithm>
 #include <cmath>
 #include <cstdio>

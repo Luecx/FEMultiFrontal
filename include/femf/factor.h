@@ -8,13 +8,13 @@
  */
 #pragma once
 
-#include "symbolic.h"
-#include "memory.h"
-#include "factor_options.h"
-#include "pivot_factor.h"
-#include "profile.h"
-#include "solve_plan.h"
-#include "qr_factor.h"
+#include "femf/symbolic.h"
+#include "femf/detail/memory.h"
+#include "femf/factor_options.h"
+#include "femf/pivot_factor.h"
+#include "femf/profile.h"
+#include "femf/detail/solve_plan.h"
+#include "femf/qr_factor.h"
 
 namespace mf {
 

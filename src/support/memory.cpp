@@ -4,7 +4,7 @@
  *
  * Numerical buffers use normal free-compatible POSIX allocations.
  */
-#include "memory.h"
+#include "femf/detail/memory.h"
 
 #include <cstdlib>
 #include <limits>

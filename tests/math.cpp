@@ -4,7 +4,7 @@
  */
 #include "math/finite.h"
 #include "math/packed_lower.h"
-#include "math/pivot_block.h"
+#include "femf/detail/pivot_block.h"
 #include "math/pivot_root.h"
 
 #include <array>

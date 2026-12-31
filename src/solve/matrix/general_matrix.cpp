@@ -6,7 +6,7 @@
  * construction alone uses a symmetric structural union. Duplicate input
  * coordinates are summed before compression; normal equations are never formed.
  */
-#include "general_matrix.h"
+#include "femf/general_matrix.h"
 
 #include <algorithm>
 #include <charconv>

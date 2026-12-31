@@ -6,7 +6,7 @@
  * halves. SYMMETRIC input supplies one triangle. Duplicate coordinates are
  * summed before compression. No solver or FEMaster types are required.
  */
-#include "matrix.h"
+#include "femf/matrix.h"
 
 #include <algorithm>
 #include <charconv>

@@ -2,7 +2,7 @@
  * @file pivot_candidates.cpp
  * @brief Compares PivotCandidates with a dense matrix that is updated after every pivot.
  */
-#include "ldlt/pivot_candidates.h"
+#include "solve/ldlt/pivot_candidates.h"
 
 #include <algorithm>
 #include <cmath>

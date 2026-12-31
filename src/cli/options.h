@@ -1,7 +1,7 @@
 #pragma once
 
 #include "cli/report.h"
-#include "factor_options.h"
+#include "femf/factor_options.h"
 
 #include <string>
 

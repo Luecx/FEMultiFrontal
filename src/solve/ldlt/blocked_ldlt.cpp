@@ -8,24 +8,24 @@
  * boundaries. Unstable fully-summed candidates are passed to parent fronts.
  * There is no Cholesky, diagonal shift, or positive-definiteness shortcut.
  */
-#include "blocked_ldlt.h"
-#include "pivot_factor.h"
-#include "profile.h"
-#include "memory.h"
+#include "solve/ldlt/blocked_ldlt.h"
+#include "femf/pivot_factor.h"
+#include "femf/profile.h"
+#include "femf/detail/memory.h"
 #include "math/finite.h"
 #include "math/packed_lower.h"
 #include "math/panel.h"
-#include "math/pivot_block.h"
+#include "femf/detail/pivot_block.h"
 #include "math/pivot_root.h"
-#include "multifrontal_engine.h"
-#include "solve_engine.h"
+#include "solve/engine/multifrontal_engine.h"
+#include "solve/engine/solve_engine.h"
 #include "kernel/assembly/extend_add.h"
 #include "kernel/assembly/extract_panel.h"
 #include "kernel/blas3/gemmt.h"
 #include "kernel/blas3/syrk.h"
 #include "kernel/lapack/ldlt_panel.h"
-#include "ldlt/pivot_candidates.h"
-#include "ldlt/pivot_panel.h"
+#include "solve/ldlt/pivot_candidates.h"
+#include "solve/ldlt/pivot_panel.h"
 
 #include <algorithm>
 #include <array>

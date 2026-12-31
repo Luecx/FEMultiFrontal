@@ -27,8 +27,8 @@
  * @see Matrix
  * @see Symbolic
  */
-#include "ordering.h"
-#include "profile.h"
+#include "femf/ordering.h"
+#include "femf/profile.h"
 
 #include <algorithm>
 #include <array>

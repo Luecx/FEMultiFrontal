@@ -8,12 +8,12 @@
  */
 #pragma once
 
-#include "factor_options.h"
-#include "math/pivot_block.h"
-#include "memory.h"
-#include "general_matrix.h"
-#include "symbolic.h"
-#include "solve_plan.h"
+#include "femf/factor_options.h"
+#include "femf/detail/pivot_block.h"
+#include "femf/detail/memory.h"
+#include "femf/general_matrix.h"
+#include "femf/symbolic.h"
+#include "femf/detail/solve_plan.h"
 
 #include <array>
 #include <cstddef>

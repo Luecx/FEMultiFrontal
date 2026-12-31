@@ -8,7 +8,7 @@
  * supports portable builds, while AVX2/FMA handles full tiles without changing
  * pivot order or introducing a positive-definiteness assumption.
  */
-#include "dense_pivot.h"
+#include "solve/ldlt/dense_pivot.h"
 
 #include <algorithm>
 #include <cmath>

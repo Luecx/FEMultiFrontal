@@ -8,8 +8,8 @@
  */
 #pragma once
 
-#include "matrix.h"
-#include "memory.h"
+#include "femf/matrix.h"
+#include "femf/detail/memory.h"
 
 namespace mf {
 

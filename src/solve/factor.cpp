@@ -10,11 +10,11 @@
  * experiment adds neither relaxed fill nor physical DOF grouping, and retains
  * the raw dense kernels and multifrontal contribution-tree architecture.
  */
-#include "factor.h"
-#include "solve_engine.h"
+#include "femf/factor.h"
+#include "solve/engine/solve_engine.h"
 #include "kernel/blas1/axpy_indexed.h"
 #include "kernel/blas1/dot_indexed.h"
-#include "multifrontal_engine.h"
+#include "solve/engine/multifrontal_engine.h"
 #include "kernel/assembly/add_panel.h"
 #include "kernel/assembly/extend_add_row.h"
 #include "kernel/blas2/trsv_panel.h"

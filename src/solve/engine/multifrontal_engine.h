@@ -1,7 +1,7 @@
 #pragma once
 
-#include "symbolic.h"
-#include "memory.h"
+#include "femf/symbolic.h"
+#include "femf/detail/memory.h"
 #include "math/packed_lower.h"
 #include <cstddef>
 #include <algorithm>

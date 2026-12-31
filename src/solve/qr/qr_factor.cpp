@@ -1,7 +1,7 @@
-#include "qr_factor.h"
-#include "profile.h"
+#include "femf/qr_factor.h"
+#include "femf/profile.h"
 #include "kernel/lapack/householder.h"
-#include "multifrontal_engine.h"
+#include "solve/engine/multifrontal_engine.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>

@@ -4,12 +4,12 @@
  */
 #include "cli/options.h"
 #include "cli/report.h"
-#include "factor.h"
-#include "general_matrix.h"
-#include "matrix.h"
-#include "ordering.h"
-#include "profile.h"
-#include "symbolic.h"
+#include "femf/factor.h"
+#include "femf/general_matrix.h"
+#include "femf/matrix.h"
+#include "femf/ordering.h"
+#include "femf/profile.h"
+#include "femf/symbolic.h"
 
 #include <algorithm>
 #include <cmath>

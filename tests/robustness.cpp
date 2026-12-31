@@ -8,9 +8,9 @@
  * not by comparison with a nonunique manufactured solution. This observer does
  * not modify pivot selection, delays, rank tolerances or arithmetic kernels.
  */
-#include "factor.h"
-#include "pivot_factor.h"
-#include "ordering.h"
+#include "femf/factor.h"
+#include "femf/pivot_factor.h"
+#include "femf/ordering.h"
 
 #include <algorithm>
 #include <chrono>

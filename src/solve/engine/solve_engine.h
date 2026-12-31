@@ -1,8 +1,8 @@
 #pragma once
 
-#include "memory.h"
-#include "solve_plan.h"
-#include "symbolic.h"
+#include "femf/detail/memory.h"
+#include "femf/detail/solve_plan.h"
+#include "femf/symbolic.h"
 
 #include <algorithm>
 #include <cstddef>

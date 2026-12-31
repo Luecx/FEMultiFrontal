@@ -6,7 +6,7 @@
  * and indefinite 2-by-2 D blocks. Tests cover SIMD boundaries, active-index
  * holes, zero multipliers and untouched entries in packed storage.
  */
-#include "dense_pivot.h"
+#include "solve/ldlt/dense_pivot.h"
 
 #include <algorithm>
 #include <array>
