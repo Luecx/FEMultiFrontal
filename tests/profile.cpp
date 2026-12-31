@@ -1,8 +1,8 @@
 // All methods write their measurements into the same struct, with any number of threads
-#include "factor.h"
-#include "general_matrix.h"
-#include "ordering.h"
-#include "profile.h"
+#include "femf/factor.h"
+#include "femf/general_matrix.h"
+#include "femf/ordering.h"
+#include "femf/profile.h"
 
 #include <cmath>
 #include <iostream>

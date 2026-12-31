@@ -5,7 +5,8 @@
 #
 # The solver is the static library FEMultiFrontal::femultifrontal. In another
 # CMake project it can be added with FetchContent or add_subdirectory. Then only
-# the library is built, and no setting of that project is changed.
+# the library is built, and no setting of that project is changed. Its headers
+# are in include/femf, for example #include <femf/factor.h>.
 cmake_minimum_required(VERSION 3.21)
 project(FEMultiFrontal LANGUAGES CXX)
 
@@ -30,11 +31,11 @@ target_compile_options(femultifrontal_flags INTERFACE
     $<$<BOOL:${FEMULTIFRONTAL_NATIVE}>:-march=native -mtune=native>)
 
 file(GLOB FEMULTIFRONTAL_SOURCES CONFIGURE_DEPENDS
-    src/*.cpp src/ldlt/*.cpp src/kernel/*/*.cpp)
+    src/analysis/*.cpp src/analysis/ordering/*.cpp src/kernel/*/*.cpp src/solve/*.cpp src/solve/*/*.cpp src/support/*.cpp)
 add_library(femultifrontal STATIC ${FEMULTIFRONTAL_SOURCES})
 add_library(FEMultiFrontal::femultifrontal ALIAS femultifrontal)
 target_compile_features(femultifrontal PUBLIC cxx_std_20)
-target_include_directories(femultifrontal PUBLIC src)
+target_include_directories(femultifrontal PUBLIC include PRIVATE src)
 target_link_libraries(femultifrontal PRIVATE $<BUILD_INTERFACE:femultifrontal_flags>)
 if(FEMULTIFRONTAL_LINK_OPENMP)
     target_link_libraries(femultifrontal PUBLIC OpenMP::OpenMP_CXX)
@@ -43,6 +44,7 @@ endif()
 if(FEMULTIFRONTAL_BUILD_MFSOLVE)
     file(GLOB MFSOLVE_SOURCES CONFIGURE_DEPENDS src/cli/*.cpp)
     add_executable(mfsolve ${MFSOLVE_SOURCES})
+    target_include_directories(mfsolve PRIVATE src)
     target_link_libraries(mfsolve PRIVATE femultifrontal femultifrontal_flags OpenMP::OpenMP_CXX)
 endif()
 
@@ -52,6 +54,7 @@ if(FEMULTIFRONTAL_BUILD_TESTS)
     foreach(source IN LISTS TEST_SOURCES)
         get_filename_component(name ${source} NAME_WE)
         add_executable(test_${name} ${source})
+        target_include_directories(test_${name} PRIVATE src)
         target_link_libraries(test_${name} PRIVATE femultifrontal femultifrontal_flags OpenMP::OpenMP_CXX)
         add_test(NAME ${name} COMMAND test_${name} WORKING_DIRECTORY ${PROJECT_SOURCE_DIR})
     endforeach()

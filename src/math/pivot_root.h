@@ -1,7 +1,7 @@
 #pragma once
 
-#include "pivot_block.h"
-#include "finite.h"
+#include "femf/detail/pivot_block.h"
+#include "math/finite.h"
 
 #include <array>
 #include <cmath>

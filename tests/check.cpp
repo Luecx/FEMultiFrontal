@@ -6,8 +6,8 @@
  * separator ordering and branch assembly. Disconnected and indefinite systems
  * cover elimination forests and the no-pivoting SPD contract.
  */
-#include "factor.h"
-#include "ordering.h"
+#include "femf/factor.h"
+#include "femf/ordering.h"
 #include "kernel/lapack/potrf.h"
 #include "kernel/blas2/trsv_panel.h"
 #include "kernel/blas3/syrk.h"

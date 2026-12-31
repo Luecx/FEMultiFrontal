@@ -1,8 +1,8 @@
 // Exercise the shared solve engine with large enough factors to activate it.
 // Four dense branches provide >100k stored coefficients without a large test.
-#include "factor.h"
-#include "general_matrix.h"
-#include "symbolic.h"
+#include "femf/factor.h"
+#include "femf/general_matrix.h"
+#include "femf/symbolic.h"
 
 #include <omp.h>
 #include <algorithm>
@@ -71,7 +71,7 @@ void test_case(Case kind,int threads) {
     const auto full=mf::GeneralMatrix::from_symmetric(a);
     const auto symbolic=mf::Symbolic::analyze(a,threads);
 
-    mf::PivotFactor ldlt;
+    mf::LDLTFactor ldlt;
     ldlt.threads=threads;
     ldlt.block_size=32;
     ldlt.supernode_size=32;
@@ -165,8 +165,7 @@ void test_unsymmetric(const std::vector<int>& counts) {
     for (int i=0;i<a.n;++i) { exact[i]=std::sin(0.071*(i+1)); }
     const auto rhs=a.multiply(exact);
     for (int threads:counts) {
-        mf::PivotFactor lu;
-        lu.kind=mf::PivotFactor::Kind::General;
+        mf::LUFactor lu;
         lu.threads=threads;
         lu.factorize(a,symbolic);
         const auto x=lu.solve(rhs);
@@ -178,8 +177,7 @@ void test_unsymmetric(const std::vector<int>& counts) {
     // An error inside a task has to reach the caller
     a.value[a.ptr[1]]=std::nan("");
     for (int threads:counts) {
-        mf::PivotFactor lu;
-        lu.kind=mf::PivotFactor::Kind::General;
+        mf::LUFactor lu;
         lu.threads=threads;
         bool rejected=false;
         try { lu.factorize(a,symbolic); }
