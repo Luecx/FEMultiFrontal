@@ -28,7 +28,6 @@ All methods
                             (text on a terminal, otherwise raw)
 
 LDLT and LU
-  --accurate-rank           LDLT: rank and nullspace by inverse iteration
   --rank-tolerance R        smaller values count as zero (1e-9), also for QR
   --pivot-tolerance R       threshold for stable pivots (0.01)
 

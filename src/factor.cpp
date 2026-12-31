@@ -487,15 +487,11 @@ void validate_options(const FactorOptions& o) {
         (o.type==Factorization::LDLT && o.block_size==1)) {
         throw std::runtime_error("Invalid factor options");
     }
-    if (o.accurate_rank && o.type!=Factorization::LDLT) {
-        throw std::runtime_error("accurate_rank is only available for LDLT");
-    }
 }
 }
 
 void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const FactorOptions& options) {
     plan_=nullptr;
-    nullspace_.reset();
     mode_=options.type==Factorization::QR ? Factorization::LLT : options.type;
     validate_options(options);
     if (options.type==Factorization::QR) throw std::runtime_error("QR requires a QRSymbolic plan");
@@ -513,7 +509,6 @@ void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const Facto
         pivot_.rank_tolerance=options.rank_tolerance;
         pivot_.pivot_tolerance=options.pivot_tolerance;
         pivot_.factorize(expanded_,symbolic);
-        if (options.accurate_rank) { nullspace_=find_nullspace(pivot_); }
     }
     mode_=options.type;
     plan_=&symbolic;
@@ -521,7 +516,6 @@ void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const Facto
 
 void Factor::factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,const FactorOptions& options) {
     plan_=nullptr;
-    nullspace_.reset();
     mode_=options.type==Factorization::QR ? Factorization::LLT : options.type;
     validate_options(options);
     if (options.type==Factorization::QR) throw std::runtime_error("QR requires a QRSymbolic plan");
@@ -535,7 +529,6 @@ void Factor::factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,cons
     pivot_.rank_tolerance=options.rank_tolerance;
     pivot_.pivot_tolerance=options.pivot_tolerance;
     pivot_.factorize(matrix,symbolic);
-    if (options.accurate_rank) { nullspace_=find_nullspace(pivot_); }
     mode_=options.type;
     plan_=&symbolic;
 }
@@ -547,7 +540,7 @@ std::vector<double> Factor::solve(const std::vector<double>& rhs) const {
 }
 
 void Factor::factorize(const GeneralMatrix& matrix,const QRSymbolic& symbolic,const QROptions& options) {
-    plan_=nullptr;nullspace_.reset();mode_=Factorization::QR;qr_.factorize(matrix,symbolic,options);
+    plan_=nullptr;mode_=Factorization::QR;qr_.factorize(matrix,symbolic,options);
 }
 const QRFactor& Factor::qr() const {
     if(mode_!=Factorization::QR || !qr_.ready()) throw std::runtime_error("QR factor is not ready");
@@ -556,12 +549,6 @@ const QRFactor& Factor::qr() const {
 QRFactor& Factor::qr() {
     if(mode_!=Factorization::QR || !qr_.ready()) throw std::runtime_error("QR factor is not ready");
     return qr_;
-}
-const Nullspace& Factor::nullspace() const {
-    if (mode_!=Factorization::LDLT || !plan_ || !nullspace_) {
-        throw std::runtime_error("The nullspace needs an LDLT factorization with accurate_rank");
-    }
-    return *nullspace_;
 }
 FactorStatistics Factor::statistics() const {
     if(mode_==Factorization::QR) {
@@ -578,8 +565,7 @@ FactorStatistics Factor::statistics() const {
         s.minimum_pivot=minimum_pivot;
         s.solve_tasks=solve_tasks();
     } else {
-        s.estimated_rank=pivot_.rank;
-        s.rank=nullspace_ ? pivot_.matrix->n-nullspace_->dimension : pivot_.rank;
+        s.rank=pivot_.rank;
         s.positive_directions=pivot_.positive_directions;
         s.negative_directions=pivot_.negative_directions;
         s.two_by_two_pivots=pivot_.two_by_two_pivots;

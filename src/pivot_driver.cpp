@@ -79,7 +79,6 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
     int ldlt_block_size = 64;
     int ldlt_supernode_size = 96;
     bool analyze_only = false;
-    bool accurate_rank = false;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--matrix-type" && i + 1 < argc) { matrix_type = argv[++i]; }
@@ -91,14 +90,12 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
         else if ((option == "--ldlt-block-size" || option == "--block-size") && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
         else if ((option == "--ldlt-supernode-size" || option == "--supernode-size") && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
         else if (option == "--analyze-only") { analyze_only = true; }
-        else if (option == "--accurate-rank") { accurate_rank = true; }
         else { throw std::runtime_error("Unsupported or incomplete pivoted-mode option: " + option); }
     }
     const bool symmetric = matrix_type == "symmetric" || matrix_type == "psd";
     if ((!symmetric && matrix_type != "general") || repeat < 1 || threads < 1) {
         throw std::runtime_error("Expected matrix-type spd/symmetric/psd/general and positive repeat/threads");
     }
-    if (accurate_rank && !symmetric) { throw std::runtime_error("--accurate-rank needs matrix-type symmetric or psd"); }
     if (ldlt_block_size < 2 || ldlt_block_size > 256) {
         throw std::runtime_error("--ldlt-block-size must be in [2,256]");
     }
@@ -228,7 +225,6 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
     options.threads=threads;
     options.block_size=ldlt_block_size;
     options.supernode_size=ldlt_supernode_size;
-    options.accurate_rank=accurate_rank;
     FactorStatistics stats;
     std::vector<double> totals;
     if (text) {
@@ -247,8 +243,7 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
         }
         // A single run reports each step as soon as it is done
         if (text && repeat == 1) {
-            report.field("Factor", Report::seconds(elapsed(begin, factored)),
-                         accurate_rank ? "accurate rank " + Report::seconds(factor.nullspace().seconds) : "");
+            report.field("Factor", Report::seconds(elapsed(begin, factored)));
         }
         const auto solve_begin = Clock::now();
         const double cpu_solve_begin = process_cpu_seconds();
@@ -286,14 +281,6 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
                       << " solution_unique=" << int(stats.rank == matrix.n) << " max_front=" << stats.maximum_front
                       << " delayed_candidates=" << stats.delayed_candidates << " pivots_2x2=" << stats.two_by_two_pivots
                       << " relative_residual=" << relative;
-            if (accurate_rank) {
-                const auto& nullspace = factor.nullspace();
-                std::cout << " first_rank_estimate=" << stats.estimated_rank
-                          << " nullspace_s=" << nullspace.seconds
-                          << " nullspace_iterations=" << nullspace.iterations
-                          << " largest_zero_eigenvalue=" << nullspace.largest_zero
-                          << " smallest_nonzero_eigenvalue=" << nullspace.smallest_nonzero;
-            }
             if (symmetric) {
                 std::cout << " inertia_positive=" << stats.positive_directions << " inertia_negative=" << stats.negative_directions
                           << " inertia_zero=" << matrix.n - stats.rank;
@@ -311,20 +298,8 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
         if (repeat > 1) { report.row({"Median", "", "", Report::seconds(median)}); }
         report.section("Rank");
         report.field("Rank", Report::count(stats.rank) + " of " + Report::count(matrix.n),
-                     accurate_rank ? "first estimate " + Report::count(stats.estimated_rank) : "estimated from the pivots");
+                     "estimated from the pivots");
         report.field("Nullspace", Report::count(matrix.n - stats.rank));
-        if (accurate_rank) {
-            report.field("Time", Report::seconds(factor.nullspace().seconds), "part of the factor time");
-            report.field("Iterations", std::to_string(factor.nullspace().iterations));
-            // The gap shows whether the rank depends on the tolerance
-            const auto& nullspace = factor.nullspace();
-            if (nullspace.dimension > 0) {
-                report.field("Largest zero", Report::scientific(nullspace.largest_zero), "upper bound, for the scaled matrix");
-            }
-            if (nullspace.smallest_nonzero > 0.0) {
-                report.field("Next eigenvalue", Report::scientific(nullspace.smallest_nonzero), "upper bound");
-            }
-        }
         report.field("Rank tolerance", Report::scientific(rank_tolerance));
         report.section("Pivots");
         if (symmetric) {

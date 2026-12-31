@@ -118,13 +118,6 @@ struct PivotFactor {
 
     // Recover one basic solution and reject an incompatible original-system residual
     std::vector<double> solve(const std::vector<double>& rhs) const;
-
-    // Variables without a pivot, in ascending order (LDLT only)
-    std::vector<int> deflated_variables() const;
-
-private:
-    void forward_symmetric(std::size_t begin, std::size_t end, double* work) const;
-    void backward_symmetric(std::size_t begin, std::size_t end, const double* y, double* x) const;
 };
 
 } // namespace mf

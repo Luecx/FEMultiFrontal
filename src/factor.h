@@ -11,13 +11,11 @@
 #include "symbolic.h"
 #include "memory.h"
 #include "factor_options.h"
-#include "ldlt/nullspace.h"
 #include "pivot_factor.h"
 #include "solve_plan.h"
 #include "qr_factor.h"
 
 #include <array>
-#include <optional>
 
 namespace mf {
 
@@ -111,9 +109,6 @@ public:
     void factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,const FactorOptions& options);
     std::vector<double> solve(const std::vector<double>& rhs) const;
     FactorStatistics statistics() const;
-    // Basis of the nullspace in the coordinates of the factorized matrix.
-    // Only after an LDLT factorization with accurate_rank.
-    const Nullspace& nullspace() const;
     // QR accepts arbitrary rectangular CSC. The QRSymbolic plan must outlive
     // this factor; permutations are internal and solves use original coordinates.
     void factorize(const GeneralMatrix&,const QRSymbolic&,const QROptions& options={});
@@ -127,7 +122,6 @@ private:
     const Symbolic* plan_=nullptr;
     GeneralMatrix expanded_;
     PivotFactor pivot_;
-    std::optional<Nullspace> nullspace_;
     QRFactor qr_;
 public:
     Factor()=default;

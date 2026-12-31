@@ -13,9 +13,6 @@ struct FactorOptions {
     int supernode_size=0; // automatic: LLT follows block size, LDLT 96
     double rank_tolerance=default_rank_tolerance;
     double pivot_tolerance=default_pivot_tolerance;
-    // LDLT only: determine the rank with inverse iteration after factorizing
-    // instead of counting the pivots. Also provides Factor::nullspace().
-    bool accurate_rank=false;
 };
 
 struct FactorStatistics {
@@ -30,6 +27,6 @@ struct FactorStatistics {
     std::size_t normalized_panel_pivots=0, blocked_panels=0, relaxed_groups=0;
     std::size_t fast_path_pivots=0, fallback_searches=0;
     std::size_t solve_tasks=0;
-    int estimated_rank=0; // LDLT: number of pivots, QR: diagnostic only
+    int estimated_rank=0; // QR diagnostic only
 };
 } // namespace mf
