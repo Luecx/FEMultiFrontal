@@ -202,10 +202,15 @@ private:
     // Whether a further iteration is unnecessary: the next singular values are too
     // far away from the tolerance to fall below it. A direction counted as zero
     // is certain anyway, but should be accurate enough to show the gap.
+    //
+    // After one iteration from random vectors, a singular value s appears as about
+    // s * sqrt(n / spare vectors), so the distance has to grow with the size. With
+    // ten spare vectors this leaves a factor of 30 or more for unlucky ones.
     bool clear_gap() const {
+        const double distance = std::max(1e3, 10.0 * std::sqrt(static_cast<double>(n_)));
         return locked_value_ <= 0.1 * tolerance_ &&
                std::none_of(values_.begin(), values_.end(), [&](double value) {
-                   return value > 0.1 * tolerance_ && value < 1e3 * tolerance_;
+                   return value > 0.1 * tolerance_ && value < distance * tolerance_;
                });
     }
 
