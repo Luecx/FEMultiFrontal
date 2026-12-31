@@ -1,11 +1,10 @@
 #include "qr_factor.h"
+#include "profile.h"
 #include "kernel/lapack/householder.h"
 #include "multifrontal_engine.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
-#include <chrono>
-#include <array>
 #include <limits>
 #include <numeric>
 #include <stdexcept>
@@ -80,7 +79,6 @@ void factor_range(memory::UninitializedValues& f,int m,int n,const std::vector<i
         // to amortize task cost even for narrow/tall rectangular fronts.
         int tile=64;
         auto& work=scratch.work;scratch.resize(work,static_cast<std::size_t>(n-right)*b);
-#ifdef _OPENMP
         const double per_col=static_cast<double>(height)*b;
         int target=std::max(4,static_cast<int>(std::ceil(static_cast<double>(n-right)/(2.0*threads))));
         const int minimum=std::clamp(static_cast<int>(std::ceil(80000./per_col)),4,128);
@@ -95,9 +93,6 @@ void factor_range(memory::UninitializedValues& f,int m,int n,const std::vector<i
                 }
             }
         }else
-#else
-        (void)threads;
-#endif
         {
             for(int c=right;c<n;c+=tile)kernel::larfb(height,b,std::min(tile,n-c),v.data(),t.data(),
                 f.data()+static_cast<std::size_t>(c)*m+start,m,true,work.data()+static_cast<std::size_t>(c-right)*b);
@@ -120,20 +115,14 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
     records_.resize(nf);pivot_slot_.assign(a.n,-1);pivot_columns_.clear();output_slots_.clear();
     std::vector<Contribution> contributions(nf);
     WorkspaceCounter memory;
-    using Clock=std::chrono::steady_clock;
-    std::vector<std::array<double,PhaseCount>> profile(options.profile?nf:0);
-    profile_seconds_.fill(0.);
+    if(options.profile)options.profile->prepare(options.threads);
     std::atomic<bool> failed{false};std::exception_ptr failure;
     auto process=[&](const int* ids,int count){
         for(int ii=0;ii<count;++ii){
             if(failed.load(std::memory_order_relaxed))return;
             int id=ids?ids[ii]:ii;const auto& fp=plan.fronts[id];const int n=static_cast<int>(fp.columns.size());
             auto& record=records_[id];record.reflectors.clear();
-            Clock::time_point stamp;
-            if(options.profile)stamp=Clock::now();
-            auto phase=[&](Phase p){
-                if(options.profile){auto now=Clock::now();profile[id][p]+=std::chrono::duration<double>(now-stamp).count();stamp=now;}
-            };
+            Stopwatch watch(options.profile);
             // Counting-sort row slots by leftmost possible nonzero. Each
             // child compressed row retains its structural leading column.
             std::vector<int> counts(n,0),end(n),original_map(fp.original_rows.size());
@@ -147,12 +136,15 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
             for(std::size_t i=0;i<fp.original_rows.size();++i){
                 int dest=counts[fp.original_first[i]]++;original_map[i]=dest;record.slots[dest]=fp.original_rows[i];
             }
+            watch.lap(Phase::FrontRows);
             // Only the structural staircase can ever be read or written.
             // Avoid zeroing inactive dense storage below that staircase.
             memory::UninitializedValues f(static_cast<std::size_t>(m)*n);
             const auto f_bytes=f.size()*sizeof(double);memory.add(f_bytes);
             if(m)for(int j=0;j<n;++j)std::fill_n(f.data()+static_cast<std::size_t>(j)*m,end[j],0.);
+            watch.lap(Phase::FrontZero);
             for(const auto& e:fp.entries)f[static_cast<std::size_t>(e.column)*m+original_map[e.row]]=a.value[e.source];
+            watch.lap(Phase::OriginalEntries);
             for(const auto& child:fp.children){
                 auto& c=contributions[child.id];std::vector<int> dest(c.slots.size());
                 for(std::size_t i=0;i<c.slots.size();++i){dest[i]=counts[child.map[c.first[i]]]++;record.slots[dest[i]]=c.slots[i];}
@@ -178,18 +170,18 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
                 }
                 memory.remove(c.bytes());c=Contribution{};
             }
-            phase(Assembly);
+            watch.lap(Phase::ExtendAdd);
             std::vector<ActiveHouseholder> all;std::vector<int> accepted;int row=0;
             all.reserve(std::min(m,n));accepted.reserve(std::min(m,n));PanelScratch scratch;
             factor_range(f,m,n,end,0,fp.pivots,options.block_size,row,all,accepted,options.threads,scratch);
-            phase(PivotPanel);
+            watch.lap(Phase::Panel);
             int pivots=row;
             for(int r=0;r<pivots;++r){
                 int j=accepted[r],col=fp.columns[j];pivot_slot_[col]=record.slots[r];
                 auto* target=r_values_.data()+plan.r_ptr[col];
                 for(int c=j;c<n;++c)target[c-j]=f[static_cast<std::size_t>(c)*m+r];
             }
-            phase(Export);
+            watch.lap(Phase::Export);
             // Only compress when the remaining row count exceeds the
             // separator width. Otherwise forward the existing staircase.
             // Re-triangularizing a square dense update at every ancestor
@@ -206,7 +198,7 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
                     c.slots.push_back(record.slots[r]);c.first.push_back(first-fp.pivots);
                 }
             }
-            phase(Compression);
+            watch.lap(Phase::Compression);
             std::size_t live=0;
             for(int j=0;j<s;++j){
                 while(live<c.first.size()&&c.first[live]<=j)++live;
@@ -218,6 +210,7 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
                     std::copy_n(f.data()+static_cast<std::size_t>(fp.pivots+j)*m+pivots,len,c.values.data()+c.ptr[j]);
             }
             if(plan.parent[id]>=0)memory.add(c.bytes());else c=Contribution{};
+            watch.lap(Phase::Contribution);
             std::size_t tails=0;
             for(auto h:all)tails+=h.end-h.first-1;
             record.tails.resize(tails);record.reflectors.reserve(all.size());std::size_t offset=0;
@@ -228,11 +221,10 @@ void QRFactor::factorize(const GeneralMatrix& a,const QRSymbolic& plan,const QRO
             }
             for(int j=0;j<n;++j)for(int i=0;i<end[j];++i)
                 if(!std::isfinite(f[static_cast<std::size_t>(j)*m+i]))throw std::runtime_error("Nonfinite QR update");
-            memory.remove(f_bytes);phase(Export);
+            memory.remove(f_bytes);watch.lap(Phase::Export);
         }
     };
     engine::traverse<2,2000000>(plan,options.threads,true,process,failed,failure,&threads_used_);
-    for(const auto& p:profile)for(int j=0;j<PhaseCount;++j)profile_seconds_[j]+=p[j];
     peak_workspace_bytes_=memory.peak.load();
     std::vector<char> used(plan.m,0);
     double max_pivot=0;minimum_pivot_=std::numeric_limits<double>::infinity();

@@ -21,12 +21,11 @@
 #include "matrix.h"
 
 namespace mf {
+class Profile;
 
 // Return new-to-original indices, with subdomains before their separators.
 // Indistinguishable unknowns are detected from the pattern and stay adjacent.
 // Independent subdomains are ordered concurrently when threads exceeds one.
-std::vector<int> nested_dissection(const Matrix& matrix, int threads = 1);
-
-
+std::vector<int> nested_dissection(const Matrix& matrix, int threads = 1, Profile* profile = nullptr);
 
 } // namespace mf

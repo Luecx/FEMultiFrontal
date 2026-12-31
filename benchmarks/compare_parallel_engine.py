@@ -79,7 +79,7 @@ def run(name, matrix, mode, threads, variant, pair):
     cmd = ["/usr/bin/time", "-f", "RESOURCE peak_rss_kib=%M",
            "taskset", "-c", ",".join(map(str, cpus[:threads])),
            str(bins[variant]), str(matrix), "--matrix-type", mode,
-           "--ordering", "nd", "--threads", str(threads)]
+           "--ordering", "nd", "--threads", str(threads), "--repeat", "1"]
     if mode == "symmetric":
         cmd += ["--ldlt-block-size", "64", "--ldlt-supernode-size", "96",
                 "--pivot-tolerance", "0.01", "--rank-tolerance", "1e-9"]

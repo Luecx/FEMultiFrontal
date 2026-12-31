@@ -80,6 +80,7 @@ struct PivotFactor {
     double rank_tolerance  = default_rank_tolerance;
     double pivot_tolerance = default_pivot_tolerance;
     int    threads         = 1;
+    Profile* profile       = nullptr; // receives detailed measurements if set
     // Numerical LDLT panel width in [2,256].
     int    block_size      = 64; // Default numerical Schur-panel rank.
     int    supernode_size  = 96; // Default max supernode width; 0 follows block_size (legacy).

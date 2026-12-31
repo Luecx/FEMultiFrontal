@@ -4,6 +4,7 @@
 #include "general_matrix.h"
 #include "symbolic.h"
 
+#include <omp.h>
 #include <algorithm>
 #include <cmath>
 #include <iostream>
@@ -192,10 +193,8 @@ void test_unsymmetric(const std::vector<int>& counts) {
 int main() {
     try {
         std::vector<int> counts{1};
-#ifdef _OPENMP
         if (omp_get_thread_limit()>=2) { counts.push_back(2); }
         if (omp_get_thread_limit()>=4) { counts.push_back(4); }
-#endif
         for (int threads:counts) {
             for (Case kind:{Case::DisconnectedSPD,Case::ConnectedSPD,
                             Case::Delayed,Case::Singular}) {

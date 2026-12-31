@@ -12,10 +12,9 @@
 #include "memory.h"
 #include "factor_options.h"
 #include "pivot_factor.h"
+#include "profile.h"
 #include "solve_plan.h"
 #include "qr_factor.h"
-
-#include <array>
 
 namespace mf {
 
@@ -33,11 +32,6 @@ namespace mf {
  * capacity, not numerical results. Scalar CSC storage and solve APIs are kept.
  */
 struct CholeskyFactor {
-    // PivotCorrection measures panel TRSM; Elimination measures leading POTRF.
-    // Nonoverlapping numerical timing categories; disabled specializations of the inner
-    // algorithm compile out all clock reads rather than timing empty scopes.
-    enum ProfilePhase { Memory, Assembly, PivotCorrection, Elimination, SchurUpdate, Other, PhaseCount };
-
     // Numerical columns are initialized by their owning worker before use
     memory::UninitializedValues value;
 
@@ -52,18 +46,13 @@ struct CholeskyFactor {
     // count. The common default is 128; explicit widths lie in [1,256].
     int         update_block_size = 128;
 
-    // One OpenMP team serves subtree tasks and large Schur tiles. Profiling
-    // remains serial because overlapping thread intervals are not wall phases.
+    // One OpenMP team serves subtree tasks and large Schur tiles.
     // The same count controls independent-subtree SPD substitution.
     int threads = 1;
     int threads_used = 1;
-    bool        prefer_huge_pages        = false;
-    std::size_t huge_page_hints_accepted = 0;
 
-    // Optional per-factorization wall-clock totals. Other includes traversal,
-    // timer bookkeeping and final temporary-container destruction.
-    bool                           profile_enabled = false;
-    std::array<double, PhaseCount> phase_seconds{};
+    // Receives detailed measurements if set
+    Profile* profile = nullptr;
 
     // Numerical groups are inferred only from scalar symbolic suffix matches.
     // These counters distinguish actual assembled panels from scalar columns.
@@ -85,8 +74,7 @@ struct CholeskyFactor {
 private:
     engine::SolvePlan solve_plan_;
 
-    // Instantiate the panel algorithm with or without phase clock reads
-    template<bool Profile, bool Parallel>
+    template<bool Parallel>
     void factorize_impl(const Matrix& matrix, const Symbolic& symbolic);
 };
 

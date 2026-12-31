@@ -9,6 +9,7 @@
  * choices and symmetric two-variable pivots.
  */
 #include "pivot_factor.h"
+#include "profile.h"
 #include "solve_engine.h"
 #include "blocked_ldlt.h"
 #include "kernel/assembly/extend_add.h"
@@ -27,9 +28,7 @@
 #include <span>
 #include <stdexcept>
 
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 namespace mf {
 
@@ -76,9 +75,6 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         symbolic.parent.size() != static_cast<std::size_t>(input.n)) {
         throw std::runtime_error("Invalid pivot settings or assembly-tree dimension");
     }
-#ifndef _OPENMP
-    if (threads > 1) { throw std::runtime_error("Pivoted parallel factorization requires WITH_OPENMP=1"); }
-#endif
     const int n = input.n;
     matrix = &input;
     blocks.clear();
@@ -125,7 +121,9 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
     std::vector<std::vector<GeneralPivot>> records(n);
     std::vector<std::size_t> delays(n, 0);
     std::vector<std::size_t> widths(n, 0);
+    if (profile) { profile->prepare(threads); }
     auto process = [&](int owner) {
+        Stopwatch watch(profile);
         NumericFront front;
         front.rows.assign(symbolic.row.begin()+symbolic.ptr[owner],
                           symbolic.row.begin()+symbolic.ptr[owner+1]);
@@ -141,9 +139,11 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         front.columns.erase(std::unique(front.columns.begin(),front.columns.end()),front.columns.end());
         const int nr=static_cast<int>(front.rows.size()),nc=static_cast<int>(front.columns.size());
         widths[owner]=std::max(nr,nc);
+        watch.lap(Phase::FrontRows);
         front.stride=nc;
         front.values.assign(static_cast<std::size_t>(nr)*nc,0.0);
         double* const values = front.values.data();
+        watch.lap(Phase::FrontZero);
         auto row_position = [&](int id) {
             return static_cast<int>(std::lower_bound(front.rows.begin(), front.rows.end(), id) - front.rows.begin());
         };
@@ -161,6 +161,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
             const int c=row_columns[p];
             if (c>owner) { at(row_position(owner),column_position(c))+=(row_values[p]*row_scale[owner])*column_scale[c]; }
         }
+        watch.lap(Phase::OriginalEntries);
         for (int child=symbolic.first_child[owner];child!=-1;child=symbolic.next_child[child]) {
             auto& src=contributions[child];
             std::vector<int> rows,columns;
@@ -170,6 +171,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
                 rows,columns,{values,nr,nc,nc});
             src=NumericFront{};
         }
+        watch.lap(Phase::ExtendAdd);
         std::vector<int> active_rows(nr);
         std::vector<int> active_columns(nc);
         std::iota(active_rows.begin(), active_rows.end(), 0);
@@ -210,6 +212,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
                 }
             }
 
+            watch.lap(Phase::PivotSearch);
             if (pivot_rows[0] == -1) { break; }
 
             GeneralPivot block;
@@ -240,9 +243,11 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
             }
             active_rows.erase(std::find(active_rows.begin(),active_rows.end(),pivot_rows[0]));
             active_columns.erase(std::find(active_columns.begin(),active_columns.end(),pivot_columns[0]));
+            watch.lap(Phase::Panel);
             if (!kernel::ger(lower_rows,lower_values.data(),active_columns,upper.data(),values,nc)) {
                 throw std::runtime_error("Nonfinite pivoted Schur update");
             }
+            watch.lap(Phase::Schur);
             records[owner].push_back(std::move(block));
         }
 
@@ -267,6 +272,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
                 for (int c:active_columns) { output.values.push_back(at(r,c)); }
             }
         }
+        watch.lap(Phase::Contribution);
     };
 
     // Pivot selection only depends on the front, so the result is the same for
@@ -278,6 +284,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         }
     };
     driver.execute(threads, true, run_nodes);
+    Stopwatch pack_watch(profile);
 
     // Flatten accepted records in dependency order and compute tolerance-policy diagnostics
     for (int owner : symbolic.postorder) {
@@ -290,6 +297,7 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         }
     }
     if (rank == 0) { minimum_pivot = 0.0; }
+    pack_watch.lap(Phase::FactorPack);
     ready = true;
 }
 

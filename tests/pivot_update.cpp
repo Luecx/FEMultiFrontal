@@ -102,10 +102,8 @@ int main() {
                 );
             };
             update(serial.data());
-#ifdef _OPENMP
 #pragma omp parallel num_threads(4)
 #pragma omp single
-#endif
             { update(parallel.data()); }
             for (std::size_t i = 0; i < serial.size(); ++i) {
                 if (!(std::abs(serial[i]-parallel[i]) <= 1e-14)) {
@@ -145,10 +143,8 @@ int main() {
                     upper.data()+k*stride+origin, nullptr, expected.data()
                 );
             }
-#ifdef _OPENMP
 #pragma omp parallel num_threads(4)
 #pragma omp single
-#endif
             {
                 mf::dense::flush_scalar_pivot_updates(
                     stride, origin, end, pivots, lower.data(), upper.data(), actual.data()

@@ -194,10 +194,10 @@ def one_run(matrix, cpu, exe, log):
     siblings = siblings_by_cpu[cpu]
     preload = max(current.get(c,100.0) for c in siblings)
     cmd = ["taskset","-c",str(cpu),str(exe),str(matrix),
-           "--matrix-type","symmetric","--ordering","nd","--threads","1"]
+           "--matrix-type","symmetric","--ordering","nd","--threads","1",
+           "--repeat",str(args.warmups+args.repeats)]
     with log.open("w") as f:
-        for _ in range(args.warmups+args.repeats):
-            subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
+        subprocess.run(cmd,env=env,stdout=f,stderr=subprocess.STDOUT,check=True)
     trials = [dict(re.findall(r"(\w+)=([^\s]+)",l))
               for l in log.read_text().splitlines() if l.startswith("trial=")]
     if len(trials) != args.warmups+args.repeats:

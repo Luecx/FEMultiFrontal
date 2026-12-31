@@ -2,6 +2,8 @@
 #include <cstddef>
 
 namespace mf {
+class Profile;
+
 enum class Factorization { LLT, LDLT, LU, QR };
 inline constexpr double default_pivot_tolerance = 0.01;
 inline constexpr double default_rank_tolerance = 1e-9;
@@ -13,6 +15,7 @@ struct FactorOptions {
     int supernode_size=0; // automatic: LLT follows block size, LDLT 96
     double rank_tolerance=default_rank_tolerance;
     double pivot_tolerance=default_pivot_tolerance;
+    Profile* profile=nullptr; // receives detailed measurements if set
 };
 
 struct FactorStatistics {

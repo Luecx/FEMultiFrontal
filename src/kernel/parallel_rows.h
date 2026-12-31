@@ -3,9 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 namespace mf::kernel {
 
@@ -14,7 +12,6 @@ namespace mf::kernel {
 // run in the calling thread. update must not throw.
 template<class Update>
 void parallel_rows(int tiles, int n, int k, const Update& update) {
-#ifdef _OPENMP
     if (omp_in_parallel() && omp_get_num_threads() > 1 && static_cast<double>(n) * n * k >= 5e7) {
         // Rows get longer towards the bottom. Square-root boundaries give all
         // jobs about the same area instead of the same number of rows.
@@ -26,10 +23,6 @@ void parallel_rows(int tiles, int n, int k, const Update& update) {
         }
         return;
     }
-#else
-    (void)n;
-    (void)k;
-#endif
     for (int tile = 0; tile < tiles; ++tile) { update(tile); }
 }
 

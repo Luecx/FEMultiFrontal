@@ -47,7 +47,7 @@ for model in haken bracket_master bracket_master_2 connector_2_quad; do
     fi
     for v in A B; do
         taskset -c "$CPU" "$scratch/$v/build/native/mfsolve" "$matrix" \
-            --matrix-type symmetric --ordering nd --threads 1 --ldlt-block-size 64 --ldlt-supernode-size 96 \
+            --matrix-type symmetric --ordering nd --threads 1 --ldlt-block-size 64 --ldlt-supernode-size 96 --repeat 1 \
             > "$OUT/$model-warmup-$v.log" 2>&1
     done
     for ((r=1;r<=ROUNDS;r++)); do
@@ -57,7 +57,7 @@ for model in haken bracket_master bracket_master_2 connector_2_quad; do
             v=${sequence[i]}
             echo "========== $model ROUND $r SLOT $i $v =========="
             taskset -c "$CPU" "$scratch/$v/build/native/mfsolve" "$matrix" \
-                --matrix-type symmetric --ordering nd --threads 1 --ldlt-block-size 64 --ldlt-supernode-size 96 \
+                --matrix-type symmetric --ordering nd --threads 1 --ldlt-block-size 64 --ldlt-supernode-size 96 --repeat 1 \
                 2>&1 | tee "$OUT/$model-$r-$i-$v.log"
         done
     done

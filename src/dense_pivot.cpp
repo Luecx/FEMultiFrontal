@@ -18,7 +18,7 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
-#if defined(_OPENMP) && defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && defined(__FMA__)
 #include <omp.h>
 #endif
 
@@ -177,7 +177,7 @@ void symmetric_pivot_update(
         }
     };
 
-#if defined(_OPENMP) && defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && defined(__FMA__)
     // Estimate work from live entries. Square-root partitioning balances the
     // triangular work when active rows and columns mostly coincide.
     constexpr int entries_per_task = 128 * 1024;
@@ -281,7 +281,7 @@ void flush_scalar_pivot_updates(
         }
         return valid;
     };
-#if defined(_OPENMP) && defined(__AVX2__) && defined(__FMA__)
+#if defined(__AVX2__) && defined(__FMA__)
     constexpr int products_per_task = 128*1024;
     const auto width = static_cast<long long>(end-origin);
     const auto work = width*width/2*count;

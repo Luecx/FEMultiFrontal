@@ -1,16 +1,12 @@
 /**
  * @file memory.h
- * @brief Owns cache-line-aligned numerical storage and optional Linux page hints.
+ * @brief Owns cache-line-aligned numerical storage.
  *
- * Standard vector semantics are retained through a stateless allocator. Large
- * allocations may receive a best-effort Transparent Huge Page hint; ordinary
- * storage remains valid if the platform declines it. Successful advice is not
- * evidence that the kernel has allocated huge pages.
+ * Standard vector semantics are retained through a stateless allocator.
  */
 #pragma once
 
 #include <cstddef>
-#include <cstdint>
 #include <new>
 #include <type_traits>
 #include <utility>
@@ -22,12 +18,6 @@ namespace mf::memory {
 void* allocate(std::size_t count, std::size_t element_size);
 void  release(void* pointer) noexcept;
 
-// Advise only complete pages strictly inside the supplied allocation
-bool advise_huge_pages(void* pointer, std::size_t bytes) noexcept;
-
-// Process-wide resident anonymous huge pages in KiB; -1 means unavailable
-std::int64_t anonymous_huge_pages_kib();
-
 /**
  * @brief Stateless standard allocator for cache-line-aligned numerical vectors.
  *
@@ -35,7 +25,6 @@ std::int64_t anonymous_huge_pages_kib();
  * allocator instances. This keeps vector move/swap ownership inexpensive for
  * frontal contributions. SIMD kernels must still respect row offsets: an
  * aligned base does not align every row in triangular packed storage.
- * Page-size policy is applied separately, without changing deallocation rules.
  *
  * @tparam T Numerical element type with alignment at most one cache line.
  */

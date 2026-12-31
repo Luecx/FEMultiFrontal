@@ -11,41 +11,23 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile and run regression tests (single threaded)
+      - name: Build
         run: |
-          make -j2 all check CXXFLAGS="-O3 -march=native -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic"
-      - name: Test supported solver entry points
+          cmake -B build
+          cmake --build build -j2
+      - name: Run the regression tests
+        env:
+          OMP_DYNAMIC: "FALSE"
+          OMP_NUM_THREADS: 4
+        run: ctest --test-dir build --output-on-failure
+      - name: Run mfsolve with every method
         run: |
-          ./build/native/mfsolve tests/symmetric.mtx --matrix-type symmetric --ordering natural --threads 1 --ldlt-block-size 2
-          ./build/native/mfsolve tests/symmetric.mtx --matrix-type symmetric --ordering natural --threads 1 --ldlt-block-size 32
-          ./build/native/mfsolve tests/symmetric.mtx --matrix-type symmetric --ordering natural --threads 1 --ldlt-block-size 32 --ldlt-supernode-size 1
-          ./build/native/mfsolve tests/symmetric.mtx --matrix-type symmetric --ordering natural --threads 1 --ldlt-block-size 32 --ldlt-supernode-size 64
-          python3 -m py_compile benchmarks/compare_parallel_engine.py
-      - name: Verify detailed LDLT profiling output
+          ./build/mfsolve tests/symmetric.mtx --matrix-type symmetric --ordering natural --block-size 2
+          ./build/mfsolve tests/symmetric.mtx --matrix-type symmetric --block-size 32 --supernode-size 1 --threads 2
+          ./build/mfsolve tests/general.mtx --matrix-type general --output text
+          ./build/mfsolve tests/general.mtx --factorization qr
+      - name: Check the profile
         run: |
-          FEMF_LDLT_PROFILE=1 ./build/native/mfsolve tests/symmetric.mtx --matrix-type symmetric --ordering natural --threads 1 --ldlt-block-size 32 > /tmp/ldlt-profile.txt 2>&1
-          grep -q 'front_setup_s=' /tmp/ldlt-profile.txt
-          grep -q 'cache_refresh_s=' /tmp/ldlt-profile.txt
-          grep -q 'cache_apply_s=' /tmp/ldlt-profile.txt
-          grep -q 'panel_build_s=' /tmp/ldlt-profile.txt
-          grep -q 'pivot_bookkeeping_s=' /tmp/ldlt-profile.txt
-          grep -q 'contribution_s=' /tmp/ldlt-profile.txt
-          grep -q 'unattributed_front_s=' /tmp/ldlt-profile.txt
-          grep -q 'factor_pack_s=' /tmp/ldlt-profile.txt
-          grep -q 'front_prepare_s=' /tmp/ldlt-profile.txt
-          grep -q 'original_assemble_s=' /tmp/ldlt-profile.txt
-          grep -q 'extend_add_s=' /tmp/ldlt-profile.txt
-          grep -q 'contribution_copy_s=' /tmp/ldlt-profile.txt
-          grep -q 'contribution_move_s=' /tmp/ldlt-profile.txt
-          grep -q 'contribution_copy_entries=' /tmp/ldlt-profile.txt
-          grep -q 'contribution_moved_fronts=' /tmp/ldlt-profile.txt
-          grep -q 'front_row_union_s=' /tmp/ldlt-profile.txt
-          grep -q 'front_zero_s=' /tmp/ldlt-profile.txt
-          grep -q 'front_position_map_s=' /tmp/ldlt-profile.txt
-          grep -q 'front_contained_sources=' /tmp/ldlt-profile.txt
-          grep -q 'front_merged_sources=' /tmp/ldlt-profile.txt
-          grep -q 'segmented_extend_add_sources=' /tmp/ldlt-profile.txt
-          grep -q 'segmented_extend_add_rows=' /tmp/ldlt-profile.txt
-      - name: Compile and run OpenMP regressions
-        run: |
-          OMP_DYNAMIC=FALSE OMP_NUM_THREADS=4 make -j2 WITH_OPENMP=1 all check CXXFLAGS="-O3 -march=native -DNDEBUG -std=c++20 -Wall -Wextra -Wpedantic -fopenmp"
+          ./build/mfsolve tests/symmetric.mtx --matrix-type symmetric --profile > profile.txt
+          grep -q '^profile_original_entries_s=' profile.txt
+          grep -q '^profile_adjacency_s=' profile.txt

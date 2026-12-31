@@ -25,9 +25,7 @@
 #include <stdexcept>
 #include <string>
 
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 /**
  * Verify factor reconstruction and solutions across different elimination trees.
@@ -116,9 +114,8 @@ int main(int, char** argv) {
             if (reinterpret_cast<std::uintptr_t>(values.data()) % 64 != 0) {
                 throw std::runtime_error("Numerical storage is not cache-line aligned");
             }
-            mf::memory::advise_huge_pages(values.data(), values.size() * sizeof(double));
             for (double value : values) {
-                if (value != 3.0) { throw std::runtime_error("Page advice changed numerical storage"); }
+                if (value != 3.0) { throw std::runtime_error("Numerical storage lost its values"); }
             }
         }
 
@@ -194,20 +191,13 @@ int main(int, char** argv) {
                 columns[c] = values[c].data();
             }
             for (int workers : {1, 4}) {
-#ifndef _OPENMP
-                if (workers != 1) { continue; }
-#endif
                 for (int c = 0; c < width; ++c) { std::copy(original[c].begin(), original[c].end(), values[c].begin()); }
                 double inverse[256];
                 double minimum;
                 int bad = -2;
-#ifdef _OPENMP
 #pragma omp parallel num_threads(workers)
 #pragma omp single
                 { bad = mf::kernel::potrf({columns.data(), width, width}, inverse, minimum); }
-#else
-                bad = mf::kernel::potrf({columns.data(), width, width}, inverse, minimum);
-#endif
                 if (bad != -1 || std::abs(minimum-4.0) > 1e-12) {
                     throw std::runtime_error("Blocked pivot factorization changed its SPD diagnostics");
                 }
@@ -262,11 +252,7 @@ int main(int, char** argv) {
             mf::Factor fixed;
             constexpr int expected = 128;
             for (int workers : {1, 2, 4, 8, 16, 32, 64}) {
-#ifdef _OPENMP
                 if (workers > std::min(omp_get_num_procs(), omp_get_thread_limit())) { continue; }
-#else
-                if (workers != 1) { continue; }
-#endif
                 fixed.threads = workers;
                 fixed.factorize(matrix, symbolic);
                 if (fixed.update_block_size != expected) {
@@ -398,12 +384,10 @@ int main(int, char** argv) {
                 std::iota(order.begin(), order.end(), 0);
                 if (method == 1) {
                     order = mf::nested_dissection(matrix);
-#ifdef _OPENMP
                     // Concurrent subdomain tasks must reproduce the serial permutation
                     if (mf::nested_dissection(matrix, 4) != order) {
                         throw std::runtime_error("Parallel nested dissection differs from the serial ordering");
                     }
-#endif
                     // Detected groups must stay consecutive in their original order
                     if (kind == 4) {
                         std::vector<int> position(matrix.n);
@@ -417,7 +401,6 @@ int main(int, char** argv) {
                 }
                 const auto permuted = matrix.permute(order);
                 const auto symbolic = mf::Symbolic::analyze(permuted);
-#ifdef _OPENMP
                 // Independent tree-reach counting must reproduce child-union
                 // fronts exactly, including disconnected and variable-block cases.
                 for (int threads : {2, 4}) {
@@ -432,28 +415,17 @@ int main(int, char** argv) {
                         throw std::runtime_error("Parallel symbolic pattern differs from scalar-front unions");
                     }
                 }
-#endif
                 mf::Factor factor;
                 factor.factorize(permuted, symbolic);
 
-                // Phase instrumentation must preserve the numerical factor and report finite totals
+                // Measurements must preserve the numerical factor
                 const auto original_values = factor.value;
-                factor.profile_enabled = true;
+                mf::Profile profile;
+                factor.profile = &profile;
                 factor.factorize(permuted, symbolic);
-                for (std::size_t i = 0; i < factor.value.size(); ++i) {
-                    if (std::abs(factor.value[i] - original_values[i]) > 1e-13 * std::max(1.0, std::abs(original_values[i]))) {
-                        throw std::runtime_error("Instrumentation changed the numerical factor");
-                    }
-                }
-                double measured = 0.0;
-                for (double elapsed : factor.phase_seconds) {
-                    if (!std::isfinite(elapsed) || elapsed < 0.0) {
-                        throw std::runtime_error("Invalid phase timing");
-                    }
-                    measured += elapsed;
-                }
-                if (!(measured > 0.0)) { throw std::runtime_error("Missing phase timings"); }
-                factor.profile_enabled = false;
+                factor.profile = nullptr;
+                if (factor.value != original_values) { throw std::runtime_error("The profile changed the numerical factor"); }
+                if (!(profile.seconds(mf::Phase::LeadingBlock) > 0.0)) { throw std::runtime_error("Missing phase timings"); }
 
                 // Reconstruct L L^T without using frontal assembly
                 const int n = matrix.n;
@@ -485,9 +457,6 @@ int main(int, char** argv) {
                 for (int block_size : {1, 8, 32, 64, 128, 256}) {
                     factor.update_block_size = block_size;
                     factor.factorize(permuted, symbolic);
-                    for (double elapsed : factor.phase_seconds) {
-                        if (elapsed != 0.0) { throw std::runtime_error("Disabled timing retained stale diagnostics"); }
-                    }
                     const auto x = factor.solve(symbolic, permuted_rhs);
                     for (int i = 0; i < n; ++i) {
                         if (std::abs(x[i] - exact[order[i]]) > 1e-11) {
@@ -599,9 +568,7 @@ int main(int, char** argv) {
             }
             const auto serial = mf::Symbolic::analyze(transformed);
             std::vector<int> counts{1};
-#ifdef _OPENMP
             counts = {1, 4};
-#endif
             std::vector<double> exact(reduced, 1.0);
             const auto rhs = transformed.multiply(exact);
             for (int threads : counts) {
@@ -620,7 +587,6 @@ int main(int, char** argv) {
             }
         }
 
-#ifdef _OPENMP
         // Structural analysis also supports isolated vertices and absent input
         // diagonals; neither symbolic algorithm may invent additional edges.
         {
@@ -790,7 +756,6 @@ int main(int, char** argv) {
                 }
             }
         }
-#endif
 
         // Check input triangle conventions, duplicate accumulation and malformed
         // input rejection on small Matrix Market files written next to the binary
@@ -896,7 +861,6 @@ int main(int, char** argv) {
         try { factor.solve(symbolic, std::vector<double>(2, 1.0)); }
         catch (const std::runtime_error&) { rejected = true; }
         if (!rejected) { throw std::runtime_error("Solve accepted a partially initialized failed factor"); }
-#ifdef _OPENMP
         // A numerical failure must join the team and rethrow, rather than escape a task
         factor.threads = 4;
         rejected = false;
@@ -904,7 +868,6 @@ int main(int, char** argv) {
         catch (const std::runtime_error&) { rejected = true; }
         if (!rejected) { throw std::runtime_error("Parallel indefinite matrix accepted"); }
         if (!factor.value.empty()) { throw std::runtime_error("Failed parallel factor retained numerical entries"); }
-#endif
         std::cout << "PASS: dense/2D/3D/disconnected reconstruction, all built orderings, fixed default batches, update blocks 1/8/32/64/128/256, AVX tails/origins, import, SPD rejection\n";
         return 0;
     } catch (const std::exception& error) {

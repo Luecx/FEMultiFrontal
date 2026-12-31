@@ -1,4 +1,5 @@
 #include "qr_factor.h"
+#include "profile.h"
 #include "kernel/lapack/householder.h"
 #include "factor.h"
 #include <algorithm>
@@ -160,7 +161,6 @@ int main(){
             QROptions opt;opt.block_size=block;opt.supernode_size=96;
             check(random_matrix(83,61,23,70),opt,61);
             check(random_matrix(40,76,45,25),opt,40);
-            opt.relaxed_amalgamation=false;
             check(random_matrix(64,55,67,6),opt,55);
         }
         // Large sparse band, several independent subtrees and supernodes.
@@ -168,9 +168,7 @@ int main(){
             constexpr int n=256;std::vector<double> a(n*n,0);
             for(int j=0;j<n;++j){a[j*n+j]=5;if(j%64<63)a[j*n+j+1]=1;if(j%64>0)a[j*n+j-1]=-.4;}
             QROptions opt;opt.supernode_size=12;opt.block_size=4;
-#ifdef _OPENMP
             opt.threads=4;
-#endif
             check(matrix(n,n,a),opt,n);
         }
         // Two independent large tall fronts: exercise actual OpenMP tree
@@ -188,16 +186,12 @@ int main(){
             QROptions opt;opt.ordering=QROrdering::Natural;opt.supernode_size=64;opt.block_size=32;
             auto p=QRSymbolic::analyze(a,opt);QRFactor serial,parallel;
             serial.factorize(a,p,opt);
-#ifdef _OPENMP
             opt.threads=4;
-#endif
-            opt.profile=true;
+            Profile profile;opt.profile=&profile;
             parallel.factorize(a,p,opt);
-            require(parallel.profile_seconds()[QRFactor::PivotPanel]>0,"QR phase profiling");
+            require(profile.seconds(Phase::Panel)>0,"QR phase profiling");
             require(parallel.rank()==n,"large-front rank");
-#ifdef _OPENMP
             require(parallel.threads_used()>1,"OpenMP team not used");
-#endif
             auto b=a.multiply(wave(n));
             close(a.multiply(parallel.solve(b)),b);
             close(serial.solve(b),parallel.solve(b));

@@ -12,9 +12,7 @@
 #include <numeric>
 #include <stdexcept>
 
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 namespace mf {
 
@@ -36,9 +34,6 @@ namespace mf {
 Symbolic Symbolic::analyze(const Matrix& matrix, int threads) {
     // Validate execution mode before constructing the immutable scalar plan
     if (threads < 1) { throw std::runtime_error("Symbolic thread count must be positive"); }
-#ifndef _OPENMP
-    if (threads > 1) { throw std::runtime_error("Build with WITH_OPENMP=1 for parallel analysis"); }
-#endif
     // Initialize persistent compressed factor rows and tree links
     const int n = matrix.n;
     Symbolic result;
@@ -96,7 +91,6 @@ Symbolic Symbolic::analyze(const Matrix& matrix, int threads) {
             result.factor_flops += 1.0 + updates + updates * (updates + 1.0);
         }
     } else {
-#ifdef _OPENMP
         // Transpose structural lower columns into original row predecessors
         std::vector<std::size_t> row_ptr(static_cast<std::size_t>(n) + 1, 0);
         for (int row : matrix.row) { ++row_ptr[row + 1]; }
@@ -248,7 +242,6 @@ Symbolic Symbolic::analyze(const Matrix& matrix, int threads) {
                 result.first_child[parent] = pivot;
             }
         }
-#endif
     }
 
     // Identify exact trailing-index matches once, independently of numeric values.

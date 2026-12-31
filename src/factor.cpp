@@ -25,7 +25,6 @@
 
 #include <algorithm>
 #include <atomic>
-#include <chrono>
 #include <cmath>
 #include <exception>
 #include <functional>
@@ -36,39 +35,24 @@
 #include <string>
 #include <utility>
 
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 namespace mf {
 
 /**
- * Dispatch the same multifrontal algorithm with optional phase instrumentation.
- *
- * The disabled specialization contains no phase clock reads. The profiled path
- * accumulates nonoverlapping wall-clock segments, then assigns unclassified
- * traversal and final temporary destruction to Other. This reports measurement
- * overhead rather than subtracting an assumed timer cost from the result.
+ * Validate the settings and run the serial or the parallel algorithm.
  */
 void CholeskyFactor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
     // Validate execution settings before entering any OpenMP tasks
     if (threads < 1) { throw std::runtime_error("Thread count must be positive"); }
-    if (threads > 1 && profile_enabled) {
-        throw std::runtime_error("Phase profiling requires one thread; parallel intervals overlap");
-    }
-#ifndef _OPENMP
-    if (threads > 1) { throw std::runtime_error("Build with WITH_OPENMP=1 for multiple threads"); }
-#endif
 
-    // Reset previous diagnostics without introducing clocks in the normal path
+    // Reset the results of the previous factorization
     solve_plan_={};
-    phase_seconds.fill(0.0);
     threads_used           = 1;
     update_block_size_used = 0;
     try {
-#ifdef _OPENMP
         if (threads > 1) {
-            factorize_impl<false, true>(matrix, symbolic);
+            factorize_impl<true>(matrix, symbolic);
             if (value.size()>=engine::min_parallel_solve_values) {
                 solve_plan_=engine::make_solve_plan(symbolic,threads,symbolic.postorder.size(),
                     [&](std::size_t i) { return symbolic.postorder[i]; },
@@ -79,19 +63,7 @@ void CholeskyFactor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
             }
             return;
         }
-#endif
-        if (!profile_enabled) {
-            factorize_impl<false, false>(matrix, symbolic);
-            return;
-        }
-
-        // Include final local-container destruction in the profiled total
-        using Clock = std::chrono::steady_clock;
-        const auto begin = Clock::now();
-        factorize_impl<true, false>(matrix, symbolic);
-        const double total = std::chrono::duration<double>(Clock::now() - begin).count();
-        const double measured = std::accumulate(phase_seconds.begin(), phase_seconds.end(), 0.0);
-        phase_seconds[Other] += std::max(0.0, total - measured);
+        factorize_impl<false>(matrix, symbolic);
     } catch (...) {
         // Reject subsequent solves after a failed factorization. Some columns
         // have not been initialized yet; none may be exposed as a valid factor.
@@ -113,21 +85,12 @@ void CholeskyFactor::factorize(const Matrix& matrix, const Symbolic& symbolic) {
  * unchanged; this is multifrontal assembly rather than global sparse updates.
  * Nonpositive or nonfinite pivots terminate factorization with their index.
  *
- * @tparam Profile Enable wall-clock boundaries without changing arithmetic.
+ * @tparam Parallel Process independent subtrees as OpenMP tasks.
  */
-template<bool Profile, bool Parallel>
+template<bool Parallel>
 void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbolic) {
-    // Compile phase boundaries out of the unprofiled specialization
-    using Clock = std::chrono::steady_clock;
-    Clock::time_point stamp{};
-    if constexpr (Profile) { stamp = Clock::now(); }
-    auto finish_phase = [&](ProfilePhase phase) {
-        if constexpr (Profile) {
-            const auto next = Clock::now();
-            phase_seconds[phase] += std::chrono::duration<double>(next - stamp).count();
-            stamp = next;
-        }
-    };
+    if (profile) { profile->prepare(threads); }
+    Stopwatch setup_watch(profile);
 
     // Keep one numerical grouping policy for every worker count
     if (update_block_size < 1 || update_block_size > 256) {
@@ -142,11 +105,10 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
     update_block_size_used=block_size;
     assembled_fronts=front_groups.count;
     merged_pivots=front_groups.merged;
-    finish_phase(Other);
+    setup_watch.lap(Phase::Other);
 
     // Prepare persistent factors and transient dense contribution ownership
     value.resize(symbolic.row.size());
-    huge_page_hints_accepted = prefer_huge_pages && memory::advise_huge_pages(value.data(), value.size() * sizeof(double));
     driver.prepare_contributions();
     auto& contributions=driver.contributions;
     std::vector<memory::Indices> worker_position(Parallel ? threads : 1);
@@ -157,7 +119,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
     peak_contribution_bytes = 0;
     minimum_pivot           = std::numeric_limits<double>::infinity();
     inherited_fronts        = 0;
-    finish_phase(Memory);
+    setup_watch.lap(Phase::Memory);
 
     // Count actual live contribution payloads across independent subtree tasks
     auto allocate_bytes = [&](std::size_t bytes) {
@@ -183,10 +145,8 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
     // Child maps, suffix pointers and dense panels do survive taskloop waits and
     // therefore remain private to the suspended numerical task.
     auto run_nodes = [&](const int* nodes, int count) {
-        int worker = 0;
-#ifdef _OPENMP
-        if constexpr (Parallel) { worker = omp_get_thread_num(); }
-#endif
+        Stopwatch watch(profile);
+        const int worker = Parallel ? omp_get_thread_num() : 0;
         auto& position = worker_position[worker];
         if (position.empty()) { position.assign(n, -1); }
         memory::Indices child_map;
@@ -199,8 +159,7 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
         update_columns.reserve(block_size);
         double task_minimum = std::numeric_limits<double>::infinity();
         std::size_t task_inherited = 0;
-        std::size_t task_huge_hints = prefer_huge_pages && memory::advise_huge_pages(position.data(), position.size() * sizeof(int));
-        finish_phase(Memory);
+        watch.lap(Phase::Memory);
 
         // Only group heads own numerical work; absorbed scalar nodes are skipped
         for (int index = 0; index < count; ++index) {
@@ -234,26 +193,23 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
             auto& update=buffer.values;
             const int  only_child = symbolic.reuse_child[first];
             const bool inherit    = only_child != -1;
-            finish_phase(Assembly);
+            watch.lap(Phase::OriginalEntries);
 
             // Reuse a matching child's packed storage instead of copying its trailing matrix.
             // Eliminated leading rows stay allocated; origin exposes the remaining subtriangle.
             if (inherit) {
                 const int child_origin = contributions[only_child].origin;
                 buffer = std::move(contributions[only_child]);
-                finish_phase(Memory);
+                watch.lap(Phase::Memory);
                 const PackedLower child_lower{update.data(), child_origin};
                 for (int i = 0; i < size; ++i) { column[i] += child_lower(i, 0); }
                 buffer.origin = child_origin + 1;
                 ++task_inherited;
-                finish_phase(Assembly);
+                watch.lap(Phase::ExtendAdd);
             } else {
                 buffer.reset(updates);
                 allocate_bytes(update.size() * sizeof(double));
-                if (prefer_huge_pages && memory::advise_huge_pages(update.data(), update.size() * sizeof(double))) {
-                    ++task_huge_hints;
-                }
-                finish_phase(Memory);
+                watch.lap(Phase::Memory);
             }
 
             // Extend-add all child Schur complements into this scalar front
@@ -299,7 +255,6 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                     }
                 };
                 if constexpr (Parallel) {
-#ifdef _OPENMP
                     if (child_size >= 1024) {
                         const int tiles = (child_size + 31) / 32;
 #pragma omp taskloop grainsize(1) shared(assemble_rows)
@@ -307,24 +262,23 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                             assemble_rows(tile * 32, std::min(child_size, (tile + 1) * 32));
                         }
                     } else { assemble_rows(0, child_size); }
-#endif
                 } else {
                     assemble_rows(0, child_size);
                 }
-                finish_phase(Assembly);
+                watch.lap(Phase::ExtendAdd);
 
                 // Child storage has no further consumers after its parent assembles it
                 release_bytes(contributions[child].values.size() * sizeof(double));
                 contributions[child].release();
-                finish_phase(Memory);
+                watch.lap(Phase::Memory);
             }
-            finish_phase(Other);
+            watch.lap(Phase::Other);
 
             // Read the group's contribution columns together. Row-wise tiles
             // turn repeated strided gathers into contiguous lower-triangle reads.
             const ColumnPanel<double> front_panel{panel_columns.data(), size, width};
             kernel::add_panel(std::as_const(buffer).lower(), front_panel);
-            finish_phase(Assembly);
+            watch.lap(Phase::ExtendAdd);
 
             // Factor only the dense leading block, then solve its rectangular
             // suffix as multiple right-hand sides with register-blocked TRSM.
@@ -335,9 +289,9 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                                          std::to_string(symbolic.row[begin + bad]));
             }
             task_minimum = std::min(task_minimum, panel_minimum);
-            finish_phase(Elimination);
+            watch.lap(Phase::LeadingBlock);
             kernel::trsm(front_panel, inverse);
-            finish_phase(PivotCorrection);
+            watch.lap(Phase::TriangularSolve);
             task_inherited += width - 1;
             buffer.origin += width - 1;
 
@@ -350,29 +304,25 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
                 update_columns.push_back(panel_columns[local] + width - local);
             }
             kernel::syrk({update_columns.data(), trailing, width}, buffer.lower(), schur_scratch);
-            finish_phase(SchurUpdate);
+            watch.lap(Phase::Schur);
             if (symbolic.parent[pivot] == -1) {
                 release_bytes(update.size() * sizeof(double));
                 buffer.release();
-                finish_phase(Memory);
+                watch.lap(Phase::Memory);
             }
-            finish_phase(Other);
+            watch.lap(Phase::Other);
         }
 
         // Combine only small task summaries; factor columns and child buffers need no lock
         if constexpr (Parallel) {
-#ifdef _OPENMP
 #pragma omp critical(mf_factor_statistics)
-#endif
             {
                 minimum_pivot    = std::min(minimum_pivot, task_minimum);
                 inherited_fronts += task_inherited;
-                huge_page_hints_accepted += task_huge_hints;
             }
         } else {
             minimum_pivot    = task_minimum;
             inherited_fronts = task_inherited;
-            huge_page_hints_accepted += task_huge_hints;
         }
     };
 
@@ -497,6 +447,7 @@ void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const Facto
     if (options.type==Factorization::QR) throw std::runtime_error("QR requires a QRSymbolic plan");
     if (options.type==Factorization::LLT) {
         threads=options.threads;
+        profile=options.profile;
         update_block_size=options.block_size ? options.block_size : 128;
         supernode_size=options.supernode_size;
         CholeskyFactor::factorize(matrix,symbolic);
@@ -504,6 +455,7 @@ void Factor::factorize(const Matrix& matrix,const Symbolic& symbolic,const Facto
         expanded_=GeneralMatrix::from_symmetric(matrix);
         pivot_.kind=options.type==Factorization::LU ? PivotFactor::Kind::General : PivotFactor::Kind::Symmetric;
         pivot_.threads=options.threads;
+        pivot_.profile=options.profile;
         pivot_.block_size=options.block_size ? options.block_size : 64;
         pivot_.supernode_size=options.supernode_size ? options.supernode_size : 96;
         pivot_.rank_tolerance=options.rank_tolerance;
@@ -524,6 +476,7 @@ void Factor::factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,cons
     }
     pivot_.kind=options.type==Factorization::LU ? PivotFactor::Kind::General : PivotFactor::Kind::Symmetric;
     pivot_.threads=options.threads;
+    pivot_.profile=options.profile;
     pivot_.block_size=options.block_size ? options.block_size : 64;
     pivot_.supernode_size=options.supernode_size ? options.supernode_size : 96;
     pivot_.rank_tolerance=options.rank_tolerance;
