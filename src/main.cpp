@@ -31,11 +31,10 @@
 #endif
 
 /**
- * Execute one-thread scalar multifrontal benchmark trials.
+ * Factorize and solve one matrix.
  *
  * Import, ordering, permutation and symbolic analysis are timed separately.
- * Each trial refactorizes the same matrix from scratch; triangular solves do
- * not reuse earlier solutions. Residual checks are outside measured solve time.
+ * Residual checks are outside measured solve time.
  * --analyze-only provides a cheap fill/memory-work estimate before factorizing.
  */
 int main(int argc, char** argv) {
@@ -85,7 +84,6 @@ int main(int argc, char** argv) {
         }
         if(qr_mode || matrix_type=="qr") return mf::run_qr_driver(argc,argv,output);
         if (matrix_type != "spd") { return mf::run_pivot_driver(argc, argv, output); }
-        int         repeat       = 1;
         std::string ordering     = "nd";
         bool        analyze_only = false;
         int         update_block = 128;
@@ -97,9 +95,7 @@ int main(int argc, char** argv) {
         bool        huge_pages   = false;
         for (int i = 2; i < argc; ++i) {
             const std::string option = argv[i];
-            if (option == "--repeat" && i + 1 < argc) {
-                repeat = std::stoi(argv[++i]);
-            } else if (option == "--matrix-type" && i + 1 < argc) {
+            if (option == "--matrix-type" && i + 1 < argc) {
                 ++i;
             } else if (option == "--ordering" && i + 1 < argc) {
                 ordering = argv[++i];
@@ -123,15 +119,15 @@ int main(int argc, char** argv) {
                 throw std::runtime_error("Unknown/incomplete option: " + option);
             }
         }
-        if (repeat < 1 || update_block < 1 || update_block > 256 ||
+        if (update_block < 1 || update_block > 256 ||
             (ordering != "nd" && ordering != "natural")) {
-            throw std::runtime_error("Invalid repeat, update block, or ordering method");
+            throw std::runtime_error("Invalid update block or ordering method");
         }
         if (!std::isfinite(reference_s) || reference_s < 0.0) {
             throw std::runtime_error("Reference seconds must be finite and nonnegative");
         }
-        if (profile_mode != "off" && profile_mode != "on" && profile_mode != "alternate") {
-            throw std::runtime_error("--profile-factor expects off, on, or alternate");
+        if (profile_mode != "off" && profile_mode != "on") {
+            throw std::runtime_error("--profile-factor expects off or on");
         }
         if (thread_count < 1) { throw std::runtime_error("--threads must be positive"); }
         if ((thread_sweep || thread_count > 1) && profile_mode != "off") {
@@ -216,9 +212,6 @@ int main(int argc, char** argv) {
         factor_options.block_size=update_block;
         factor_options.supernode_size=supernode_size;
         factor.prefer_huge_pages = huge_pages;
-        std::vector<double> totals;
-        std::vector<double> normal_factor_times;
-        std::vector<double> profiled_factor_times;
         std::vector<int> thread_counts{thread_count};
         if (thread_sweep) {
             thread_counts.clear();
@@ -228,33 +221,28 @@ int main(int argc, char** argv) {
             }
 #endif
         }
-        std::vector<std::vector<double>> thread_factor_times(thread_counts.size());
-        std::vector<std::vector<double>> thread_numeric_times(thread_counts.size());
+        double first_factor_s = 0.0;
+        double total_s        = 0.0;
 
-        const bool single = repeat * thread_counts.size() == 1;
+        const bool single = thread_counts.size() == 1;
         if (text) {
             report.section("Factorization and solve" + (single ? ", " + std::to_string(thread_counts[0]) +
                            (thread_counts[0] == 1 ? " thread" : " threads") : std::string()));
-            if (!single) { report.header({"Run", "Threads", "Factor", "Solve", "Total", "Residual", "Error"}); }
+            if (!single) { report.header({"Threads", "Factor", "Solve", "Total", "Speedup", "Residual"}); }
         }
 
-        // Time complete fresh factorizations and both sparse triangular passes
-        for (int trial = 0; trial < repeat * static_cast<int>(thread_counts.size()); ++trial) {
-            const int thread_index = trial / repeat;
-            factor.threads = thread_counts[thread_index];
-            // Alternate in one process to compare identical matrices, orderings and factor capacity
-            factor.profile_enabled = profile_mode == "on" || (profile_mode == "alternate" && trial % 2 == 1);
+        // Time a fresh factorization and both sparse triangular passes per thread count
+        factor.profile_enabled = profile_mode == "on";
+        for (std::size_t run = 0; run < thread_counts.size(); ++run) {
             const auto factor_start = Clock::now();
-            factor_options.threads=thread_counts[thread_index];
+            factor_options.threads=thread_counts[run];
             factor.factorize(permuted, symbolic,factor_options);
             const auto factor_end = Clock::now();
             const auto solution   = factor.solve(permuted_rhs);
             const auto solve_end  = Clock::now();
-            totals.push_back(seconds(factor_start, solve_end));
-            auto& factor_times = factor.profile_enabled ? profiled_factor_times : normal_factor_times;
-            factor_times.push_back(seconds(factor_start, factor_end));
-            thread_factor_times[thread_index].push_back(seconds(factor_start, factor_end));
-            thread_numeric_times[thread_index].push_back(totals.back());
+            const double factor_s = seconds(factor_start, factor_end);
+            if (run == 0) { first_factor_s = factor_s; }
+            total_s = seconds(factor_start, solve_end);
 
             // Verify against the original operator, outside the timed solve region
             std::vector<double> original_x(matrix.n);
@@ -277,15 +265,16 @@ int main(int argc, char** argv) {
             if (text) {
                 using mf::Report;
                 if (single) {
-                    report.field("Factor", Report::seconds(seconds(factor_start, factor_end)));
+                    report.field("Factor", Report::seconds(factor_s));
                     report.field("Solve", Report::seconds(seconds(factor_end, solve_end)));
                     report.field("Residual", Report::scientific(residual), "relative");
                     report.field("Error", Report::scientific(error), "relative, known solution");
                 } else {
-                    report.row({std::to_string(trial + 1), std::to_string(factor.threads),
-                            Report::seconds(seconds(factor_start, factor_end)),
-                            Report::seconds(seconds(factor_end, solve_end)), Report::seconds(totals.back()),
-                            Report::scientific(residual), Report::scientific(error)});
+                    std::ostringstream speedup;
+                    speedup << std::fixed << std::setprecision(2) << first_factor_s / factor_s;
+                    report.row({std::to_string(factor.threads), Report::seconds(factor_s),
+                                Report::seconds(seconds(factor_end, solve_end)), Report::seconds(total_s),
+                                speedup.str(), Report::scientific(residual)});
                 }
                 if (factor.profile_enabled) {
                     const auto& phase = factor.phase_seconds;
@@ -297,9 +286,9 @@ int main(int argc, char** argv) {
                                  ", other " + Report::seconds(phase[mf::Factor::Other]));
                 }
             } else {
-                std::cout << "trial=" << trial + 1 << " update_block=" << factor.update_block_size_used
-                          << " factor_s=" << seconds(factor_start, factor_end)
-                          << " solve_s=" << seconds(factor_end, solve_end) << " numeric_total_s=" << totals.back()
+                std::cout << "trial=" << run + 1 << " update_block=" << factor.update_block_size_used
+                          << " factor_s=" << factor_s
+                          << " solve_s=" << seconds(factor_end, solve_end) << " numeric_total_s=" << total_s
                           << " relative_residual=" << residual << " relative_solution_error=" << error
                           << " peak_contribution_mib=" << factor.peak_contribution_bytes / 1048576.0
                           << " inherited_fronts=" << factor.inherited_fronts
@@ -327,59 +316,19 @@ int main(int argc, char** argv) {
             }
         }
 
-        // Report every trial above and a conventional median without dropping warm-up runs
-        auto median_time = [](std::vector<double>& times) {
-            std::sort(times.begin(), times.end());
-            const std::size_t middle = times.size() / 2;
-            return times.size() % 2 ? times[middle] : 0.5 * (times[middle - 1] + times[middle]);
-        };
-        const double median = median_time(totals);
-        const double preparation = seconds(loaded, analyzed);
         if (text) {
             using mf::Report;
-            if (!single) {
-                report.section("Median");
-                report.header({"Threads", "Factor", "Total", "Speedup"});
-                const double first = median_time(thread_factor_times[0]);
-                for (std::size_t i = 0; i < thread_counts.size(); ++i) {
-                    const double time = median_time(thread_factor_times[i]);
-                    std::ostringstream speedup;
-                    speedup << std::fixed << std::setprecision(2) << first / time;
-                    report.row({std::to_string(thread_counts[i]), Report::seconds(time),
-                                Report::seconds(median_time(thread_numeric_times[i])), speedup.str()});
-                }
-            }
-            if (!normal_factor_times.empty() && !profiled_factor_times.empty()) {
-                report.field("Factor with profile", Report::seconds(median_time(profiled_factor_times)),
-                             "without " + Report::seconds(median_time(normal_factor_times)));
-            }
             if (reference_s > 0.0) {
-                report.field("Reference", Report::seconds(reference_s), "median total " + Report::seconds(median));
+                report.field("Reference", Report::seconds(reference_s), "total " + Report::seconds(total_s));
             }
             report.section("Factor");
             report.field("Smallest pivot", Report::scientific(factor.minimum_pivot));
             report.field("Update memory", Report::bytes(factor.peak_contribution_bytes), "peak");
             return 0;
         }
-        std::cout << "median_numeric_s=" << median << " min_numeric_s=" << totals.front()
-                  << " median_preparation_plus_numeric_s=" << preparation + median;
         if (reference_s > 0.0) {
-            std::cout << " reference_femaster_s=" << reference_s
-                      << " numeric_vs_reference=" << median / reference_s;
-        }
-        std::cout << '\n';
-        if (!normal_factor_times.empty() && !profiled_factor_times.empty()) {
-            const double normal   = median_time(normal_factor_times);
-            const double profiled = median_time(profiled_factor_times);
-            std::cout << "unprofiled_median_factor_s=" << normal << " profiled_median_factor_s=" << profiled
-                      << " profiling_time_ratio=" << profiled / normal << '\n';
-        }
-        const double first_factor = median_time(thread_factor_times[0]);
-        for (std::size_t index = 0; index < thread_counts.size(); ++index) {
-            const double time = median_time(thread_factor_times[index]);
-            std::cout << "thread_summary=" << thread_counts[index] << " median_factor_s=" << time
-                      << " median_numeric_s=" << median_time(thread_numeric_times[index])
-                      << " factor_speedup_vs_first=" << first_factor / time << '\n';
+            std::cout << "reference_femaster_s=" << reference_s
+                      << " numeric_vs_reference=" << total_s / reference_s << '\n';
         }
         return 0;
     } catch (const std::exception& error) {

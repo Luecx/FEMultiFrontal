@@ -15,7 +15,7 @@ zstd -dc benchmark/indefinite/haken.mtx.zst > /tmp/haken-profile.mtx
 FEMF_LDLT_PROFILE=1 taskset -c 90 \
   ./build/native/mfsolve /tmp/haken-profile.mtx \
   --matrix-type symmetric --ordering nd --threads 1 \
-  --ldlt-block-size 32 --repeat 3 \
+  --ldlt-block-size 32 \
   2>&1 | tee /tmp/ldlt-profile-detailed.txt
 ```
 

@@ -58,10 +58,11 @@ def run(name, index):
                 exe = args.baseline if variant == "A" else args.candidate
                 cmd = ["taskset", "-c", str(cpu), str(exe.resolve()), str(matrix),
                        "--matrix-type", "symmetric", "--ordering", "nd",
-                       "--threads", "1", "--repeat", "3"]
+                       "--threads", "1"]
                 log = logdir / f"{run_index}_{variant}.log"
                 with log.open("w") as f:
-                    subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
+                    for _ in range(3):
+                        subprocess.run(cmd, env=env, stdout=f, stderr=subprocess.STDOUT, check=True)
                 trials = [dict(re.findall(r"(\w+)=([^\s]+)", line))
                           for line in log.read_text().splitlines() if line.startswith("trial=")]
                 if len(trials) != 3:

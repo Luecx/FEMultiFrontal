@@ -72,7 +72,6 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
     // Parse robust-mode settings independently of SPD-only kernel experiments
     std::string matrix_type = "symmetric";
     std::string ordering = "nd";
-    int repeat = 1;
     int threads = 1;
     double rank_tolerance = default_rank_tolerance;
     double pivot_tolerance = default_pivot_tolerance;
@@ -83,7 +82,6 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
         const std::string option = argv[i];
         if (option == "--matrix-type" && i + 1 < argc) { matrix_type = argv[++i]; }
         else if (option == "--ordering" && i + 1 < argc) { ordering = argv[++i]; }
-        else if (option == "--repeat" && i + 1 < argc) { repeat = std::stoi(argv[++i]); }
         else if (option == "--threads" && i + 1 < argc) { threads = std::stoi(argv[++i]); }
         else if (option == "--rank-tolerance" && i + 1 < argc) { rank_tolerance = std::stod(argv[++i]); }
         else if (option == "--pivot-tolerance" && i + 1 < argc) { pivot_tolerance = std::stod(argv[++i]); }
@@ -93,8 +91,8 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
         else { throw std::runtime_error("Unsupported or incomplete pivoted-mode option: " + option); }
     }
     const bool symmetric = matrix_type == "symmetric" || matrix_type == "psd";
-    if ((!symmetric && matrix_type != "general") || repeat < 1 || threads < 1) {
-        throw std::runtime_error("Expected matrix-type spd/symmetric/psd/general and positive repeat/threads");
+    if ((!symmetric && matrix_type != "general") || threads < 1) {
+        throw std::runtime_error("Expected matrix-type spd/symmetric/psd/general and positive threads");
     }
     if (ldlt_block_size < 2 || ldlt_block_size > 256) {
         throw std::runtime_error("--ldlt-block-size must be in [2,256]");
@@ -225,77 +223,63 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
     options.threads=threads;
     options.block_size=ldlt_block_size;
     options.supernode_size=ldlt_supernode_size;
-    FactorStatistics stats;
-    std::vector<double> totals;
     if (text) {
         report.section("Factorization and solve, " + std::to_string(threads) + (threads == 1 ? " thread" : " threads"));
-        if (repeat > 1) { report.header({"Run", "Factor", "Solve", "Total", "Residual"}); }
     }
-    for (int trial = 0; trial < repeat; ++trial) {
-        const auto begin = Clock::now();
-        const double cpu_begin = process_cpu_seconds();
-        factor.factorize(permuted, symbolic,options);
-        const double cpu_factored = process_cpu_seconds();
-        const auto factored = Clock::now();
-        stats=factor.statistics();
-        if (matrix_type == "psd" && stats.negative_directions != 0) {
-            throw std::runtime_error("The declared PSD matrix has negative pivot directions");
-        }
-        // A single run reports each step as soon as it is done
-        if (text && repeat == 1) {
-            report.field("Factor", Report::seconds(elapsed(begin, factored)));
-        }
-        const auto solve_begin = Clock::now();
-        const double cpu_solve_begin = process_cpu_seconds();
-        const auto solution = factor.solve(permuted_rhs);
-        const double cpu_solved = process_cpu_seconds();
-        const auto solved = Clock::now();
-        totals.push_back(elapsed(begin, solved));
-
-        // Verify the complete original operator; singular solutions need not equal exact
-        std::vector<double> x(matrix.n);
-        for (int i = 0; i < matrix.n; ++i) { x[order[i]] = solution[i]; }
-        const auto product = matrix.multiply(x);
-        long double residual = 0.0L;
-        long double norm = 0.0L;
-        for (int i = 0; i < matrix.n; ++i) {
-            const long double difference = static_cast<long double>(product[i]) - rhs[i];
-            residual += difference * difference;
-            norm += static_cast<long double>(rhs[i]) * rhs[i];
-        }
-        const long double relative = norm > 0.0L ? std::sqrt(residual / norm) : std::sqrt(residual);
-        if (text && repeat == 1) {
-            report.field("Solve", Report::seconds(elapsed(solve_begin, solved)));
-            report.field("Residual", Report::scientific(static_cast<double>(relative)), "relative");
-        } else if (text) {
-            report.row({std::to_string(trial + 1), Report::seconds(elapsed(begin, factored)),
-                        Report::seconds(elapsed(factored, solved)), Report::seconds(totals.back()),
-                        Report::scientific(static_cast<double>(relative))});
-        } else {
-            std::cout << "trial=" << trial + 1 << " factor_s=" << elapsed(begin, factored)
-                      << " solve_s=" << elapsed(factored, solved) << " numeric_total_s=" << totals.back()
-                      << " factor_cpu_s=" << cpu_factored-cpu_begin
-                      << " solve_cpu_s=" << cpu_solved-cpu_solve_begin
-                      << " numeric_cpu_s=" << (cpu_factored-cpu_begin)+(cpu_solved-cpu_solve_begin)
-                      << " rank_estimate=" << stats.rank << " nullity_estimate=" << matrix.n - stats.rank
-                      << " solution_unique=" << int(stats.rank == matrix.n) << " max_front=" << stats.maximum_front
-                      << " delayed_candidates=" << stats.delayed_candidates << " pivots_2x2=" << stats.two_by_two_pivots
-                      << " relative_residual=" << relative;
-            if (symmetric) {
-                std::cout << " inertia_positive=" << stats.positive_directions << " inertia_negative=" << stats.negative_directions
-                          << " inertia_zero=" << matrix.n - stats.rank;
-            }
-            std::cout << '\n';
-        }
-        if (!std::isfinite(relative) || relative > std::max(1e-8, 100.0 * rank_tolerance)) {
-            throw std::runtime_error("Pivoted benchmark residual failed");
-        }
+    const auto begin = Clock::now();
+    const double cpu_begin = process_cpu_seconds();
+    factor.factorize(permuted, symbolic,options);
+    const double cpu_factored = process_cpu_seconds();
+    const auto factored = Clock::now();
+    const auto stats = factor.statistics();
+    if (matrix_type == "psd" && stats.negative_directions != 0) {
+        throw std::runtime_error("The declared PSD matrix has negative pivot directions");
     }
-    std::sort(totals.begin(), totals.end());
-    const std::size_t middle = totals.size() / 2;
-    const double median = totals.size() % 2 ? totals[middle] : 0.5 * (totals[middle - 1] + totals[middle]);
+    // Report each step as soon as it is done
     if (text) {
-        if (repeat > 1) { report.row({"Median", "", "", Report::seconds(median)}); }
+        report.field("Factor", Report::seconds(elapsed(begin, factored)));
+    }
+    const auto solve_begin = Clock::now();
+    const double cpu_solve_begin = process_cpu_seconds();
+    const auto solution = factor.solve(permuted_rhs);
+    const double cpu_solved = process_cpu_seconds();
+    const auto solved = Clock::now();
+
+    // Verify the complete original operator; singular solutions need not equal exact
+    std::vector<double> x(matrix.n);
+    for (int i = 0; i < matrix.n; ++i) { x[order[i]] = solution[i]; }
+    const auto product = matrix.multiply(x);
+    long double residual = 0.0L;
+    long double norm = 0.0L;
+    for (int i = 0; i < matrix.n; ++i) {
+        const long double difference = static_cast<long double>(product[i]) - rhs[i];
+        residual += difference * difference;
+        norm += static_cast<long double>(rhs[i]) * rhs[i];
+    }
+    const long double relative = norm > 0.0L ? std::sqrt(residual / norm) : std::sqrt(residual);
+    if (text) {
+        report.field("Solve", Report::seconds(elapsed(solve_begin, solved)));
+        report.field("Residual", Report::scientific(static_cast<double>(relative)), "relative");
+    } else {
+        std::cout << "trial=1 factor_s=" << elapsed(begin, factored)
+                  << " solve_s=" << elapsed(solve_begin, solved) << " numeric_total_s=" << elapsed(begin, solved)
+                  << " factor_cpu_s=" << cpu_factored-cpu_begin
+                  << " solve_cpu_s=" << cpu_solved-cpu_solve_begin
+                  << " numeric_cpu_s=" << (cpu_factored-cpu_begin)+(cpu_solved-cpu_solve_begin)
+                  << " rank_estimate=" << stats.rank << " nullity_estimate=" << matrix.n - stats.rank
+                  << " solution_unique=" << int(stats.rank == matrix.n) << " max_front=" << stats.maximum_front
+                  << " delayed_candidates=" << stats.delayed_candidates << " pivots_2x2=" << stats.two_by_two_pivots
+                  << " relative_residual=" << relative;
+        if (symmetric) {
+            std::cout << " inertia_positive=" << stats.positive_directions << " inertia_negative=" << stats.negative_directions
+                      << " inertia_zero=" << matrix.n - stats.rank;
+        }
+        std::cout << '\n';
+    }
+    if (!std::isfinite(relative) || relative > std::max(1e-8, 100.0 * rank_tolerance)) {
+        throw std::runtime_error("Pivoted benchmark residual failed");
+    }
+    if (text) {
         report.section("Rank");
         report.field("Rank", Report::count(stats.rank) + " of " + Report::count(matrix.n),
                      "estimated from the pivots");
@@ -323,7 +307,6 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
                   << " fast_pivots=" << stats.fast_path_pivots
                   << " fallback_searches=" << stats.fallback_searches << '\n';
     }
-    std::cout << "median_numeric_s=" << median << '\n';
     return 0;
 }
 

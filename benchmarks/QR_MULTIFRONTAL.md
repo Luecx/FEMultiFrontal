@@ -98,7 +98,7 @@ MATRIX=/tmp/femf-qr-matrix.femf
 
 for t in 1 4 8 16 32 48; do
     /usr/bin/time -v ./build/native-omp/mfsolve "$MATRIX" \
-      --factorization qr --threads "$t" --repeat 3 \
+      --factorization qr --threads "$t" \
       --ordering nd --block-size 32 --supernode-size 96
 done 2>&1 | tee qr-warp9.log
 ```
@@ -108,7 +108,7 @@ For a symmetric positive-definite stiffness matrix, run LLT on the
 
 ```bash
 ./build/native-omp/mfsolve /absolute/path/to/stiffness.mtx \
-  --matrix-type spd --threads 48 --repeat 3
+  --matrix-type spd --threads 48
 ```
 
 The QR output includes load/symbolic/factor/solve time, structural work
@@ -166,7 +166,7 @@ for matrix in grid3d_block random_general disconnected grid2d_block \
     for t in 1 4 16; do
         echo "MATRIX=$matrix THREADS=$t"
         ./build/native-omp/mfsolve "benchmark/qr_matrices/$matrix.mtx" \
-            --factorization qr --threads "$t" --repeat 3
+            --factorization qr --threads "$t"
     done
 done | tee qr-baseline-v2.log
 ```

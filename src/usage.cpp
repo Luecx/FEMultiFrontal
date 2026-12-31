@@ -18,8 +18,6 @@ Method
 All methods
   --threads N               number of threads (1)
   --ordering nd|natural     fill-reducing ordering (nd)
-  --repeat N                factorize and solve N times and report
-                            the median, for benchmarks (1)
   --block-size N            columns per dense panel
   --supernode-size N        largest number of merged columns
   --analyze-only            stop after the symbolic analysis
@@ -32,9 +30,9 @@ LDLT and LU
   --pivot-tolerance R       threshold for stable pivots (0.01)
 
 LLT
-  --thread-sweep            repeat with 1, 2, 4, 8 and 16 threads
+  --thread-sweep            compare 1, 2, 4, 8 and 16 threads
   --huge-pages              ask for huge pages
-  --profile-factor off|on|alternate
+  --profile-factor off|on
   --reference-seconds T     compare with this time
 
 QR

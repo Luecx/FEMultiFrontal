@@ -95,7 +95,7 @@ PY
 run() {
     local variant="$1" matrix="$2" mode="$3"
     local bin="$OUT/mfsolve-$variant"
-    local args=(--matrix-type "$mode" --ordering nd --threads 1 --repeat 1)
+    local args=(--matrix-type "$mode" --ordering nd --threads 1)
     if [[ "$mode" == spd ]]; then
         args+=(--update-block 128)
     else
