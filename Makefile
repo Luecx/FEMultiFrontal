@@ -20,7 +20,7 @@ BUILD_DIR := build/$(VARIANT)
 
 LIB_SOURCES := $(filter-out src/main.cpp,$(wildcard src/*.cpp src/ldlt/*.cpp src/kernel/*/*.cpp))
 LIB_OBJECTS := $(LIB_SOURCES:src/%.cpp=$(BUILD_DIR)/%.o)
-TEST_OBJECTS := $(BUILD_DIR)/tests/math.o $(BUILD_DIR)/tests/check.o $(BUILD_DIR)/tests/robustness.o $(BUILD_DIR)/tests/pivot_update.o $(BUILD_DIR)/tests/blas12.o $(BUILD_DIR)/tests/blas3.o $(BUILD_DIR)/tests/pivot_candidates.o $(BUILD_DIR)/tests/assembly.o $(BUILD_DIR)/tests/parallel_solve.o $(BUILD_DIR)/tests/qr.o
+TEST_OBJECTS := $(BUILD_DIR)/tests/math.o $(BUILD_DIR)/tests/check.o $(BUILD_DIR)/tests/robustness.o $(BUILD_DIR)/tests/pivot_update.o $(BUILD_DIR)/tests/blas12.o $(BUILD_DIR)/tests/blas3.o $(BUILD_DIR)/tests/pivot_candidates.o $(BUILD_DIR)/tests/assembly.o $(BUILD_DIR)/tests/parallel_solve.o $(BUILD_DIR)/tests/qr.o $(BUILD_DIR)/tests/nullspace.o
 OBJECTS := $(LIB_OBJECTS) $(BUILD_DIR)/main.o $(TEST_OBJECTS)
 
 .PHONY: all check test clean
@@ -50,6 +50,9 @@ $(BUILD_DIR)/tests/assembly: $(LIB_OBJECTS) $(BUILD_DIR)/tests/assembly.o
 $(BUILD_DIR)/tests/parallel_solve: $(LIB_OBJECTS) $(BUILD_DIR)/tests/parallel_solve.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
+$(BUILD_DIR)/tests/nullspace: $(LIB_OBJECTS) $(BUILD_DIR)/tests/nullspace.o
+	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
+
 $(BUILD_DIR)/tests/qr: $(LIB_OBJECTS) $(BUILD_DIR)/tests/qr.o
 	$(CXX) $^ $(LDFLAGS) $(LDLIBS) -o $@
 
@@ -67,7 +70,7 @@ $(BUILD_DIR)/tests/%.o: tests/%.cpp
 	@mkdir -p $(@D)
 	$(CXX) $(CPPFLAGS) $(CXXFLAGS) -MMD -MP -c $< -o $@
 
-check: $(BUILD_DIR)/tests/math $(BUILD_DIR)/tests/check $(BUILD_DIR)/tests/robustness $(BUILD_DIR)/tests/pivot_update $(BUILD_DIR)/tests/blas12 $(BUILD_DIR)/tests/blas3 $(BUILD_DIR)/tests/pivot_candidates $(BUILD_DIR)/tests/assembly $(BUILD_DIR)/tests/parallel_solve $(BUILD_DIR)/tests/qr
+check: $(BUILD_DIR)/tests/math $(BUILD_DIR)/tests/check $(BUILD_DIR)/tests/robustness $(BUILD_DIR)/tests/pivot_update $(BUILD_DIR)/tests/blas12 $(BUILD_DIR)/tests/blas3 $(BUILD_DIR)/tests/pivot_candidates $(BUILD_DIR)/tests/assembly $(BUILD_DIR)/tests/parallel_solve $(BUILD_DIR)/tests/qr $(BUILD_DIR)/tests/nullspace
 	./$(BUILD_DIR)/tests/math
 	./$(BUILD_DIR)/tests/check
 	./$(BUILD_DIR)/tests/robustness
@@ -78,6 +81,7 @@ check: $(BUILD_DIR)/tests/math $(BUILD_DIR)/tests/check $(BUILD_DIR)/tests/robus
 	./$(BUILD_DIR)/tests/assembly
 	./$(BUILD_DIR)/tests/parallel_solve
 	./$(BUILD_DIR)/tests/qr
+	./$(BUILD_DIR)/tests/nullspace
 
 test: check
 
