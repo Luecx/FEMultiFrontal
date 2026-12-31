@@ -129,6 +129,64 @@ void test_case(Case kind,int threads) {
               << " delays=" << ldlt.delayed_candidates
               << " pivots2=" << ldlt.two_by_two_pivots << " PASS\n";
 }
+
+// Four dense unsymmetric branches with one separator, large enough for a task
+// per branch. The factors must not depend on the number of threads.
+mf::GeneralMatrix make_unsymmetric() {
+    constexpr int size=420, root=branches*size;
+    mf::GeneralMatrix a;
+    a.n=root+1;
+    a.ptr.push_back(0);
+    for (int c=0;c<a.n;++c) {
+        const int begin=c/size*size;
+        for (int r=c==root ? 0 : begin;r<(c==root ? root : begin+size);++r) {
+            a.row.push_back(r);
+            a.value.push_back(std::sin(0.7*r+1.3*c)+(r==c ? 30.0 : 0.0));
+        }
+        a.row.push_back(root);
+        a.value.push_back(c==root ? 50.0 : 0.01*std::cos(c));
+        a.ptr.push_back(a.row.size());
+    }
+    return a;
+}
+
+void test_unsymmetric(const std::vector<int>& counts) {
+    auto a=make_unsymmetric();
+    const auto symbolic=mf::Symbolic::analyze(a.ordering_graph());
+    int large=0;
+    for (std::size_t i=0;i+1<symbolic.parent.size();++i) {
+        const int parent=symbolic.parent[i];
+        large+=parent==a.n-1 && symbolic.subtree_work[i]>2e7 && symbolic.subtree_size[i]>256;
+    }
+    require(large==branches,"LU branches are too small for tasks");
+
+    std::vector<double> exact(a.n), first;
+    for (int i=0;i<a.n;++i) { exact[i]=std::sin(0.071*(i+1)); }
+    const auto rhs=a.multiply(exact);
+    for (int threads:counts) {
+        mf::PivotFactor lu;
+        lu.kind=mf::PivotFactor::Kind::General;
+        lu.threads=threads;
+        lu.factorize(a,symbolic);
+        const auto x=lu.solve(rhs);
+        require(lu.rank==a.n && relative(x,exact)<1e-8,"LU forward error");
+        if (first.empty()) { first=x; }
+        require(x==first,"LU depends on the number of threads");
+    }
+
+    // An error inside a task has to reach the caller
+    a.value[a.ptr[1]]=std::nan("");
+    for (int threads:counts) {
+        mf::PivotFactor lu;
+        lu.kind=mf::PivotFactor::Kind::General;
+        lu.threads=threads;
+        bool rejected=false;
+        try { lu.factorize(a,symbolic); }
+        catch (const std::runtime_error&) { rejected=true; }
+        require(rejected && !lu.ready,"LU accepted a nonfinite matrix");
+    }
+    std::cout << "PASS: unsymmetric LU with " << counts.size() << " thread counts\n";
+}
 } // namespace
 
 int main() {
@@ -144,6 +202,7 @@ int main() {
                 test_case(kind,threads);
             }
         }
+        test_unsymmetric(counts);
     } catch (const std::exception& e) {
         std::cerr << "FAIL parallel solve: " << e.what() << '\n';
         return 1;

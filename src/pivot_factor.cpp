@@ -18,12 +18,10 @@
 #include "kernel/blas2/ger.h"
 #include "kernel/blas2/trsv_panel.h"
 #include "math/pivot_root.h"
+#include "multifrontal_engine.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
-#include <exception>
-#include <functional>
 #include <limits>
 #include <numeric>
 #include <span>
@@ -121,12 +119,12 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
     }
 
     // Dynamic payloads and accepted records have one writer per original front
-    std::vector<NumericFront> contributions(n);
+    engine::MultifrontalEngine<NumericFront> driver(symbolic, 1, false);
+    driver.prepare_contributions();
+    auto& contributions = driver.contributions;
     std::vector<std::vector<GeneralPivot>> records(n);
     std::vector<std::size_t> delays(n, 0);
     std::vector<std::size_t> widths(n, 0);
-    std::atomic<bool> failed{false};
-    std::exception_ptr failure;
     auto process = [&](int owner) {
         NumericFront front;
         front.rows.assign(symbolic.row.begin()+symbolic.ptr[owner],
@@ -271,63 +269,15 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
         }
     };
 
-    // Schedule coarse independent subtrees; pivot selection remains local and deterministic
-    std::function<void(int, int)> visit;
-    visit = [&](int root, int depth) {
-        if (failed.load(std::memory_order_relaxed)) { return; }
-        try {
-            if (threads == 1 || symbolic.subtree_size[root] <= 256 || symbolic.subtree_work[root] <= 2e7 || depth >= 64) {
-                const int begin = symbolic.subtree_begin[root];
-                const int end = begin + symbolic.subtree_size[root];
-                for (int p = begin; p < end; ++p) {
-                    if (failed.load(std::memory_order_relaxed)) { return; }
-                    process(symbolic.postorder[p]);
-                }
-            } else {
-                std::vector<int> chain{root};
-                int head = root;
-                while (symbolic.first_child[head] != -1 && symbolic.next_child[symbolic.first_child[head]] == -1) {
-                    head = symbolic.first_child[head]; chain.push_back(head);
-                }
-#ifdef _OPENMP
-#pragma omp taskgroup
-#endif
-                {
-                    for (int child = symbolic.first_child[head]; child != -1; child = symbolic.next_child[child]) {
-#ifdef _OPENMP
-#pragma omp task firstprivate(child, depth) shared(visit)
-#endif
-                        visit(child, depth + 1);
-                    }
-                }
-                if (failed.load(std::memory_order_relaxed)) { return; }
-                for (auto p = chain.rbegin(); p != chain.rend(); ++p) { process(*p); }
-            }
-        } catch (...) {
-#ifdef _OPENMP
-#pragma omp critical(mf_pivot_failure)
-#endif
-            { if (!failure) { failure = std::current_exception(); } }
-            failed.store(true, std::memory_order_relaxed);
+    // Pivot selection only depends on the front, so the result is the same for
+    // every number of threads
+    auto run_nodes = [&](const int* nodes, int count) {
+        for (int i = 0; i < count; ++i) {
+            if (driver.failed.load(std::memory_order_relaxed)) { return; }
+            process(nodes[i]);
         }
     };
-#ifdef _OPENMP
-    if (threads > 1) {
-#pragma omp parallel num_threads(threads)
-        {
-#pragma omp single
-            {
-#pragma omp taskgroup
-                { for (int root : symbolic.roots) {
-#pragma omp task firstprivate(root) shared(visit)
-                    visit(root, 0);
-                } }
-            }
-        }
-    } else
-#endif
-    { for (int root : symbolic.roots) { visit(root, 0); } }
-    if (failure) { std::rethrow_exception(failure); }
+    driver.execute(threads, true, run_nodes);
 
     // Flatten accepted records in dependency order and compute tolerance-policy diagnostics
     for (int owner : symbolic.postorder) {
