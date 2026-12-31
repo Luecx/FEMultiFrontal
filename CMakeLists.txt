@@ -31,7 +31,7 @@ target_compile_options(femultifrontal_flags INTERFACE
     $<$<BOOL:${FEMULTIFRONTAL_NATIVE}>:-march=native -mtune=native>)
 
 file(GLOB FEMULTIFRONTAL_SOURCES CONFIGURE_DEPENDS
-    src/analysis/*.cpp src/kernel/*/*.cpp src/solve/*.cpp src/solve/*/*.cpp src/support/*.cpp)
+    src/analysis/*.cpp src/analysis/ordering/*.cpp src/kernel/*/*.cpp src/solve/*.cpp src/solve/*/*.cpp src/support/*.cpp)
 add_library(femultifrontal STATIC ${FEMULTIFRONTAL_SOURCES})
 add_library(FEMultiFrontal::femultifrontal ALIAS femultifrontal)
 target_compile_features(femultifrontal PUBLIC cxx_std_20)
