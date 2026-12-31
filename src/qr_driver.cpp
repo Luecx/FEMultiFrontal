@@ -65,7 +65,7 @@ int run_qr_driver(int argc,char** argv,OutputFormat output){
     QRFactor factor;std::vector<double> times;
     if(text){
         report.section("Factorization and solve, "+std::to_string(opt.threads)+(opt.threads==1?" thread":" threads"));
-        report.header({"Run","Factor","Solve","Residual"});
+        if(repeat>1)report.header({"Run","Factor","Solve","Residual"});
     }
     for(int trial=0;trial<repeat;++trial){
         auto t=Clock::now();factor.factorize(a,plan,opt);auto factored=Clock::now();
@@ -73,7 +73,11 @@ int run_qr_driver(int argc,char** argv,OutputFormat output){
         auto prepared=Clock::now();auto x=minimum?factor.solve_minimum_norm(rhs):factor.solve(rhs);auto solved=Clock::now();
         auto residual=a.multiply(x);for(int r=0;r<a.rows();++r)residual[r]-=rhs[r];
         double relative=norm(residual)/std::max(norm(rhs),1e-300);
-        if(text)report.row({std::to_string(trial+1),Report::seconds(sec(t,factored)),
+        if(text&&repeat==1){
+            report.field("Factor",Report::seconds(sec(t,factored)));
+            report.field("Solve",Report::seconds(sec(factored,solved)));
+            report.field("Residual",Report::scientific(relative),"relative");
+        }else if(text)report.row({std::to_string(trial+1),Report::seconds(sec(t,factored)),
             Report::seconds(sec(factored,solved)),Report::scientific(relative)});
         else std::cout<<"trial="<<trial+1<<" rank="<<factor.rank()<<" estimated_rank="<<factor.estimated_rank()
             <<" r_entries="<<factor.r_entries()<<" reflector_entries="<<factor.reflector_entries()

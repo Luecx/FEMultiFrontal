@@ -231,9 +231,11 @@ int main(int argc, char** argv) {
         std::vector<std::vector<double>> thread_factor_times(thread_counts.size());
         std::vector<std::vector<double>> thread_numeric_times(thread_counts.size());
 
+        const bool single = repeat * thread_counts.size() == 1;
         if (text) {
-            report.section("Factorization and solve");
-            report.header({"Run", "Threads", "Factor", "Solve", "Total", "Residual", "Error"});
+            report.section("Factorization and solve" + (single ? ", " + std::to_string(thread_counts[0]) +
+                           (thread_counts[0] == 1 ? " thread" : " threads") : std::string()));
+            if (!single) { report.header({"Run", "Threads", "Factor", "Solve", "Total", "Residual", "Error"}); }
         }
 
         // Time complete fresh factorizations and both sparse triangular passes
@@ -274,10 +276,17 @@ int main(int argc, char** argv) {
             const double error    = std::sqrt(error_squared / exact_squared);
             if (text) {
                 using mf::Report;
-                report.row({std::to_string(trial + 1), std::to_string(factor.threads),
+                if (single) {
+                    report.field("Factor", Report::seconds(seconds(factor_start, factor_end)));
+                    report.field("Solve", Report::seconds(seconds(factor_end, solve_end)));
+                    report.field("Residual", Report::scientific(residual), "relative");
+                    report.field("Error", Report::scientific(error), "relative, known solution");
+                } else {
+                    report.row({std::to_string(trial + 1), std::to_string(factor.threads),
                             Report::seconds(seconds(factor_start, factor_end)),
                             Report::seconds(seconds(factor_end, solve_end)), Report::seconds(totals.back()),
                             Report::scientific(residual), Report::scientific(error)});
+                }
                 if (factor.profile_enabled) {
                     const auto& phase = factor.phase_seconds;
                     report.field("Factor phases", "assembly " + Report::seconds(phase[mf::Factor::Assembly]) +
@@ -328,15 +337,17 @@ int main(int argc, char** argv) {
         const double preparation = seconds(loaded, analyzed);
         if (text) {
             using mf::Report;
-            report.section("Median");
-            report.header({"Threads", "Factor", "Total", "Speedup"});
-            const double first = median_time(thread_factor_times[0]);
-            for (std::size_t i = 0; i < thread_counts.size(); ++i) {
-                const double time = median_time(thread_factor_times[i]);
-                std::ostringstream speedup;
-                speedup << std::fixed << std::setprecision(2) << first / time;
-                report.row({std::to_string(thread_counts[i]), Report::seconds(time),
-                            Report::seconds(median_time(thread_numeric_times[i])), speedup.str()});
+            if (!single) {
+                report.section("Median");
+                report.header({"Threads", "Factor", "Total", "Speedup"});
+                const double first = median_time(thread_factor_times[0]);
+                for (std::size_t i = 0; i < thread_counts.size(); ++i) {
+                    const double time = median_time(thread_factor_times[i]);
+                    std::ostringstream speedup;
+                    speedup << std::fixed << std::setprecision(2) << first / time;
+                    report.row({std::to_string(thread_counts[i]), Report::seconds(time),
+                                Report::seconds(median_time(thread_numeric_times[i])), speedup.str()});
+                }
             }
             if (!normal_factor_times.empty() && !profiled_factor_times.empty()) {
                 report.field("Factor with profile", Report::seconds(median_time(profiled_factor_times)),

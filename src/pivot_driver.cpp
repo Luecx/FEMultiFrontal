@@ -233,7 +233,7 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
     std::vector<double> totals;
     if (text) {
         report.section("Factorization and solve, " + std::to_string(threads) + (threads == 1 ? " thread" : " threads"));
-        report.header({"Run", "Factor", "Solve", "Total", "Residual"});
+        if (repeat > 1) { report.header({"Run", "Factor", "Solve", "Total", "Residual"}); }
     }
     for (int trial = 0; trial < repeat; ++trial) {
         const auto begin = Clock::now();
@@ -245,6 +245,12 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
         if (matrix_type == "psd" && stats.negative_directions != 0) {
             throw std::runtime_error("The declared PSD matrix has negative pivot directions");
         }
+        // A single run reports each step as soon as it is done
+        if (text && repeat == 1) {
+            report.field("Factor", Report::seconds(elapsed(begin, factored)),
+                         accurate_rank ? "accurate rank " + Report::seconds(factor.nullspace().seconds) : "");
+        }
+        const auto solve_begin = Clock::now();
         const double cpu_solve_begin = process_cpu_seconds();
         const auto solution = factor.solve(permuted_rhs);
         const double cpu_solved = process_cpu_seconds();
@@ -263,7 +269,10 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
             norm += static_cast<long double>(rhs[i]) * rhs[i];
         }
         const long double relative = norm > 0.0L ? std::sqrt(residual / norm) : std::sqrt(residual);
-        if (text) {
+        if (text && repeat == 1) {
+            report.field("Solve", Report::seconds(elapsed(solve_begin, solved)));
+            report.field("Residual", Report::scientific(static_cast<double>(relative)), "relative");
+        } else if (text) {
             report.row({std::to_string(trial + 1), Report::seconds(elapsed(begin, factored)),
                         Report::seconds(elapsed(factored, solved)), Report::seconds(totals.back()),
                         Report::scientific(static_cast<double>(relative))});
@@ -305,8 +314,8 @@ int run_pivot_driver(int argc, char** argv, OutputFormat output) {
                      accurate_rank ? "first estimate " + Report::count(stats.estimated_rank) : "estimated from the pivots");
         report.field("Nullspace", Report::count(matrix.n - stats.rank));
         if (accurate_rank) {
-            report.field("Time", Report::seconds(factor.nullspace().seconds),
-                         std::to_string(factor.nullspace().iterations) + " iterations, part of the factor time");
+            report.field("Time", Report::seconds(factor.nullspace().seconds), "part of the factor time");
+            report.field("Iterations", std::to_string(factor.nullspace().iterations));
             // The gap shows whether the rank depends on the tolerance
             const auto& nullspace = factor.nullspace();
             if (nullspace.dimension > 0) {

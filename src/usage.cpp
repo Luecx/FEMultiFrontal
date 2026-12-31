@@ -18,7 +18,8 @@ Method
 All methods
   --threads N               number of threads (1)
   --ordering nd|natural     fill-reducing ordering (nd)
-  --repeat N                factorize and solve N times (1)
+  --repeat N                factorize and solve N times and report
+                            the median, for benchmarks (1)
   --block-size N            columns per dense panel
   --supernode-size N        largest number of merged columns
   --analyze-only            stop after the symbolic analysis
