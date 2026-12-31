@@ -22,6 +22,7 @@ All methods
   --block-size N            columns per dense panel
   --supernode-size N        largest number of merged columns
   --analyze-only            stop after the symbolic analysis
+  --help, -h                show this text
   --output text|raw         readable report or key=value lines
                             (text on a terminal, otherwise raw)
 

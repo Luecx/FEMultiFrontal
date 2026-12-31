@@ -45,9 +45,11 @@ int main(int argc, char** argv) {
             std::cerr << mf::usage;
             return 2;
         }
-        if (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h") {
-            std::cout << mf::usage;
-            return 0;
+        for (int i = 1; i < argc; ++i) {
+            if (std::string(argv[i]) == "--help" || std::string(argv[i]) == "-h") {
+                std::cout << mf::usage;
+                return 0;
+            }
         }
         const auto output = mf::take_output_format(argc, argv);
         const bool text   = output == mf::OutputFormat::Text;
