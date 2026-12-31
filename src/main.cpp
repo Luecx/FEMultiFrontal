@@ -10,6 +10,8 @@
 #include "ordering.h"
 #include "pivot_driver.h"
 #include "qr_driver.h"
+#include "report.h"
+#include "usage.h"
 
 #include <algorithm>
 #include <chrono>
@@ -40,16 +42,15 @@ int main(int argc, char** argv) {
     try {
         // Parse the small standalone command line before opening the matrix
         if (argc < 2) {
-            std::cerr << "Usage: mfsolve matrix.mtx|matrix.femf [--repeat N] [--ordering nd|natural]"
-                         " [--block-size N] [--supernode-size N]"
-                         " [--threads N] [--thread-sweep]"
-                         " [--huge-pages]"
-                         " [--profile-factor off|on|alternate] [--reference-seconds T] [--analyze-only]\n"
-                         "       QR: mfsolve matrix.mtx|matrix.femf --factorization qr [--ordering nd|natural]"
-                         " [--threads N] [--repeat N] [--block-size N] [--supernode-size N]"
-                         " [--minimum-norm] [--profile-qr] [--rank-tolerance R] [--no-relaxed-amalgamation] [--analyze-only]\n";
+            std::cerr << mf::usage;
             return 2;
         }
+        if (std::string(argv[1]) == "--help" || std::string(argv[1]) == "-h") {
+            std::cout << mf::usage;
+            return 0;
+        }
+        const auto output = mf::take_output_format(argc, argv);
+        const bool text   = output == mf::OutputFormat::Text;
         // Conversion is independent of ordering and numeric factorization.
         if (argc>=3 && std::string(argv[2])=="--convert") {
             if (argc!=4 && argc!=6) {
@@ -80,8 +81,8 @@ int main(int argc, char** argv) {
             if (std::string(argv[i]) == "--matrix-type") { matrix_type = argv[i + 1]; }
             if (std::string(argv[i]) == "--factorization" && std::string(argv[i+1])=="qr") qr_mode=true;
         }
-        if(qr_mode || matrix_type=="qr") return mf::run_qr_driver(argc,argv);
-        if (matrix_type != "spd") { return mf::run_pivot_driver(argc, argv); }
+        if(qr_mode || matrix_type=="qr") return mf::run_qr_driver(argc,argv,output);
+        if (matrix_type != "spd") { return mf::run_pivot_driver(argc, argv, output); }
         int         repeat       = 1;
         std::string ordering     = "nd";
         bool        analyze_only = false;
@@ -144,14 +145,17 @@ int main(int argc, char** argv) {
             return std::chrono::duration<double>(end - begin).count();
         };
         std::cout << std::unitbuf << std::setprecision(9);
-        std::cout << "solver=scalar_multifrontal_cholesky threads=" << thread_count
-                  << " thread_sweep=" << int(thread_sweep) << " supernodes=0\n";
-        std::cout << "factor_profile_mode=" << profile_mode << '\n';
+        if (!text) {
+            std::cout << "solver=scalar_multifrontal_cholesky threads=" << thread_count
+                      << " thread_sweep=" << int(thread_sweep) << " supernodes=0\n";
+            std::cout << "factor_profile_mode=" << profile_mode << '\n';
 #if defined(__AVX2__) && defined(__FMA__)
-        std::cout << "dense_backend=avx2_fma baseline_tile=4x8 packed_tile=6x8 transpose_dot=avx2_gather\n";
+            std::cout << "dense_backend=avx2_fma baseline_tile=4x8 packed_tile=6x8 transpose_dot=avx2_gather\n";
 #else
-        std::cout << "dense_kernel=portable transpose_dot=portable\n";
+            std::cout << "dense_kernel=portable transpose_dot=portable\n";
 #endif
+        }
+        mf::Report report(std::cout);
 
         // Import and prepare the immutable permuted matrix and symbolic plan
         const auto start  = Clock::now();
@@ -168,12 +172,30 @@ int main(int argc, char** argv) {
         const auto prepared = Clock::now();
         const auto symbolic = mf::Symbolic::analyze(permuted, thread_count);
         const auto analyzed = Clock::now();
-        std::cout << "matrix_n=" << matrix.n << " lower_nnz=" << matrix.row.size() << '\n';
-        std::cout << "ordering=" << ordering << " factor_nnz=" << symbolic.row.size()
-                  << " max_front=" << symbolic.max_front << " factor_flops=" << symbolic.factor_flops << '\n';
-        std::cout << "load_s=" << seconds(start, loaded) << " ordering_s=" << seconds(loaded, ordered)
-                  << " permutation_s=" << seconds(ordered, prepared) << " symbolic_s=" << seconds(prepared, analyzed) << '\n';
-        std::cout << "factor_storage_mib=" << (symbolic.row.size() * (sizeof(int) + sizeof(double)) / 1048576.0) << '\n';
+        if (text) {
+            using mf::Report;
+            report.title("FEMultiFrontal: Cholesky factorization (LLT)");
+            report.section("Matrix");
+            report.field("File", argv[1]);
+            report.field("Size", Report::dimensions(matrix.n, matrix.n));
+            report.field("Nonzeros", Report::count(matrix.row.size()), "lower triangle");
+            report.section("Analysis");
+            report.field("Ordering", ordering == "nd" ? "nested dissection" : "natural");
+            report.field("Factor nonzeros", Report::count(symbolic.row.size()));
+            report.field("Factor memory", Report::bytes(symbolic.row.size() * (sizeof(int) + sizeof(double))));
+            report.field("Largest front", Report::count(symbolic.max_front));
+            report.field("Operations", Report::operations(symbolic.factor_flops));
+            report.field("Time", Report::seconds(seconds(loaded, analyzed)),
+                         "ordering " + Report::seconds(seconds(loaded, ordered)) +
+                         ", reading the file " + Report::seconds(seconds(start, loaded)));
+        } else {
+            std::cout << "matrix_n=" << matrix.n << " lower_nnz=" << matrix.row.size() << '\n';
+            std::cout << "ordering=" << ordering << " factor_nnz=" << symbolic.row.size()
+                      << " max_front=" << symbolic.max_front << " factor_flops=" << symbolic.factor_flops << '\n';
+            std::cout << "load_s=" << seconds(start, loaded) << " ordering_s=" << seconds(loaded, ordered)
+                      << " permutation_s=" << seconds(ordered, prepared) << " symbolic_s=" << seconds(prepared, analyzed) << '\n';
+            std::cout << "factor_storage_mib=" << (symbolic.row.size() * (sizeof(int) + sizeof(double)) / 1048576.0) << '\n';
+        }
         if (analyze_only) {
             return 0;
         }
@@ -206,6 +228,11 @@ int main(int argc, char** argv) {
         }
         std::vector<std::vector<double>> thread_factor_times(thread_counts.size());
         std::vector<std::vector<double>> thread_numeric_times(thread_counts.size());
+
+        if (text) {
+            report.section("Factorization and solve");
+            report.header({"Run", "Threads", "Factor", "Solve", "Total", "Residual", "Error"});
+        }
 
         // Time complete fresh factorizations and both sparse triangular passes
         for (int trial = 0; trial < repeat * static_cast<int>(thread_counts.size()); ++trial) {
@@ -243,30 +270,47 @@ int main(int argc, char** argv) {
             }
             const double residual = std::sqrt(residual_squared / rhs_squared);
             const double error    = std::sqrt(error_squared / exact_squared);
-            std::cout << "trial=" << trial + 1 << " update_block=" << factor.update_block_size_used
-                      << " factor_s=" << seconds(factor_start, factor_end)
-                      << " solve_s=" << seconds(factor_end, solve_end) << " numeric_total_s=" << totals.back()
-                      << " relative_residual=" << residual << " relative_solution_error=" << error
-                      << " peak_contribution_mib=" << factor.peak_contribution_bytes / 1048576.0
-                      << " inherited_fronts=" << factor.inherited_fronts
-                      << " minimum_pivot=" << factor.minimum_pivot
-                      << " schur_kernel=packed"
-                      << " threads=" << factor.threads
-                      << " threads_used=" << factor.threads_used
-                      << " solve_tasks=" << factor.solve_tasks()
-                      << " value_alignment=" << (reinterpret_cast<std::uintptr_t>(factor.value.data()) % 64)
-                      << " huge_page_hints_accepted=" << factor.huge_page_hints_accepted
-                      << " process_anon_huge_kib=" << mf::memory::anonymous_huge_pages_kib()
-                      << " factor_profile=" << int(factor.profile_enabled);
-            if (factor.profile_enabled) {
-                std::cout << " profile_memory_s=" << factor.phase_seconds[mf::Factor::Memory]
-                          << " profile_assembly_s=" << factor.phase_seconds[mf::Factor::Assembly]
-                          << " profile_pivot_correction_s=" << factor.phase_seconds[mf::Factor::PivotCorrection]
-                          << " profile_elimination_s=" << factor.phase_seconds[mf::Factor::Elimination]
-                          << " profile_schur_s=" << factor.phase_seconds[mf::Factor::SchurUpdate]
-                          << " profile_other_s=" << factor.phase_seconds[mf::Factor::Other];
+            if (text) {
+                using mf::Report;
+                report.row({std::to_string(trial + 1), std::to_string(factor.threads),
+                            Report::seconds(seconds(factor_start, factor_end)),
+                            Report::seconds(seconds(factor_end, solve_end)), Report::seconds(totals.back()),
+                            Report::scientific(residual), Report::scientific(error)});
+                if (factor.profile_enabled) {
+                    const auto& phase = factor.phase_seconds;
+                    report.field("Factor phases", "assembly " + Report::seconds(phase[mf::Factor::Assembly]) +
+                                 ", elimination " + Report::seconds(phase[mf::Factor::Elimination]) +
+                                 ", Schur " + Report::seconds(phase[mf::Factor::SchurUpdate]) +
+                                 ", memory " + Report::seconds(phase[mf::Factor::Memory]) +
+                                 ", pivots " + Report::seconds(phase[mf::Factor::PivotCorrection]) +
+                                 ", other " + Report::seconds(phase[mf::Factor::Other]));
+                }
+            } else {
+                std::cout << "trial=" << trial + 1 << " update_block=" << factor.update_block_size_used
+                          << " factor_s=" << seconds(factor_start, factor_end)
+                          << " solve_s=" << seconds(factor_end, solve_end) << " numeric_total_s=" << totals.back()
+                          << " relative_residual=" << residual << " relative_solution_error=" << error
+                          << " peak_contribution_mib=" << factor.peak_contribution_bytes / 1048576.0
+                          << " inherited_fronts=" << factor.inherited_fronts
+                          << " minimum_pivot=" << factor.minimum_pivot
+                          << " schur_kernel=packed"
+                          << " threads=" << factor.threads
+                          << " threads_used=" << factor.threads_used
+                          << " solve_tasks=" << factor.solve_tasks()
+                          << " value_alignment=" << (reinterpret_cast<std::uintptr_t>(factor.value.data()) % 64)
+                          << " huge_page_hints_accepted=" << factor.huge_page_hints_accepted
+                          << " process_anon_huge_kib=" << mf::memory::anonymous_huge_pages_kib()
+                          << " factor_profile=" << int(factor.profile_enabled);
+                if (factor.profile_enabled) {
+                    std::cout << " profile_memory_s=" << factor.phase_seconds[mf::Factor::Memory]
+                              << " profile_assembly_s=" << factor.phase_seconds[mf::Factor::Assembly]
+                              << " profile_pivot_correction_s=" << factor.phase_seconds[mf::Factor::PivotCorrection]
+                              << " profile_elimination_s=" << factor.phase_seconds[mf::Factor::Elimination]
+                              << " profile_schur_s=" << factor.phase_seconds[mf::Factor::SchurUpdate]
+                              << " profile_other_s=" << factor.phase_seconds[mf::Factor::Other];
+                }
+                std::cout << '\n';
             }
-            std::cout << '\n';
             if (!std::isfinite(residual) || residual > 1e-8 || !std::isfinite(error)) {
                 throw std::runtime_error("Solution verification failed");
             }
@@ -280,6 +324,30 @@ int main(int argc, char** argv) {
         };
         const double median = median_time(totals);
         const double preparation = seconds(loaded, analyzed);
+        if (text) {
+            using mf::Report;
+            report.section("Median");
+            report.header({"Threads", "Factor", "Total", "Speedup"});
+            const double first = median_time(thread_factor_times[0]);
+            for (std::size_t i = 0; i < thread_counts.size(); ++i) {
+                const double time = median_time(thread_factor_times[i]);
+                std::ostringstream speedup;
+                speedup << std::fixed << std::setprecision(2) << first / time;
+                report.row({std::to_string(thread_counts[i]), Report::seconds(time),
+                            Report::seconds(median_time(thread_numeric_times[i])), speedup.str()});
+            }
+            if (!normal_factor_times.empty() && !profiled_factor_times.empty()) {
+                report.field("Factor with profile", Report::seconds(median_time(profiled_factor_times)),
+                             "without " + Report::seconds(median_time(normal_factor_times)));
+            }
+            if (reference_s > 0.0) {
+                report.field("Reference", Report::seconds(reference_s), "median total " + Report::seconds(median));
+            }
+            report.section("Factor");
+            report.field("Smallest pivot", Report::scientific(factor.minimum_pivot));
+            report.field("Update memory", Report::bytes(factor.peak_contribution_bytes), "peak");
+            return 0;
+        }
         std::cout << "median_numeric_s=" << median << " min_numeric_s=" << totals.front()
                   << " median_preparation_plus_numeric_s=" << preparation + median;
         if (reference_s > 0.0) {
