@@ -10,9 +10,7 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 namespace mf::kernel {
 
@@ -144,14 +142,12 @@ int factor_leading_block(ColumnPanel<double> a, const PivotOutput& out, double& 
                 columns[c][r - c] = value;
             }
         };
-#ifdef _OPENMP
         // Fewer than eight tasks do not pay for their creation
         if (width - end >= 64 && omp_in_parallel() && omp_get_num_threads() > 1) {
 #pragma omp taskloop grainsize(8) shared(update_column)
             for (int c = end; c < width; ++c) { update_column(c); }
             continue;
         }
-#endif
         for (int c = end; c < width; ++c) { update_column(c); }
     }
     return -1;

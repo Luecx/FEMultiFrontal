@@ -9,9 +9,7 @@
 #include <exception>
 #include <functional>
 #include <vector>
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 namespace mf::engine {
 
@@ -104,7 +102,6 @@ void traverse(const Plan& symbolic,int threads,bool serial_postorder,
         }
         return;
     }
-#ifdef _OPENMP
     std::function<void(int,int)> visit;
     visit=[&](int root,int depth) {
         if (failed.load(std::memory_order_relaxed)) { return; }
@@ -157,9 +154,6 @@ void traverse(const Plan& symbolic,int threads,bool serial_postorder,
         }
     }
     if (failure) { std::rethrow_exception(failure); }
-#else
-    traverse<MinimumFronts,MinimumWork>(symbolic,1,serial_postorder,process,failed,failure,threads_used,reverse);
-#endif
 }
 
 // The common factorization driver owns the structural groups, contribution

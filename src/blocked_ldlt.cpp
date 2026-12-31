@@ -10,6 +10,7 @@
  */
 #include "blocked_ldlt.h"
 #include "pivot_factor.h"
+#include "profile.h"
 #include "memory.h"
 #include "math/finite.h"
 #include "math/packed_lower.h"
@@ -17,6 +18,7 @@
 #include "math/pivot_block.h"
 #include "math/pivot_root.h"
 #include "multifrontal_engine.h"
+#include "solve_engine.h"
 #include "kernel/assembly/extend_add.h"
 #include "kernel/assembly/extract_panel.h"
 #include "kernel/blas3/gemmt.h"
@@ -29,9 +31,6 @@
 #include <array>
 #include <atomic>
 #include <cmath>
-#include <chrono>
-#include <cstdio>
-#include <cstdlib>
 #include <cstddef>
 #include <exception>
 #include <functional>
@@ -46,9 +45,7 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
-#ifdef _OPENMP
 #include <omp.h>
-#endif
 
 namespace mf {
 namespace {
@@ -79,11 +76,6 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         symbolic.parent.size() != static_cast<std::size_t>(input.n)) {
         throw std::runtime_error("Invalid blocked LDLT settings");
     }
-#ifndef _OPENMP
-    if (factor.threads > 1) {
-        throw std::runtime_error("Parallel blocked LDLT requires WITH_OPENMP=1");
-    }
-#endif
     const int n = input.n;
     const int max_supernode_size = factor.supernode_size == 0
         ? factor.block_size : factor.supernode_size;
@@ -137,18 +129,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     // nodes are kept separate so all children are fully assembled first.
     // The dense front below always unions the patterns of every member.
     // Limit narrow fronts to 32 pivots, retaining the requested maximum
-    // for wider fronts. Zero explicitly restores fixed-width grouping
-    // for comparisons. The requested supernode size remains a hard cap.
-    int small_front_cutoff=768;
-    if (const char* setting=std::getenv("FEMF_LDLT_ADAPTIVE_FRONT")) {
-        char* end=nullptr;
-        const long value=std::strtol(setting,&end,10);
-        if (end==setting || *end!='\0' || value<0 ||
-            value>std::numeric_limits<int>::max()) {
-            throw std::runtime_error("Invalid FEMF_LDLT_ADAPTIVE_FRONT");
-        }
-        small_front_cutoff=static_cast<int>(value);
-    }
+    // for wider fronts. The requested supernode size remains a hard cap.
+    constexpr int small_front_cutoff=768;
     engine::MultifrontalEngine<BlockFront> driver(symbolic,max_supernode_size,true,
                                                    small_front_cutoff);
     const auto& front_groups=driver.groups;
@@ -168,39 +150,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
     }
     std::vector<std::size_t> delays(n, 0), widths(n, 0), panels(n, 0), groups(n, 0);
     std::vector<std::size_t> fast_pivots(n, 0), fallback_searches(n, 0), relaxed_groups(n, 0);
-    std::vector<std::size_t> normalized_attempts(n,0), normalized_accepted(n,0), normalized_pivots(n,0);
-    std::vector<double> normalized_schur_flops(n,0.0);
+    std::vector<std::size_t> normalized_pivots(n,0);
     factor.normalized_panel_pivots = 0;
-    using Clock = std::chrono::steady_clock;
-    const bool profile = std::getenv("FEMF_LDLT_PROFILE") != nullptr;
-    std::vector<double> assembly_s(n,0.0), search_s(n,0.0), schur_s(n,0.0), front_s(n,0.0);
-    // Fine-grained bins are disjoint from each other and from the coarse
-    // assembly/search/Schur bins. One writer per front avoids atomics.
-    // Keep the fine-grained arrays empty unless profiling is requested.
-    std::vector<double> setup_s(profile ? n : 0,0.0);
-    std::vector<double> cache_refresh_s(profile ? n : 0,0.0);
-    std::vector<std::size_t> pivot_major_cache_rows(profile ? n : 0,0);
-    std::vector<std::size_t> segmented_extend_add_rows(profile ? n : 0,0);
-    std::vector<std::size_t> segmented_extend_add_sources(profile ? n : 0,0);
-    std::vector<double> cache_apply_s(profile ? n : 0,0.0);
-    std::vector<double> panel_build_s(profile ? n : 0,0.0);
-    std::vector<double> pivot_bookkeeping_s(profile ? n : 0,0.0);
-    std::vector<double> contribution_s(profile ? n : 0,0.0);
-    // Subphases of assembly and contribution; included in the parent bins,
-    // not additional elapsed time.
-    std::vector<double> front_prepare_s(profile ? n : 0,0.0);
-    std::vector<double> original_assemble_s(profile ? n : 0,0.0);
-    std::vector<double> extend_add_s(profile ? n : 0,0.0);
-    std::vector<double> contribution_copy_s(profile ? n : 0,0.0);
-    std::vector<double> contribution_move_s(profile ? n : 0,0.0);
-    std::vector<std::size_t> contribution_copy_entries(profile ? n : 0,0);
-    std::vector<std::size_t> contribution_moved_fronts(profile ? n : 0,0);
-    // Subphases of front_prepare_s, not additional time.
-    std::vector<double> front_row_union_s(profile ? n : 0,0.0);
-    std::vector<double> front_zero_s(profile ? n : 0,0.0);
-    std::vector<double> front_position_map_s(profile ? n : 0,0.0);
-    std::vector<std::size_t> front_contained_sources(profile ? n : 0,0);
-    std::vector<std::size_t> front_merged_sources(profile ? n : 0,0);
+    Profile* const profile = factor.profile;
+    if (profile) { profile->prepare(factor.threads); }
     std::vector<std::vector<int>> worker_positions(factor.threads);
     // Serial traversal cannot suspend for another front; parallel tasks retain private scratch.
     std::vector<double> serial_scaled_panel,serial_signed_panel,serial_shared_signs,serial_schur_scratch;
@@ -219,7 +172,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             if (node == owner) { break; }
         }
         groups[owner] = 1;
-        const auto started = profile ? Clock::now() : Clock::time_point{};
+        Stopwatch watch(profile);
         bool exact_group = true;
         for (std::size_t k = 1; k < members.size(); ++k) {
             if (symbolic.reuse_child[members[k]] != members[k-1]) {
@@ -239,7 +192,6 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         bool inherited = exact_group && reusable != -1 &&
             contributions[reusable].rows.size() == static_cast<std::size_t>(last - first) &&
             std::equal(first, last, contributions[reusable].rows.begin());
-        const auto row_union_started = profile ? Clock::now() : Clock::time_point{};
         if (inherited) {
             front = std::move(contributions[reusable]);
             contributions[reusable] = BlockFront{};
@@ -253,7 +205,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             auto add_sorted = [&](auto begin, auto end) {
                 if (begin==end) { return; }
                 if (std::includes(front.rows.begin(),front.rows.end(),begin,end)) {
-                    if (profile) { ++front_contained_sources[owner]; }
+                    if (profile) { profile->add(Counter::RowListsContained); }
                     return;
                 }
                 merged.clear();
@@ -261,7 +213,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 std::set_union(front.rows.begin(),front.rows.end(),begin,end,
                                std::back_inserter(merged));
                 front.rows.swap(merged);
-                if (profile) { ++front_merged_sources[owner]; }
+                if (profile) { profile->add(Counter::RowListsMerged); }
             };
             // An exact group follows reuse_child at every link. Symbolic
             // analysis proves that each parent pattern equals its child's
@@ -284,10 +236,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // input range contains repeated indices.
             front.rows.erase(std::unique(front.rows.begin(),front.rows.end()),front.rows.end());
         }
-        if (profile) {
-            front_row_union_s[owner] += std::chrono::duration<double>(
-                Clock::now()-row_union_started).count();
-        }
+        watch.lap(Phase::FrontRows);
         // Check the assembled row union, which includes delays from every
         // child, before using the first child's contribution as the buffer.
         const int first_child = symbolic.first_child[bottom];
@@ -301,13 +250,9 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         if (!inherited) {
             // The frontal matrix must remain fully zero-initialized: original
             // columns and child contributions are subsequently added into it.
-            const auto zero_started = profile ? Clock::now() : Clock::time_point{};
             const auto width = static_cast<std::size_t>(front.rows.size());
             front.reset(static_cast<int>(width));
-            if (profile) {
-                front_zero_s[owner] += std::chrono::duration<double>(
-                    Clock::now()-zero_started).count();
-            }
+            watch.lap(Phase::FrontZero);
         }
         const int width = static_cast<int>(front.rows.size());
         widths[owner] = width;
@@ -319,31 +264,18 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
 
         // A worker's map is live only while assembling its current front;
         // there is no internal task scheduling in this process.
-        int worker = 0;
-#ifdef _OPENMP
-        worker = omp_get_thread_num();
-#endif
-        const auto position_map_started = profile ? Clock::now() : Clock::time_point{};
+        const int worker = serial ? 0 : omp_get_thread_num();
         auto& positions = worker_positions[worker];
         if (width >= 16 && positions.empty()) { positions.resize(n); }
         if (width >= 16) {
             for (int i = 0; i < width; ++i) { positions[front.rows[i]] = i; }
         }
-        if (profile) {
-            front_position_map_s[owner] += std::chrono::duration<double>(
-                Clock::now()-position_map_started).count();
-        }
+        watch.lap(Phase::FrontMap);
         auto locate = [&](int id) {
             return width >= 16 ? positions[id] :
                 static_cast<int>(std::lower_bound(front.rows.begin(), front.rows.end(), id) -
                                  front.rows.begin());
         };
-
-        if (profile) {
-            front_prepare_s[owner] += std::chrono::duration<double>(
-                Clock::now()-started).count();
-        }
-        const auto original_started = profile ? Clock::now() : Clock::time_point{};
         // Assemble every original lower column of the supernode exactly once.
         // Each higher member's column is already in the bottom member's pattern.
         for (int member : members) {
@@ -355,11 +287,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             }
         }
 
-        if (profile) {
-            original_assemble_s[owner] += std::chrono::duration<double>(
-                Clock::now()-original_started).count();
-        }
-        const auto extend_started = profile ? Clock::now() : Clock::time_point{};
+        watch.lap(Phase::OriginalEntries);
         // Extend-add completed child Schur blocks. A child's delayed variables
         // travel with its rows and can enlarge this symbolic supernode.
         for (int child = symbolic.first_child[bottom]; child != -1;
@@ -371,26 +299,19 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             for (int id : source.rows) { child_map.push_back(locate(id)); }
             const bool in_runs = kernel::extend_add(std::as_const(source).lower(),child_map,lower);
             if (profile && in_runs) {
-                ++segmented_extend_add_sources[owner];
-                segmented_extend_add_rows[owner] += child_map.size();
+                profile->add(Counter::ExtendAddRunSources);
+                profile->add(Counter::ExtendAddRunRows, child_map.size());
             }
             source = BlockFront{};
         }
 
-        if (profile) {
-            extend_add_s[owner] += std::chrono::duration<double>(
-                Clock::now()-extend_started).count();
-            assembly_s[owner] += std::chrono::duration<double>(Clock::now()-started).count();
-        }
-        const auto setup_started = profile ? Clock::now() : Clock::time_point{};
+        watch.lap(Phase::ExtendAdd);
         std::vector<int> active(width);
         std::iota(active.begin(), active.end(), 0);
         PivotPanel panel(width, factor.block_size);
 
         PivotCandidates current(lower, panel);
-        if (profile) {
-            setup_s[owner] += std::chrono::duration<double>(Clock::now()-setup_started).count();
-        }
+        watch.lap(Phase::CacheSetup);
         // A batch may leave the diagonal cache stale only when no pivot
         // selection can occur before this panel is flushed.
         bool batch_diagonal_stale = false;
@@ -410,7 +331,6 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         auto& trial_columns=serial ? serial_trial_columns : local_trial_columns;
         auto flush = [&] {
             if (panel.rank == 0) { return; }
-            const auto t = profile ? Clock::now() : Clock::time_point{};
             // Normalize all accepted block sizes/signs for contiguous large
             // Schur updates. Keep the general indexed path for holes or an
             // unusable block transform. Panel.left remains unit-lower for
@@ -469,9 +389,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             } else {
                 kernel::gemmt(panel.l(),panel.r(),active,{values,front.origin},shared_scratch);
             }
-            if (profile) {
-                schur_s[owner] += std::chrono::duration<double>(Clock::now()-t).count();
-            }
+            watch.lap(Phase::Schur);
             ++panels[owner];
             panel.clear();
             current.clear_rows();
@@ -492,6 +410,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 // Otherwise cached diagonals already include every accepted
                 // correction. Fresh rows are always rebuilt after a flush.
             }
+            watch.lap(Phase::CacheRefresh);
         };
 
         while (!active.empty()) {
@@ -508,12 +427,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             // as LLT. Commit only after full-column threshold validation.
             if (
                 panel.rank == 0 && eligible_count >= 4 && factor.block_size >= 5) {
-                const auto started_trial = profile ? Clock::now() : Clock::time_point{};
                 const int m = static_cast<int>(active.size());
                 int k = std::min({static_cast<int>(eligible_count),
                     factor.block_size-1});
                 if (k >= 4) {
-                    ++normalized_attempts[owner];
+                    if (profile) { profile->add(Counter::BatchAttempts); }
                     trial_csc.resize(static_cast<std::size_t>(m)*k);
                     trial_columns.resize(k);
                     trial_inverse.resize(k);
@@ -559,7 +477,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         valid=k>0;
                     }
                     if (valid) {
-                        ++normalized_accepted[owner];
+                        if (profile) { profile->add(Counter::BatchAccepted); }
                         normalized_pivots[owner]+=k;
                         // Store normalized W directly, or unit-lower L for compatibility.
                         int first_shared=-1;
@@ -622,11 +540,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         for (int j=0;j<k;++j) { shared_columns[j]=trial_columns[j]+k-j; }
                         const int count=m-k;
                         active.erase(active.begin(),active.begin()+k);
-                        normalized_schur_flops[owner]+=static_cast<double>(count)*(count+1)*k;
-                        if (profile) {
-                            panel_build_s[owner]+=std::chrono::duration<double>(Clock::now()-started_trial).count();
-                        }
-                        const auto schur_started=profile ? Clock::now() : Clock::time_point{};
+                        watch.lap(Phase::Panel);
                         if (count>0) {
                             if (active.back()-active.front()+1==count) {
                                 kernel::syrk({shared_columns.data(),count,k},trial_signs.data(),
@@ -649,29 +563,21 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                                               active,{values,front.origin},shared_scratch);
                             }
                         }
-                        if (profile) {
-                            schur_s[owner]+=std::chrono::duration<double>(Clock::now()-schur_started).count();
-                        }
+                        watch.lap(Phase::Schur);
                         ++panels[owner];
                         current.clear_rows();
                         current.load_diagonal(active);
+                        watch.lap(Phase::CacheRefresh);
                         continue;
                     }
-                    if (profile) {
-                        panel_build_s[owner]+=std::chrono::duration<double>(Clock::now()-started_trial).count();
-                    }
+                    watch.lap(Phase::Panel);
                 }
             }
 
-            const auto cache_refresh_started = profile ? Clock::now() : Clock::time_point{};
             const int refreshed = current.refresh(active, eligible_count);
-            if (profile) { pivot_major_cache_rows[owner] += refreshed; }
-            if (profile) {
-                cache_refresh_s[owner] +=
-                    std::chrono::duration<double>(Clock::now()-cache_refresh_started).count();
-            }
+            if (profile) { profile->add(Counter::CacheRows, refreshed); }
+            watch.lap(Phase::CacheRefresh);
 
-            const auto search_started = profile ? Clock::now() : Clock::time_point{};
             int pivots[2] = {-1, -1};
             int count = 1;
 
@@ -727,14 +633,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                     }
                 }
             }
-            if (profile) {
-                search_s[owner] += std::chrono::duration<double>(Clock::now()-search_started).count();
-            }
+            watch.lap(Phase::PivotSearch);
             if (pivots[0] == -1) { break; }
 
             // Includes forming the pivot block, computing factor multipliers,
             // appending the L/R panel and writing per-pivot multiplier records.
-            const auto panel_build_started = profile ? Clock::now() : Clock::time_point{};
             PackedSymmetricPivot block;
             block.d = count == 1 ? PivotBlock::scalar(current(pivots[0],pivots[0])) :
                 PivotBlock::symmetric(current(pivots[0],pivots[0]),current(pivots[1],pivots[1]),
@@ -774,41 +677,25 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                 }
             }
             panel.rank += count;
-            if (profile) {
-                panel_build_s[owner] +=
-                    std::chrono::duration<double>(Clock::now()-panel_build_started).count();
-            }
+            watch.lap(Phase::Panel);
 
-            const auto bookkeeping_started = profile ? Clock::now() : Clock::time_point{};
             active.erase(std::remove_if(active.begin(), active.end(), [&](int r) {
                 return r == pivots[0] || (count == 2 && r == pivots[1]);
             }),active.end());
             for (int p=0;p<count;++p) { current.erase(pivots[p]); }
-            if (profile) {
-                pivot_bookkeeping_s[owner] +=
-                    std::chrono::duration<double>(Clock::now()-bookkeeping_started).count();
-            }
+            watch.lap(Phase::PivotRecords);
 
-            const auto cache_apply_started = profile ? Clock::now() : Clock::time_point{};
             current.apply(active,base_rank,count);
-            if (profile) {
-                cache_apply_s[owner] +=
-                    std::chrono::duration<double>(Clock::now()-cache_apply_started).count();
-            }
+            watch.lap(Phase::CacheApply);
 
-            const auto record_started = profile ? Clock::now() : Clock::time_point{};
             block.lower_count = recorded_rows.size() - block.lower_begin;
             owner_records.blocks.push_back(block);
-            if (profile) {
-                pivot_bookkeeping_s[owner] +=
-                    std::chrono::duration<double>(Clock::now()-record_started).count();
-            }
+            watch.lap(Phase::PivotRecords);
         }
         flush();
 
         // Root check and inter-front Schur contribution packaging/inheritance.
         // Includes allocations, active-index mapping and triangular copying.
-        const auto contribution_started = profile ? Clock::now() : Clock::time_point{};
         if (symbolic.parent[owner] == -1) {
             double maximum = 0.0;
             for (int r : active) {
@@ -831,17 +718,11 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
             if (!active.empty() &&
                 active.size() == static_cast<std::size_t>(width - active.front()) &&
                 front.origin + active.front() <= front.stride/2) {
-                const auto move_started = profile ? Clock::now() : Clock::time_point{};
                 output.origin = front.origin + active.front();
                 output.stride = front.stride;
                 output.values = std::move(front.values);
-                if (profile) {
-                    contribution_move_s[owner] += std::chrono::duration<double>(
-                        Clock::now()-move_started).count();
-                    ++contribution_moved_fronts[owner];
-                }
+                if (profile) { profile->add(Counter::ContributionsMoved); }
             } else {
-                const auto copy_started = profile ? Clock::now() : Clock::time_point{};
                 output.stride = static_cast<int>(active.size());
                 output.values.reserve(packed_size(active.size()));
                 if (!active.empty()) {
@@ -884,18 +765,10 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
                         }
                     }
                 }
-                if (profile) {
-                    contribution_copy_s[owner] += std::chrono::duration<double>(
-                        Clock::now()-copy_started).count();
-                    contribution_copy_entries[owner] += packed_size(active.size());
-                }
+                if (profile) { profile->add(Counter::ContributionEntriesCopied, packed_size(active.size())); }
             }
         }
-        if (profile) {
-            contribution_s[owner] +=
-                std::chrono::duration<double>(Clock::now()-contribution_started).count();
-            front_s[owner] = std::chrono::duration<double>(Clock::now()-started).count();
-        }
+        watch.lap(Phase::Contribution);
     };
 
     auto run_nodes=[&](const int* nodes,int count) {
@@ -905,8 +778,8 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         }
     };
     driver.execute(factor.threads,true,run_nodes);
+    Stopwatch pack_watch(profile);
 
-    const auto finalize_started = profile ? Clock::now() : Clock::time_point{};
     // Finalize the pivot headers in postorder. Parallel fronts pack their
     // private multiplier buffers into disjoint postorder intervals.
     std::size_t block_total = 0, row_total = 0, value_total = 0;
@@ -941,9 +814,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         factor.packed_lower_values.resize(value_total);
         auto* const target_rows=factor.packed_lower_rows.data();
         auto* const target_values=factor.packed_lower_values.data();
-#ifdef _OPENMP
 #pragma omp parallel for schedule(dynamic,4) num_threads(factor.threads)
-#endif
         for (int p=0; p<static_cast<int>(pack_owners.size()); ++p) {
             const int owner=pack_owners[p];
             auto& record=records[owner];
@@ -987,53 +858,7 @@ void factorize_blocked_ldlt(PivotFactor& factor, const GeneralMatrix& input,
         }
     }
     if (factor.rank == 0) { factor.minimum_pivot = 0.0; }
-    if (profile) {
-        const double factor_pack_s =
-            std::chrono::duration<double>(Clock::now()-finalize_started).count();
-        auto sum = [](const std::vector<double>& xs) {
-            return std::accumulate(xs.begin(),xs.end(),0.0);
-        };
-        // A residual bin is computed only from disjoint measurement intervals.
-        // It contains front traversal, uninstrumented work and timer overhead,
-        // not additional factorization time. This is CPU-time-like work when
-        // fronts execute concurrently; individual phase sums may overlap.
-        const double measured = sum(assembly_s)+sum(search_s)+sum(schur_s)+
-            sum(setup_s)+sum(cache_refresh_s)+sum(cache_apply_s)+
-            sum(panel_build_s)+sum(pivot_bookkeeping_s)+sum(contribution_s);
-        const double unattributed = sum(front_s)-measured;
-        const auto sum_count = [](const std::vector<std::size_t>& xs) {
-            return std::accumulate(xs.begin(),xs.end(),std::size_t{0});
-        };
-        std::fprintf(stderr,
-            "FEMF_LDLT_PROFILE fronts=%zu relaxed=%zu fast_pivots=%zu fallback_searches=%zu "
-            "assembly_s=%.6f pivot_search_s=%.6f schur_s=%.6f total_front_s=%.6f "
-            "front_setup_s=%.6f cache_refresh_s=%.6f cache_apply_s=%.6f "
-            "panel_build_s=%.6f pivot_bookkeeping_s=%.6f contribution_s=%.6f "
-            "unattributed_front_s=%.6f factor_pack_s=%.6f "
-            "front_prepare_s=%.6f original_assemble_s=%.6f extend_add_s=%.6f "
-            "contribution_copy_s=%.6f contribution_move_s=%.6f "
-            "contribution_copy_entries=%zu contribution_moved_fronts=%zu "
-            "front_row_union_s=%.6f front_zero_s=%.6f front_position_map_s=%.6f "
-            "front_contained_sources=%zu front_merged_sources=%zu "
-            "pivot_major_cache_rows=%zu "
-            "segmented_extend_add_sources=%zu segmented_extend_add_rows=%zu "
-            "normalized_attempts=%zu normalized_accepted=%zu normalized_pivots=%zu normalized_schur_flops=%.0f "
-            "(phase sums overlap with parallel work; subphases included in parent bins)\n",
-            factor.grouped_fronts,factor.relaxed_groups,factor.fast_path_pivots,
-            factor.fallback_searches,sum(assembly_s),sum(search_s),
-            sum(schur_s),sum(front_s),sum(setup_s),sum(cache_refresh_s),
-            sum(cache_apply_s),sum(panel_build_s),sum(pivot_bookkeeping_s),
-            sum(contribution_s),unattributed,factor_pack_s,
-            sum(front_prepare_s),sum(original_assemble_s),sum(extend_add_s),
-            sum(contribution_copy_s),sum(contribution_move_s),
-            sum_count(contribution_copy_entries),sum_count(contribution_moved_fronts),
-            sum(front_row_union_s),sum(front_zero_s),sum(front_position_map_s),
-            sum_count(front_contained_sources),sum_count(front_merged_sources),
-            sum_count(pivot_major_cache_rows),
-            sum_count(segmented_extend_add_sources),
-            sum_count(segmented_extend_add_rows),sum_count(normalized_attempts),
-            sum_count(normalized_accepted),sum_count(normalized_pivots),sum(normalized_schur_flops));
-    }
+    pack_watch.lap(Phase::FactorPack);
     if (prepare_solve) {
         auto plan=engine::make_solve_plan(symbolic,factor.threads,factor.packed_blocks.size(),
             [&](std::size_t i) { return pivot_owners[i]; },

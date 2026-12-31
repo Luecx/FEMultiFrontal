@@ -1,4 +1,5 @@
 #include "qr_symbolic.h"
+#include "profile.h"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -76,7 +77,7 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
     QRSymbolic out;out.m=a.rows();out.n=a.n;out.input_ptr=a.ptr;out.input_row=a.row;
     Incidence rows(a);
     out.order.resize(a.n);std::iota(out.order.begin(),out.order.end(),0);
-    if(options.ordering==QROrdering::NestedDissection){HyperND nd(a,rows);nd.visit(out.order);out.order=std::move(nd.order);}
+    if(options.ordering==QROrdering::NestedDissection){const PhaseScope scope(options.profile,Phase::Dissection);HyperND nd(a,rows);nd.visit(out.order);out.order=std::move(nd.order);}
     const int n=a.n,m=a.rows();out.inverse_order.resize(n);
     for(int j=0;j<n;++j)out.inverse_order[out.order[j]]=j;
 
@@ -121,7 +122,7 @@ QRSymbolic QRSymbolic::analyze(const GeneralMatrix& a,const QROptions& options) 
         while(end<n && end-first<options.supernode_size && out.column_parent[end-1]==end){
             const auto& u=update[end-1];const auto& v=update[end];
             bool exact=u.size()==v.size()+1 && std::equal(u.begin()+1,u.end(),v.begin());
-            bool relaxed=options.relaxed_amalgamation && children[end].size()==1 &&
+            bool relaxed=children[end].size()==1 &&
                 u.size()<=v.size()+1 && v.size()+1-u.size()<=std::max<std::size_t>(4,u.size()/32);
             if(!exact&&!relaxed)break;
             ++end;

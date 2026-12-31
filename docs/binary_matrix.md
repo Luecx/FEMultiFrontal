@@ -27,7 +27,7 @@ Conversion:
 
     mfsolve input.mtx --convert output.femf --matrix-type symmetric
     mfsolve input.mtx --convert output.femf --matrix-type general
-    mfsolve output.femf --matrix-type symmetric --repeat 5
+    mfsolve output.femf --matrix-type symmetric
 
 The fast parallel benchmark accepts a persistent --cache directory and
 --convert-only to prepare passing LDLT inputs from summary.csv. Add

@@ -80,6 +80,7 @@ struct PivotFactor {
     double rank_tolerance  = default_rank_tolerance;
     double pivot_tolerance = default_pivot_tolerance;
     int    threads         = 1;
+    Profile* profile       = nullptr; // receives detailed measurements if set
     // Numerical LDLT panel width in [2,256].
     int    block_size      = 64; // Default numerical Schur-panel rank.
     int    supernode_size  = 96; // Default max supernode width; 0 follows block_size (legacy).
@@ -118,18 +119,6 @@ struct PivotFactor {
 
     // Recover one basic solution and reject an incompatible original-system residual
     std::vector<double> solve(const std::vector<double>& rhs) const;
-
-    // Variables without a pivot, in ascending order (LDLT only)
-    std::vector<int> deflated_variables() const;
-
-    // Solve in scaled coordinates with this pivot for the deflated variables,
-    // serially and without a residual check (LDLT only). Makes the factor of a
-    // singular matrix usable for inverse iteration.
-    std::vector<double> solve_deflated(std::vector<double> y, const std::vector<int>& deflated, double pivot) const;
-
-private:
-    void forward_symmetric(std::size_t begin, std::size_t end, double* work) const;
-    void backward_symmetric(std::size_t begin, std::size_t end, const double* y, double* x) const;
 };
 
 } // namespace mf

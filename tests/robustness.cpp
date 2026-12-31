@@ -39,9 +39,7 @@ int main() {
     reference_settings.block_size = 32;
     reference_settings.supernode_size = 64;
     std::vector<int> thread_counts{1};
-#ifdef _OPENMP
     thread_counts.push_back(4);
-#endif
     auto check = [&](const std::string& name, int n, const std::vector<double>& dense,
                      bool symmetric, int expected_rank, bool incompatible = false, bool natural = false) {
         // Build full CSC directly; no symmetrization can hide unsymmetric input

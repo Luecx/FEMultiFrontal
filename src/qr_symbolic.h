@@ -4,6 +4,7 @@
 #include <vector>
 
 namespace mf {
+class Profile;
 
 enum class QROrdering { Natural, NestedDissection };
 struct QROptions {
@@ -11,10 +12,9 @@ struct QROptions {
     int supernode_size=96;
     int block_size=32;
     int threads=1;
-    bool relaxed_amalgamation=true;
     // A tolerance is used only as a diagnostic after factorization.
     double rank_tolerance=0.0;
-    bool profile=false; // opt-in QR phase timings, no LLT/LDLT effect
+    Profile* profile=nullptr; // receives detailed measurements if set
 };
 
 struct QRFrontPlan {

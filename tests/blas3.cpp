@@ -23,9 +23,6 @@
 #include <vector>
 
 static void check(int dim, int rank, int origin, int layout, bool parallel_run) {
-#ifndef _OPENMP
-    (void)parallel_run;
-#endif
     const int allocated = origin + dim + 7;
     std::vector<int> active;
     for (int i = 0; i < dim; ++i) {
@@ -73,13 +70,11 @@ static void check(int dim, int rank, int origin, int layout, bool parallel_run) 
             if (variant==2) { mf::kernel::gemmt_indexed(l,r,active,c,scratch); }
             if (variant==3) { mf::kernel::gemmt(l,r,active,c,scratch); }
         };
-#ifdef _OPENMP
         if (parallel_run) {
 #pragma omp parallel num_threads(4)
 #pragma omp single
             { update(); }
         } else
-#endif
         { update(); }
         for (std::size_t i=0; i<expected.size(); ++i) {
             const double diff=std::abs(actual[i]-expected[i]);
