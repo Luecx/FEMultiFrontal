@@ -293,6 +293,146 @@ void PivotFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic
     ready = true;
 }
 
+// Forward substitution with the packed LDLT pivots begin .. end-1
+void PivotFactor::forward_symmetric(std::size_t begin,std::size_t end,double* work) const {
+    for (std::size_t bi=begin;bi<end;++bi) {
+        const auto& block=packed_blocks[bi];
+        if (block.normalized) {
+            if (block.d.size==1) {
+                // Dense panels share overlapping row-ID suffixes. Use
+                // exactly the same grouped SIMD substitution as LLT,
+                // without building a new row map or copying W columns.
+                constexpr int limit=8;
+                int width=1;
+                while (width<limit && bi+width<end) {
+                    const auto& prev=packed_blocks[bi+width-1];
+                    const auto& next=packed_blocks[bi+width];
+                    if (!next.normalized || next.d.size!=1 || prev.lower_count==0 ||
+                        next.lower_count+1!=prev.lower_count ||
+                        next.lower_begin!=prev.lower_begin+1 ||
+                        next.rows[0]!=packed_lower_rows[prev.lower_begin]) { break; }
+                    ++width;
+                }
+                if (width>1) {
+                    const double* columns[limit];
+                    double diagonal[limit];
+                    for (int j=0;j<width;++j) {
+                        const auto& item=packed_blocks[bi+j];
+                        columns[j]=packed_lower_values.data()+item.value_begin;
+                        diagonal[j]=std::sqrt(std::abs(item.d(0,0)));
+                    }
+                    kernel::trsv_panel({columns,static_cast<int>(block.lower_count+1),width},
+                        diagonal,block.rows[0],packed_lower_rows.data()+block.lower_begin,work);
+                    bi+=width-1;
+                    continue;
+                }
+                const double root=std::sqrt(std::abs(block.d(0,0)));
+                work[block.rows[0]]/=root;
+                kernel::axpy_indexed(static_cast<int>(block.lower_count),-work[block.rows[0]],
+                    packed_lower_values.data()+block.value_begin,
+                    packed_lower_rows.data()+block.lower_begin,work);
+            } else {
+                const auto root=pivot_root(block.d);
+                if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }
+                const auto [a,b]=root->solve(work[block.rows[0]],work[block.rows[1]]);
+                work[block.rows[0]]=a;
+                work[block.rows[1]]=b;
+                for (std::size_t p=0;p<block.lower_count;++p) {
+                    const auto i=block.value_begin+2*p;
+                    work[packed_lower_rows[block.lower_begin+p]]-=
+                        packed_lower_values[i]*a+packed_lower_values[i+1]*b;
+                }
+            }
+            continue;
+        }
+        const double a = work[block.rows[0]];
+        if (block.d.size == 1) {
+            kernel::axpy_indexed(static_cast<int>(block.lower_count),-a,
+                packed_lower_values.data()+block.value_begin,
+                packed_lower_rows.data()+block.lower_begin,work);
+        } else {
+            const double b = work[block.rows[1]];
+            for (std::size_t p = 0; p < block.lower_count; ++p) {
+                const auto v = block.value_begin + 2 * p;
+                work[packed_lower_rows[block.lower_begin + p]] -=
+                    packed_lower_values[v] * a + packed_lower_values[v + 1] * b;
+            }
+        }
+    }
+}
+
+// Backward substitution with the packed LDLT pivots end-1 .. begin
+void PivotFactor::backward_symmetric(std::size_t begin,std::size_t end,const double* y,double* x) const {
+    for (std::size_t bi=end;bi>begin;) {
+        const auto& block=packed_blocks[--bi];
+        double a = y[block.rows[0]];
+        double b = block.d.size == 2 ? y[block.rows[1]] : 0.0;
+        if (block.normalized) {
+            if (block.d.size==1) {
+                const double root=std::sqrt(std::abs(block.d(0,0)));
+                const double signed_rhs=block.d(0,0)>0.0 ? a : -a;
+                x[block.rows[0]]=(signed_rhs-kernel::dot_indexed(static_cast<int>(block.lower_count),
+                    packed_lower_values.data()+block.value_begin,
+                    packed_lower_rows.data()+block.lower_begin,x))/root;
+            } else {
+                const auto root=pivot_root(block.d);
+                if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }
+                a*=root->signs[0];
+                b*=root->signs[1];
+                for (std::size_t p=0;p<block.lower_count;++p) {
+                    const auto i=block.value_begin+2*p;
+                    const double tail=x[packed_lower_rows[block.lower_begin+p]];
+                    a-=packed_lower_values[i]*tail;
+                    b-=packed_lower_values[i+1]*tail;
+                }
+                const auto [x0,x1]=root->solve_transposed(a,b);
+                x[block.rows[0]]=x0;
+                x[block.rows[1]]=x1;
+            }
+            continue;
+        }
+        if (block.d.size == 1) {
+            a /= block.d(0,0);
+            for (std::size_t p = 0; p < block.lower_count; ++p) {
+                a -= packed_lower_values[block.value_begin + p] *
+                     x[packed_lower_rows[block.lower_begin + p]];
+            }
+        } else {
+            const auto [first,second] = block.d.inverse().solve(a,b);
+            a = first;
+            b = second;
+            for (std::size_t p = 0; p < block.lower_count; ++p) {
+                const auto v = block.value_begin + 2 * p;
+                const double tail = x[packed_lower_rows[block.lower_begin + p]];
+                a -= packed_lower_values[v] * tail;
+                b -= packed_lower_values[v + 1] * tail;
+            }
+        }
+        x[block.rows[0]] = a;
+        if (block.d.size == 2) { x[block.rows[1]] = b; }
+    }
+}
+
+std::vector<int> PivotFactor::deflated_variables() const {
+    std::vector<char> eliminated(matrix->n,0);
+    for (const auto& block:packed_blocks) {
+        for (int j=0;j<block.d.size;++j) { eliminated[block.rows[j]]=1; }
+    }
+    std::vector<int> result;
+    for (int i=0;i<matrix->n;++i) {
+        if (!eliminated[i]) { result.push_back(i); }
+    }
+    return result;
+}
+
+std::vector<double> PivotFactor::solve_deflated(std::vector<double> y,const std::vector<int>& deflated,double pivot) const {
+    std::vector<double> x(matrix->n,0.0);
+    forward_symmetric(0,packed_blocks.size(),y.data());
+    for (int i:deflated) { x[i]=y[i]/pivot; }
+    backward_symmetric(0,packed_blocks.size(),y.data(),x.data());
+    return x;
+}
+
 /**
  * Solve the numerical block factors and check the original unscaled equations.
  *
@@ -316,120 +456,10 @@ std::vector<double> PivotFactor::solve(const std::vector<double>& rhs) const {
     std::vector<double> x(matrix->n,0.0);
     if (kind == Kind::Symmetric) {
         const auto forward_range=[&](std::size_t begin,std::size_t end,double* work) {
-        for (std::size_t bi=begin;bi<end;++bi) {
-            const auto& block=packed_blocks[bi];
-            if (block.normalized) {
-                if (block.d.size==1) {
-                    // Dense panels share overlapping row-ID suffixes. Use
-                    // exactly the same grouped SIMD substitution as LLT,
-                    // without building a new row map or copying W columns.
-                    constexpr int limit=8;
-                    int width=1;
-                    while (width<limit && bi+width<end) {
-                        const auto& prev=packed_blocks[bi+width-1];
-                        const auto& next=packed_blocks[bi+width];
-                        if (!next.normalized || next.d.size!=1 || prev.lower_count==0 ||
-                            next.lower_count+1!=prev.lower_count ||
-                            next.lower_begin!=prev.lower_begin+1 ||
-                            next.rows[0]!=packed_lower_rows[prev.lower_begin]) { break; }
-                        ++width;
-                    }
-                    if (width>1) {
-                        const double* columns[limit];
-                        double diagonal[limit];
-                        for (int j=0;j<width;++j) {
-                            const auto& item=packed_blocks[bi+j];
-                            columns[j]=packed_lower_values.data()+item.value_begin;
-                            diagonal[j]=std::sqrt(std::abs(item.d(0,0)));
-                        }
-                        kernel::trsv_panel({columns,static_cast<int>(block.lower_count+1),width},
-                            diagonal,block.rows[0],packed_lower_rows.data()+block.lower_begin,work);
-                        bi+=width-1;
-                        continue;
-                    }
-                    const double root=std::sqrt(std::abs(block.d(0,0)));
-                    work[block.rows[0]]/=root;
-                    kernel::axpy_indexed(static_cast<int>(block.lower_count),-work[block.rows[0]],
-                        packed_lower_values.data()+block.value_begin,
-                        packed_lower_rows.data()+block.lower_begin,work);
-                } else {
-                    const auto root=pivot_root(block.d);
-                    if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }
-                    const auto [a,b]=root->solve(work[block.rows[0]],work[block.rows[1]]);
-                    work[block.rows[0]]=a;
-                    work[block.rows[1]]=b;
-                    for (std::size_t p=0;p<block.lower_count;++p) {
-                        const auto i=block.value_begin+2*p;
-                        work[packed_lower_rows[block.lower_begin+p]]-=
-                            packed_lower_values[i]*a+packed_lower_values[i+1]*b;
-                    }
-                }
-                continue;
-            }
-            const double a = work[block.rows[0]];
-            if (block.d.size == 1) {
-                kernel::axpy_indexed(static_cast<int>(block.lower_count),-a,
-                    packed_lower_values.data()+block.value_begin,
-                    packed_lower_rows.data()+block.lower_begin,work);
-            } else {
-                const double b = work[block.rows[1]];
-                for (std::size_t p = 0; p < block.lower_count; ++p) {
-                    const auto v = block.value_begin + 2 * p;
-                    work[packed_lower_rows[block.lower_begin + p]] -=
-                        packed_lower_values[v] * a + packed_lower_values[v + 1] * b;
-                }
-            }
-        }
+            forward_symmetric(begin,end,work);
         };
         const auto backward_range=[&](std::size_t begin,std::size_t end) {
-        for (std::size_t bi=end;bi>begin;) {
-            const auto& block=packed_blocks[--bi];
-            double a = y[block.rows[0]];
-            double b = block.d.size == 2 ? y[block.rows[1]] : 0.0;
-            if (block.normalized) {
-                if (block.d.size==1) {
-                    const double root=std::sqrt(std::abs(block.d(0,0)));
-                    const double signed_rhs=block.d(0,0)>0.0 ? a : -a;
-                    x[block.rows[0]]=(signed_rhs-kernel::dot_indexed(static_cast<int>(block.lower_count),
-                        packed_lower_values.data()+block.value_begin,
-                        packed_lower_rows.data()+block.lower_begin,x.data()))/root;
-                } else {
-                    const auto root=pivot_root(block.d);
-                    if (!root) { throw std::runtime_error("Invalid normalized pivot block"); }
-                    a*=root->signs[0];
-                    b*=root->signs[1];
-                    for (std::size_t p=0;p<block.lower_count;++p) {
-                        const auto i=block.value_begin+2*p;
-                        const double tail=x[packed_lower_rows[block.lower_begin+p]];
-                        a-=packed_lower_values[i]*tail;
-                        b-=packed_lower_values[i+1]*tail;
-                    }
-                    const auto [x0,x1]=root->solve_transposed(a,b);
-                    x[block.rows[0]]=x0;
-                    x[block.rows[1]]=x1;
-                }
-                continue;
-            }
-            if (block.d.size == 1) {
-                a /= block.d(0,0);
-                for (std::size_t p = 0; p < block.lower_count; ++p) {
-                    a -= packed_lower_values[block.value_begin + p] *
-                         x[packed_lower_rows[block.lower_begin + p]];
-                }
-            } else {
-                const auto [first,second] = block.d.inverse().solve(a,b);
-                a = first;
-                b = second;
-                for (std::size_t p = 0; p < block.lower_count; ++p) {
-                    const auto v = block.value_begin + 2 * p;
-                    const double tail = x[packed_lower_rows[block.lower_begin + p]];
-                    a -= packed_lower_values[v] * tail;
-                    b -= packed_lower_values[v + 1] * tail;
-                }
-            }
-            x[block.rows[0]] = a;
-            if (block.d.size == 2) { x[block.rows[1]] = b; }
-        }
+            backward_symmetric(begin,end,y.data(),x.data());
         };
         const auto rows=[&](std::size_t i,auto visit) {
             const auto& block=packed_blocks[i];

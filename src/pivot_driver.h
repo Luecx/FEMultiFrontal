@@ -8,9 +8,11 @@
  */
 #pragma once
 
+#include "report.h"
+
 namespace mf {
 
 // Execute explicit symmetric/PSD/general modes using the same standalone binary
-int run_pivot_driver(int argc, char** argv);
+int run_pivot_driver(int argc, char** argv, OutputFormat output);
 
 } // namespace mf

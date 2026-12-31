@@ -118,6 +118,18 @@ struct PivotFactor {
 
     // Recover one basic solution and reject an incompatible original-system residual
     std::vector<double> solve(const std::vector<double>& rhs) const;
+
+    // Variables without a pivot, in ascending order (LDLT only)
+    std::vector<int> deflated_variables() const;
+
+    // Solve in scaled coordinates with this pivot for the deflated variables,
+    // serially and without a residual check (LDLT only). Makes the factor of a
+    // singular matrix usable for inverse iteration.
+    std::vector<double> solve_deflated(std::vector<double> y, const std::vector<int>& deflated, double pivot) const;
+
+private:
+    void forward_symmetric(std::size_t begin, std::size_t end, double* work) const;
+    void backward_symmetric(std::size_t begin, std::size_t end, const double* y, double* x) const;
 };
 
 } // namespace mf

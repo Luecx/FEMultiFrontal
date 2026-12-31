@@ -67,7 +67,8 @@ double process_cpu_seconds() {
  * General includes every nonsymmetric sign pattern; positivity of its symmetric
  * part is not used to choose Cholesky. The input and matrix graph are distinct.
  */
-int run_pivot_driver(int argc, char** argv) {
+int run_pivot_driver(int argc, char** argv, OutputFormat output) {
+    const bool text = output == OutputFormat::Text;
     // Parse robust-mode settings independently of SPD-only kernel experiments
     std::string matrix_type = "symmetric";
     std::string ordering = "nd";
@@ -78,6 +79,7 @@ int run_pivot_driver(int argc, char** argv) {
     int ldlt_block_size = 64;
     int ldlt_supernode_size = 96;
     bool analyze_only = false;
+    bool accurate_rank = false;
     for (int i = 2; i < argc; ++i) {
         const std::string option = argv[i];
         if (option == "--matrix-type" && i + 1 < argc) { matrix_type = argv[++i]; }
@@ -89,12 +91,14 @@ int run_pivot_driver(int argc, char** argv) {
         else if ((option == "--ldlt-block-size" || option == "--block-size") && i + 1 < argc) { ldlt_block_size = std::stoi(argv[++i]); }
         else if ((option == "--ldlt-supernode-size" || option == "--supernode-size") && i + 1 < argc) { ldlt_supernode_size = std::stoi(argv[++i]); }
         else if (option == "--analyze-only") { analyze_only = true; }
+        else if (option == "--accurate-rank") { accurate_rank = true; }
         else { throw std::runtime_error("Unsupported or incomplete pivoted-mode option: " + option); }
     }
     const bool symmetric = matrix_type == "symmetric" || matrix_type == "psd";
     if ((!symmetric && matrix_type != "general") || repeat < 1 || threads < 1) {
         throw std::runtime_error("Expected matrix-type spd/symmetric/psd/general and positive repeat/threads");
     }
+    if (accurate_rank && !symmetric) { throw std::runtime_error("--accurate-rank needs matrix-type symmetric or psd"); }
     if (ldlt_block_size < 2 || ldlt_block_size > 256) {
         throw std::runtime_error("--ldlt-block-size must be in [2,256]");
     }
@@ -154,22 +158,39 @@ int run_pivot_driver(int argc, char** argv) {
     auto elapsed = [](Clock::time_point begin, Clock::time_point end) {
         return std::chrono::duration<double>(end - begin).count();
     };
-    std::cout << std::unitbuf << std::setprecision(9)
-              << "solver=pivoted_multifrontal matrix_type=" << matrix_type << " threads=" << threads << '\n'
-              << "matrix_n=" << matrix.n << " full_nnz=" << matrix.row.size() << " ordering=" << ordering << '\n'
-              << "load_s=" << elapsed(start, loaded) << " graph_ordering_s=" << elapsed(loaded, ordered)
-              << " permutation_symbolic_s=" << elapsed(ordered, analyzed) << '\n'
-              << "graph_build_s=" << elapsed(loaded, graph_built)
-              << " ordering_s=" << elapsed(graph_built, ordered)
-              << " matrix_permute_s=" << elapsed(ordered, permuted_at)
-              << " permuted_graph_s=" << elapsed(permuted_at, symbolic_graph_at)
-              << " symbolic_s=" << elapsed(symbolic_graph_at, analyzed)
-              << " preparation_s=" << elapsed(loaded, analyzed) << '\n'
-              << "symbolic_nnz=" << symbolic.row.size()
-              << " symbolic_max_front=" << symbolic.max_front
-              << " symbolic_flops=" << symbolic.factor_flops << '\n'
-              << "scaling=sqrt_row_column_max rank_tolerance=" << rank_tolerance
-              << " pivot_tolerance=" << pivot_tolerance << " rank_method=threshold_front_pivots\n";
+    std::cout << std::unitbuf << std::setprecision(9);
+    Report report(std::cout);
+    if (text) {
+        report.title(symmetric ? "FEMultiFrontal: LDLT factorization" : "FEMultiFrontal: LU factorization");
+        report.section("Matrix");
+        report.field("File", argv[1]);
+        report.field("Size", Report::dimensions(matrix.n, matrix.n));
+        report.field("Nonzeros", Report::count(matrix.row.size()));
+        report.section("Analysis");
+        report.field("Ordering", ordering == "nd" ? "nested dissection" : "natural");
+        report.field("Factor nonzeros", Report::count(symbolic.row.size()), "before pivoting");
+        report.field("Largest front", Report::count(symbolic.max_front), "before pivoting");
+        report.field("Operations", Report::operations(symbolic.factor_flops));
+        report.field("Time", Report::seconds(elapsed(loaded, analyzed)),
+                     "ordering " + Report::seconds(elapsed(graph_built, ordered)) +
+                     ", reading the file " + Report::seconds(elapsed(start, loaded)));
+    } else {
+        std::cout << "solver=pivoted_multifrontal matrix_type=" << matrix_type << " threads=" << threads << '\n'
+                  << "matrix_n=" << matrix.n << " full_nnz=" << matrix.row.size() << " ordering=" << ordering << '\n'
+                  << "load_s=" << elapsed(start, loaded) << " graph_ordering_s=" << elapsed(loaded, ordered)
+                  << " permutation_symbolic_s=" << elapsed(ordered, analyzed) << '\n'
+                  << "graph_build_s=" << elapsed(loaded, graph_built)
+                  << " ordering_s=" << elapsed(graph_built, ordered)
+                  << " matrix_permute_s=" << elapsed(ordered, permuted_at)
+                  << " permuted_graph_s=" << elapsed(permuted_at, symbolic_graph_at)
+                  << " symbolic_s=" << elapsed(symbolic_graph_at, analyzed)
+                  << " preparation_s=" << elapsed(loaded, analyzed) << '\n'
+                  << "symbolic_nnz=" << symbolic.row.size()
+                  << " symbolic_max_front=" << symbolic.max_front
+                  << " symbolic_flops=" << symbolic.factor_flops << '\n'
+                  << "scaling=sqrt_row_column_max rank_tolerance=" << rank_tolerance
+                  << " pivot_tolerance=" << pivot_tolerance << " rank_method=threshold_front_pivots\n";
+    }
     if (analyze_only) {
         // Hash structural output outside preparation timing, so equal fill
         // counts alone cannot conceal changed permutations or frontal rows.
@@ -188,7 +209,8 @@ int run_pivot_driver(int argc, char** argv) {
         mix_range(symbolic.parent);
         mix_range(symbolic.reuse_child);
         mix_range(symbolic.postorder);
-        std::cout << "preparation_hash=" << hash << '\n';
+        if (text) { report.field("Structure hash", std::to_string(hash)); }
+        else { std::cout << "preparation_hash=" << hash << '\n'; }
         return 0;
     }
 
@@ -206,8 +228,13 @@ int run_pivot_driver(int argc, char** argv) {
     options.threads=threads;
     options.block_size=ldlt_block_size;
     options.supernode_size=ldlt_supernode_size;
+    options.accurate_rank=accurate_rank;
     FactorStatistics stats;
     std::vector<double> totals;
+    if (text) {
+        report.section("Factorization and solve, " + std::to_string(threads) + (threads == 1 ? " thread" : " threads"));
+        report.header({"Run", "Factor", "Solve", "Total", "Residual"});
+    }
     for (int trial = 0; trial < repeat; ++trial) {
         const auto begin = Clock::now();
         const double cpu_begin = process_cpu_seconds();
@@ -236,20 +263,34 @@ int run_pivot_driver(int argc, char** argv) {
             norm += static_cast<long double>(rhs[i]) * rhs[i];
         }
         const long double relative = norm > 0.0L ? std::sqrt(residual / norm) : std::sqrt(residual);
-        std::cout << "trial=" << trial + 1 << " factor_s=" << elapsed(begin, factored)
-                  << " solve_s=" << elapsed(factored, solved) << " numeric_total_s=" << totals.back()
-                  << " factor_cpu_s=" << cpu_factored-cpu_begin
-                  << " solve_cpu_s=" << cpu_solved-cpu_solve_begin
-                  << " numeric_cpu_s=" << (cpu_factored-cpu_begin)+(cpu_solved-cpu_solve_begin)
-                  << " rank_estimate=" << stats.rank << " nullity_estimate=" << matrix.n - stats.rank
-                  << " solution_unique=" << int(stats.rank == matrix.n) << " max_front=" << stats.maximum_front
-                  << " delayed_candidates=" << stats.delayed_candidates << " pivots_2x2=" << stats.two_by_two_pivots
-                  << " relative_residual=" << relative;
-        if (symmetric) {
-            std::cout << " inertia_positive=" << stats.positive_directions << " inertia_negative=" << stats.negative_directions
-                      << " inertia_zero=" << matrix.n - stats.rank;
+        if (text) {
+            report.row({std::to_string(trial + 1), Report::seconds(elapsed(begin, factored)),
+                        Report::seconds(elapsed(factored, solved)), Report::seconds(totals.back()),
+                        Report::scientific(static_cast<double>(relative))});
+        } else {
+            std::cout << "trial=" << trial + 1 << " factor_s=" << elapsed(begin, factored)
+                      << " solve_s=" << elapsed(factored, solved) << " numeric_total_s=" << totals.back()
+                      << " factor_cpu_s=" << cpu_factored-cpu_begin
+                      << " solve_cpu_s=" << cpu_solved-cpu_solve_begin
+                      << " numeric_cpu_s=" << (cpu_factored-cpu_begin)+(cpu_solved-cpu_solve_begin)
+                      << " rank_estimate=" << stats.rank << " nullity_estimate=" << matrix.n - stats.rank
+                      << " solution_unique=" << int(stats.rank == matrix.n) << " max_front=" << stats.maximum_front
+                      << " delayed_candidates=" << stats.delayed_candidates << " pivots_2x2=" << stats.two_by_two_pivots
+                      << " relative_residual=" << relative;
+            if (accurate_rank) {
+                const auto& nullspace = factor.nullspace();
+                std::cout << " first_rank_estimate=" << stats.estimated_rank
+                          << " nullspace_s=" << nullspace.seconds
+                          << " nullspace_iterations=" << nullspace.iterations
+                          << " largest_zero_eigenvalue=" << nullspace.largest_zero
+                          << " smallest_nonzero_eigenvalue=" << nullspace.smallest_nonzero;
+            }
+            if (symmetric) {
+                std::cout << " inertia_positive=" << stats.positive_directions << " inertia_negative=" << stats.negative_directions
+                          << " inertia_zero=" << matrix.n - stats.rank;
+            }
+            std::cout << '\n';
         }
-        std::cout << '\n';
         if (!std::isfinite(relative) || relative > std::max(1e-8, 100.0 * rank_tolerance)) {
             throw std::runtime_error("Pivoted benchmark residual failed");
         }
@@ -257,6 +298,35 @@ int run_pivot_driver(int argc, char** argv) {
     std::sort(totals.begin(), totals.end());
     const std::size_t middle = totals.size() / 2;
     const double median = totals.size() % 2 ? totals[middle] : 0.5 * (totals[middle - 1] + totals[middle]);
+    if (text) {
+        if (repeat > 1) { report.row({"Median", "", "", Report::seconds(median)}); }
+        report.section("Rank");
+        report.field("Rank", Report::count(stats.rank) + " of " + Report::count(matrix.n),
+                     accurate_rank ? "first estimate " + Report::count(stats.estimated_rank) : "estimated from the pivots");
+        report.field("Nullspace", Report::count(matrix.n - stats.rank));
+        if (accurate_rank) {
+            report.field("Time", Report::seconds(factor.nullspace().seconds),
+                         std::to_string(factor.nullspace().iterations) + " iterations, part of the factor time");
+            // The gap shows whether the rank depends on the tolerance
+            const auto& nullspace = factor.nullspace();
+            if (nullspace.dimension > 0) {
+                report.field("Largest zero", Report::scientific(nullspace.largest_zero), "upper bound, for the scaled matrix");
+            }
+            if (nullspace.smallest_nonzero > 0.0) {
+                report.field("Next eigenvalue", Report::scientific(nullspace.smallest_nonzero), "upper bound");
+            }
+        }
+        report.field("Rank tolerance", Report::scientific(rank_tolerance));
+        report.section("Pivots");
+        if (symmetric) {
+            report.field("Positive", Report::count(stats.positive_directions));
+            report.field("Negative", Report::count(stats.negative_directions));
+            report.field("2x2 pivots", Report::count(stats.two_by_two_pivots));
+        }
+        report.field("Delayed", Report::count(stats.delayed_candidates));
+        report.field("Largest front", Report::count(stats.maximum_front));
+        return 0;
+    }
     if (symmetric) {
         std::cout << "ldlt_block_size=" << ldlt_block_size
                   << " ldlt_supernode_size="
