@@ -3,7 +3,7 @@
 #include <algorithm>
 #include <cmath>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf::kernel {
 

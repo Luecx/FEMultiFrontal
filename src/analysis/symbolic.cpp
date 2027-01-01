@@ -12,7 +12,7 @@
 #include <numeric>
 #include <stdexcept>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf {
 

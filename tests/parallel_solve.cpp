@@ -4,7 +4,7 @@
 #include "femf/general_matrix.h"
 #include "femf/symbolic.h"
 
-#include <omp.h>
+#include "support/openmp.h"
 #include <algorithm>
 #include <cmath>
 #include <iostream>

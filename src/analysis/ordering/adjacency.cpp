@@ -2,7 +2,7 @@
 
 #include <numeric>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf::ordering {
 
