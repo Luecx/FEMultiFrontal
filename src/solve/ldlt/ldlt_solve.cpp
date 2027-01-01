@@ -6,6 +6,7 @@
 #include "solve/engine/pivoted_solve.h"
 #include "solve/engine/solve_engine.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -18,11 +19,21 @@ namespace mf {
  * gives one basic solution. An incompatible right-hand side is an error.
  */
 std::vector<double> LDLTFactor::solve(const std::vector<double>& rhs) const {
-    if (!ready || !matrix || rhs.size() != static_cast<std::size_t>(matrix->n)) {
+    if (!ready || !matrix) { throw std::runtime_error("Pivot factors are not ready"); }
+    std::vector<double> result(matrix->n);
+    SolveWorkspace workspace;
+    solve(rhs, result, workspace);
+    return result;
+}
+
+void LDLTFactor::solve(std::span<const double> rhs, std::span<double> x, SolveWorkspace& workspace) const {
+    const auto size = matrix ? static_cast<std::size_t>(matrix->n) : 0;
+    if (!ready || !matrix || rhs.size() != size || x.size() != size) {
         throw std::runtime_error("Pivot factors are not ready or RHS dimension is invalid");
     }
-    auto y = engine::scale_rhs(rhs, scale);
-    std::vector<double> x(matrix->n, 0.0);
+    auto& y = workspace.y;
+    engine::scale_rhs(rhs, scale, y);
+    std::fill(x.begin(), x.end(), 0.0);
     const auto forward_range=[&](std::size_t begin,std::size_t end,double* work) {
         for (std::size_t bi=begin;bi<end;++bi) {
             const auto& block=pivots[bi];
@@ -143,13 +154,12 @@ std::vector<double> LDLTFactor::solve(const std::vector<double>& rhs) const {
         const auto& block=pivots[i];
         for (int j=0;j<block.d.size;++j) { visit(block.rows[j]); }
     };
-    if (!engine::execute_solve(solve_plan,threads,y,rows,forward_range,backward_range)) {
+    if (!engine::execute_solve(solve_plan,threads,y,workspace,rows,forward_range,backward_range)) {
         forward_range(0,pivots.size(),y.data());
         backward_range(0,pivots.size());
     }
     for (int i = 0; i < matrix->n; ++i) { x[i] *= scale[i]; }
-    engine::check_solution(*matrix, x, rhs, rank, rank_tolerance);
-    return x;
+    engine::check_solution(*matrix, x, rhs, rank, rank_tolerance, workspace);
 }
 
 } // namespace mf

@@ -9,7 +9,7 @@
 #include <exception>
 #include <functional>
 #include <vector>
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf::engine {
 

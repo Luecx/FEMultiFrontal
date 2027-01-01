@@ -19,7 +19,7 @@
 #include <immintrin.h>
 #endif
 #if defined(__AVX2__) && defined(__FMA__)
-#include <omp.h>
+#include "support/openmp.h"
 #endif
 
 namespace mf::dense {

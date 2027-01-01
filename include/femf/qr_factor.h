@@ -1,6 +1,8 @@
 #pragma once
 #include "femf/qr_symbolic.h"
+#include "femf/solve_workspace.h"
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace mf {
@@ -18,6 +20,10 @@ public:
     GeneralMatrix R() const;
     // Basic least-squares solution, free ordered coordinates zero.
     std::vector<double> solve(const std::vector<double>& b) const;
+    // The same with reused memory. Only the scheduler of several threads
+    // still allocates. The spans must not overlap.
+    void solve(std::span<const double> b,std::span<double> x,SolveWorkspace& workspace) const;
+    void reserve(SolveWorkspace& workspace) const;
     // Actual minimum-norm LS solution for the retained computed rank.
     // Preparation reuses a second sparse QR of R_active^T for multiple RHS.
     void prepare_minimum_norm();
@@ -53,7 +59,7 @@ private:
     void require_ready() const;
     const double* r_row(int col) const;
     std::vector<double> apply(const std::vector<double>&,int,bool) const;
-    void apply_front(const Record&,double*,int,bool) const;
+    void apply_front(const Record&,double*,int,bool,memory::UninitializedValues& local) const;
     std::vector<double> solve_transposed_full_column_rank(const std::vector<double>&) const;
 };
 } // namespace mf

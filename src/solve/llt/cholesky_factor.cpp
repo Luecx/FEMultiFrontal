@@ -36,7 +36,7 @@
 #include <string>
 #include <utility>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf {
 
@@ -347,17 +347,26 @@ void CholeskyFactor::factorize_impl(const Matrix& matrix, const Symbolic& symbol
  * parallel paths use the same scalar CSC factors.
  */
 std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::vector<double>& rhs) const {
+    std::vector<double> result(rhs.size());
+    SolveWorkspace workspace;
+    solve(symbolic, rhs, result, workspace);
+    return result;
+}
+
+void CholeskyFactor::solve(const Symbolic& symbolic, std::span<const double> rhs, std::span<double> x,
+                           SolveWorkspace& workspace) const {
     // Validate factor and right-hand-side dimensions before substitution
     const int n = static_cast<int>(symbolic.parent.size());
-    if (rhs.size() != static_cast<std::size_t>(n) || value.size() != symbolic.row.size()) {
+    if (rhs.size() != static_cast<std::size_t>(n) || x.size() != rhs.size() || value.size() != symbolic.row.size()) {
         throw std::runtime_error("Factor/solve dimension mismatch");
     }
-    auto x = rhs;
+    std::copy(rhs.begin(), rhs.end(), x.begin());
 
     // Exact consecutive scalar chains share one row list. Sparse/small factors
     // keep the legacy traversal so plan construction cannot dominate a solve.
     constexpr int panel_limit = 8;
-    std::vector<unsigned char> panel_width;
+    auto& panel_width = workspace.panel_width;
+    panel_width.clear();
     if (n >= 1024 && value.size() >= static_cast<std::size_t>(n) * 16) {
         panel_width.assign(n, 0);
         for (int first = 0; first < n;) {
@@ -418,9 +427,7 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
     const auto backward_range=[&](std::size_t begin,std::size_t end) {
         for (auto i=end;i>begin;) { backward(symbolic.postorder[--i]); }
     };
-    if (engine::execute_solve(solve_plan_,threads,x,rows,forward_range,backward_range)) {
-        return x;
-    }
+    if (engine::execute_solve(solve_plan_,threads,x,workspace,rows,forward_range,backward_range)) { return; }
 
     // Apply groups in pivot order; small or sparse plans retain scalar traversal
     for (int c = 0; c < n; ++c) {
@@ -428,7 +435,6 @@ std::vector<double> CholeskyFactor::solve(const Symbolic& symbolic, const std::v
         else { forward_group(c, x.data(), nullptr); }
     }
     for (int c = n - 1; c >= 0; --c) { backward(c); }
-    return x;
 }
 
 } // namespace mf

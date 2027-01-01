@@ -8,11 +8,13 @@
  */
 #pragma once
 
+#include "femf/solve_workspace.h"
 #include "femf/symbolic.h"
 #include "femf/detail/memory.h"
 #include "femf/detail/solve_plan.h"
 
 #include <cstddef>
+#include <span>
 #include <vector>
 
 namespace mf {
@@ -69,6 +71,9 @@ struct CholeskyFactor {
     // Exact consecutive chains share forward row traversal in groups of eight.
     // Large plans reuse a weighted subtree cut and the common solve engine.
     std::vector<double> solve(const Symbolic& symbolic, const std::vector<double>& rhs) const;
+    // The same without allocations. Both spans have n entries.
+    void solve(const Symbolic& symbolic, std::span<const double> rhs, std::span<double> result,
+               SolveWorkspace& workspace) const;
 
     std::size_t solve_tasks() const { return solve_plan_.subtrees.size(); }
 

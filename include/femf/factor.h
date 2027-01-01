@@ -11,8 +11,10 @@
 #include "femf/lu_factor.h"
 #include "femf/profile.h"
 #include "femf/qr_factor.h"
+#include "femf/solve_workspace.h"
 #include "femf/symbolic.h"
 
+#include <span>
 #include <vector>
 
 namespace mf {
@@ -41,6 +43,11 @@ public:
     void factorize(const Matrix& matrix,const Symbolic& symbolic,const FactorOptions& options);
     void factorize(const GeneralMatrix& matrix,const Symbolic& symbolic,const FactorOptions& options);
     std::vector<double> solve(const std::vector<double>& rhs) const;
+    // The same without allocations if the workspace was reserved for this factor.
+    // QR with several threads still allocates in its scheduler. rhs has one entry
+    // per row, result one per column, and they must not overlap.
+    void solve(std::span<const double> rhs,std::span<double> result,SolveWorkspace& workspace) const;
+    void reserve(SolveWorkspace& workspace) const;
     FactorStatistics statistics() const;
     // QR accepts arbitrary rectangular CSC. The QRSymbolic plan must outlive
     // this factor; permutations are internal and solves use original coordinates.

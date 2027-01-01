@@ -2,13 +2,15 @@
 
 #include "femf/detail/memory.h"
 #include "femf/detail/solve_plan.h"
+#include "femf/solve_workspace.h"
 #include "femf/symbolic.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <exception>
 #include <numeric>
-#include <omp.h>
+#include "support/openmp.h"
+#include <span>
 #include <vector>
 
 namespace mf::engine {
@@ -111,16 +113,18 @@ SolvePlan make_solve_plan(const Symbolic& symbolic,int threads,
 // rows(unit, visit) enumerates all pivot variable IDs of an atomic unit.
 // Kernels retain their existing arithmetic and SIMD layouts.
 template<class Rows,class Forward,class Backward>
-bool execute_solve(const SolvePlan& plan,int threads,std::vector<double>& y,
+bool execute_solve(const SolvePlan& plan,int threads,std::span<double> y,SolveWorkspace& workspace,
                    Rows rows,Forward forward,Backward backward) {
     if (!plan.parallel() || threads!=plan.requested_threads || threads<2) {
         return false;
     }
     const int tasks=static_cast<int>(plan.subtrees.size());
     const int workers=std::min(threads,tasks);
-    std::vector<memory::UninitializedValues> contributions(tasks);
-    std::vector<std::exception_ptr> errors(tasks);
-    for (auto& buffer:contributions) { buffer.resize(y.size()); }
+    auto& contributions=workspace.contributions;
+    auto& errors=workspace.errors;
+    if (contributions.size()<plan.subtrees.size()) { contributions.resize(tasks); }
+    errors.assign(tasks,nullptr);
+    for (int task=0;task<tasks;++task) { contributions[task].resize(y.size()); }
 
 #pragma omp parallel for num_threads(workers) schedule(static)
     for (int task=0;task<tasks;++task) {
@@ -153,7 +157,6 @@ bool execute_solve(const SolvePlan& plan,int threads,std::vector<double>& y,
             });
         }
     }
-    contributions.clear();
     for (const auto& r:plan.separator) { forward(r.begin,r.end,y.data()); }
     for (auto it=plan.separator.rbegin();it!=plan.separator.rend();++it) {
         backward(it->begin,it->end);
