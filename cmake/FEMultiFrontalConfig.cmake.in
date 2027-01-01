@@ -1,0 +1,12 @@
+@PACKAGE_INIT@
+
+include(CMakeFindDependencyMacro)
+if(@FEMULTIFRONTAL_NEEDS_OPENMP@)
+    find_dependency(OpenMP COMPONENTS CXX)
+endif()
+if(@FEMULTIFRONTAL_EIGEN@)
+    find_dependency(Eigen3 NO_MODULE)
+endif()
+
+include("${CMAKE_CURRENT_LIST_DIR}/FEMultiFrontalTargets.cmake")
+check_required_components(FEMultiFrontal)
