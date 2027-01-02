@@ -25,7 +25,7 @@
 #include <stdexcept>
 #include <string>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 /**
  * Verify factor reconstruction and solutions across different elimination trees.

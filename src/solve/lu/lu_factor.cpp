@@ -277,11 +277,21 @@ void LUFactor::factorize(const GeneralMatrix& input, const Symbolic& symbolic) {
  * gives one basic solution. An incompatible right-hand side is an error.
  */
 std::vector<double> LUFactor::solve(const std::vector<double>& rhs) const {
-    if (!ready || !matrix || rhs.size() != static_cast<std::size_t>(matrix->n)) {
+    if (!ready || !matrix) { throw std::runtime_error("Pivot factors are not ready"); }
+    std::vector<double> result(matrix->n);
+    SolveWorkspace workspace;
+    solve(rhs, result, workspace);
+    return result;
+}
+
+void LUFactor::solve(std::span<const double> rhs, std::span<double> x, SolveWorkspace& workspace) const {
+    const auto size = matrix ? static_cast<std::size_t>(matrix->n) : 0;
+    if (!ready || !matrix || rhs.size() != size || x.size() != size) {
         throw std::runtime_error("Pivot factors are not ready or RHS dimension is invalid");
     }
-    auto y = engine::scale_rhs(rhs, row_scale);
-    std::vector<double> x(matrix->n, 0.0);
+    auto& y = workspace.y;
+    engine::scale_rhs(rhs, row_scale, y);
+    std::fill(x.begin(), x.end(), 0.0);
     for (const auto& pivot : pivots) {
         const double a = y[pivot.row];
         for (std::size_t p = 0; p < pivot.lower_rows.size(); ++p) {
@@ -296,8 +306,7 @@ std::vector<double> LUFactor::solve(const std::vector<double>& rhs) const {
         x[pivot->column] = a / pivot->diagonal;
     }
     for (int i = 0; i < matrix->n; ++i) { x[i] *= column_scale[i]; }
-    engine::check_solution(*matrix, x, rhs, rank, rank_tolerance);
-    return x;
+    engine::check_solution(*matrix, x, rhs, rank, rank_tolerance, workspace);
 }
 
 } // namespace mf

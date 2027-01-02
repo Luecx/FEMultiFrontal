@@ -10,7 +10,7 @@
 #if defined(__AVX2__) && defined(__FMA__)
 #include <immintrin.h>
 #endif
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf::kernel {
 

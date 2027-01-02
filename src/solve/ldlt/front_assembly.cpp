@@ -5,7 +5,7 @@
 #include <iterator>
 #include <utility>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf::ldlt {
 

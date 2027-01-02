@@ -6,7 +6,7 @@
 #include <numeric>
 #include <utility>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf::ordering {
 

@@ -191,7 +191,9 @@ int main(){
             parallel.factorize(a,p,opt);
             require(profile.seconds(Phase::Panel)>0,"QR phase profiling");
             require(parallel.rank()==n,"large-front rank");
+#ifdef _OPENMP
             require(parallel.threads_used()>1,"OpenMP team not used");
+#endif
             auto b=a.multiply(wave(n));
             close(a.multiply(parallel.solve(b)),b);
             close(serial.solve(b),parallel.solve(b));

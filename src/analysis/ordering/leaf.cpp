@@ -5,7 +5,7 @@
 #include <bit>
 #include <cstdint>
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf::ordering {
 

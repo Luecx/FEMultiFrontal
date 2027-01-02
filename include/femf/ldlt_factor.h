@@ -9,10 +9,12 @@
 #include "femf/detail/solve_plan.h"
 #include "femf/factor_options.h"
 #include "femf/general_matrix.h"
+#include "femf/solve_workspace.h"
 #include "femf/symbolic.h"
 
 #include <array>
 #include <cstddef>
+#include <span>
 #include <vector>
 
 namespace mf {
@@ -82,6 +84,9 @@ struct LDLTFactor {
 
     void factorize(const GeneralMatrix& input, const Symbolic& symbolic);
     std::vector<double> solve(const std::vector<double>& rhs) const;
+    // The same without allocations. The result has one entry per column and must
+    // not overlap the right-hand side.
+    void solve(std::span<const double> rhs, std::span<double> result, SolveWorkspace& workspace) const;
 };
 
 } // namespace mf

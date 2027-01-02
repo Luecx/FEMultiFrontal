@@ -158,13 +158,20 @@ GeneralMatrix GeneralMatrix::from_symmetric(const Matrix& matrix) {
 
 /** Apply each stored full entry exactly once to its equation row. */
 std::vector<double> GeneralMatrix::multiply(const std::vector<double>& x) const {
+    std::vector<double> result(rows());
+    multiply(x, result);
+    return result;
+}
+
+void GeneralMatrix::multiply(std::span<const double> x, std::span<double> result) const {
     // Check dimensions before applying the full nonsymmetric operator
-    if (x.size() != static_cast<std::size_t>(n)) { throw std::runtime_error("Matrix-vector dimension mismatch"); }
-    std::vector<double> result(rows(), 0.0);
+    if (x.size() != static_cast<std::size_t>(n) || result.size() != static_cast<std::size_t>(rows())) {
+        throw std::runtime_error("Matrix-vector dimension mismatch");
+    }
+    std::fill(result.begin(), result.end(), 0.0);
     for (int c = 0; c < n; ++c) {
         for (std::size_t p = ptr[c]; p < ptr[c + 1]; ++p) { result[row[p]] += value[p] * x[c]; }
     }
-    return result;
 }
 
 /**

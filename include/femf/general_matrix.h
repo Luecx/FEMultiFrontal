@@ -11,6 +11,8 @@
 #include "femf/matrix.h"
 #include "femf/detail/memory.h"
 
+#include <span>
+
 namespace mf {
 
 /**
@@ -44,6 +46,7 @@ struct GeneralMatrix {
 
     // Apply A, without mirroring off-diagonal entries
     std::vector<double> multiply(const std::vector<double>& x) const;
+    void multiply(std::span<const double> x, std::span<double> result) const;
 
     // Row and column orders both use new-to-original indexing
     GeneralMatrix permute(const std::vector<int>& rows, const std::vector<int>& columns) const;

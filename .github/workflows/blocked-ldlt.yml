@@ -13,7 +13,8 @@ jobs:
       - uses: actions/checkout@v4
       - name: Build
         run: |
-          cmake -B build
+          sudo apt-get update && sudo apt-get install -y libeigen3-dev
+          cmake -B build -DFEMULTIFRONTAL_EIGEN=ON
           cmake --build build -j2
       - name: Run the regression tests
         env:
@@ -31,3 +32,20 @@ jobs:
           ./build/mfsolve tests/symmetric.mtx --matrix-type symmetric --profile > profile.txt
           grep -q '^profile_original_entries_s=' profile.txt
           grep -q '^profile_adjacency_s=' profile.txt
+      - name: Use the installed package
+        run: |
+          cmake --install build --prefix "$RUNNER_TEMP/femf"
+          cmake -S tests/package -B build-package -DCMAKE_PREFIX_PATH="$RUNNER_TEMP/femf"
+          cmake --build build-package
+          ./build-package/package_test
+
+  without-openmp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build without OpenMP and for any CPU
+        run: |
+          cmake -B build -DFEMULTIFRONTAL_OPENMP=OFF -DFEMULTIFRONTAL_NATIVE=OFF
+          cmake --build build -j2
+      - name: Run the regression tests
+        run: ctest --test-dir build --output-on-failure

@@ -82,6 +82,30 @@ std::vector<double> Factor::solve(const std::vector<double>& rhs) const {
     return mode_==Factorization::LU ? lu_.solve(rhs) : ldlt_.solve(rhs);
 }
 
+void Factor::solve(std::span<const double> rhs,std::span<double> result,SolveWorkspace& workspace) const {
+    if (mode_==Factorization::QR) { qr_.solve(rhs,result,workspace); return; }
+    if (!plan_) { throw std::runtime_error("Factor is not ready"); }
+    if (mode_==Factorization::LLT) { CholeskyFactor::solve(*plan_,rhs,result,workspace); }
+    else if (mode_==Factorization::LU) { lu_.solve(rhs,result,workspace); }
+    else { ldlt_.solve(rhs,result,workspace); }
+}
+
+void Factor::reserve(SolveWorkspace& workspace) const {
+    if (mode_==Factorization::QR) { qr_.reserve(workspace); return; }
+    if (!plan_) { throw std::runtime_error("Factor is not ready"); }
+    const auto n=plan_->parent.size();
+    if (mode_==Factorization::LLT) {
+        workspace.panel_width.reserve(n);
+    } else {
+        workspace.y.reserve(n);
+        workspace.product.reserve(n);
+    }
+    const auto tasks=statistics().solve_tasks;
+    if (workspace.contributions.size()<tasks) { workspace.contributions.resize(tasks); }
+    for (auto& buffer:workspace.contributions) { buffer.reserve(n); }
+    workspace.errors.reserve(tasks);
+}
+
 void Factor::factorize(const GeneralMatrix& matrix,const QRSymbolic& symbolic,const QROptions& options) {
     plan_=nullptr;mode_=Factorization::QR;qr_.factorize(matrix,symbolic,options);
 }

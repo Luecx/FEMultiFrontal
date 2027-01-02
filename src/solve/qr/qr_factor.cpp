@@ -2,6 +2,7 @@
 #include "femf/profile.h"
 #include "kernel/lapack/householder.h"
 #include "solve/engine/multifrontal_engine.h"
+#include "support/openmp.h"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -242,9 +243,9 @@ const double* QRFactor::r_row(int col)const{return r_values_.data()+symbolic_->r
 std::size_t QRFactor::reflector_entries()const{std::size_t count=0;for(const auto& r:records_)count+=r.tails.size()+r.reflectors.size();return count;}
 std::size_t QRFactor::r_entries()const{if(!ready_)return 0;std::size_t count=0;for(int j:pivot_columns_)count+=symbolic_->r_ptr[j+1]-symbolic_->r_ptr[j];return count;}
 
-void QRFactor::apply_front(const Record& record,double* w,int nrhs,bool transpose) const {
+void QRFactor::apply_front(const Record& record,double* w,int nrhs,bool transpose,memory::UninitializedValues& local) const {
     int m=static_cast<int>(record.slots.size());if(record.reflectors.empty())return;
-    memory::UninitializedValues local(static_cast<std::size_t>(m)*nrhs);
+    local.resize(static_cast<std::size_t>(m)*nrhs);
     for(int c=0;c<nrhs;++c)for(int r=0;r<m;++r)local[static_cast<std::size_t>(c)*m+r]=w[static_cast<std::size_t>(c)*symbolic_->m+record.slots[r]];
     const int count=static_cast<int>(record.reflectors.size());
     auto one=[&](int i){
@@ -282,14 +283,14 @@ std::vector<double> QRFactor::apply(const std::vector<double>& x,int nrhs,bool t
     std::vector<double> w=transpose?x:std::vector<double>(x.size()),out;
     if(transpose){
         out.resize(x.size());std::atomic<bool> failed{false};std::exception_ptr failure;
-        auto process=[&](const int* ids,int count){for(int i=0;i<count;++i)apply_front(records_[ids?ids[i]:i],w.data(),nrhs,true);};
+        auto process=[&](const int* ids,int count){memory::UninitializedValues local;for(int i=0;i<count;++i)apply_front(records_[ids?ids[i]:i],w.data(),nrhs,true,local);};
         engine::traverse<16,20000000>(*symbolic_,options_.threads,true,process,failed,failure);
         for(int c=0;c<nrhs;++c)for(int r=0;r<m;++r)out[static_cast<std::size_t>(c)*m+r]=w[static_cast<std::size_t>(c)*m+output_slots_[r]];
     }else{
         for(int c=0;c<nrhs;++c)for(int r=0;r<m;++r)w[static_cast<std::size_t>(c)*m+output_slots_[r]]=x[static_cast<std::size_t>(c)*m+r];
         // Reverse traversal: parent transforms precede independent children.
         std::atomic<bool> failed{false};std::exception_ptr failure;
-        auto process=[&](const int* ids,int count){for(int i=count;i-->0;)apply_front(records_[ids?ids[i]:i],w.data(),nrhs,false);};
+        auto process=[&](const int* ids,int count){memory::UninitializedValues local;for(int i=count;i-->0;)apply_front(records_[ids?ids[i]:i],w.data(),nrhs,false,local);};
         engine::traverse<16,20000000>(*symbolic_,options_.threads,true,process,failed,failure,nullptr,true);
         out.swap(w);
     }
@@ -309,12 +310,33 @@ GeneralMatrix QRFactor::R()const{
     return out;
 }
 std::vector<double> QRFactor::solve(const std::vector<double>& b)const{
-    auto c=apply_QT(b);std::vector<double> y(symbolic_->n,0.),x(symbolic_->n);
+    require_ready();std::vector<double> x(symbolic_->n);SolveWorkspace workspace;solve(b,x,workspace);return x;
+}
+void QRFactor::reserve(SolveWorkspace& workspace)const{
+    require_ready();std::size_t rows=0;
+    for(const auto& r:records_)rows=std::max(rows,r.slots.size());
+    workspace.y.reserve(symbolic_->m);workspace.x.reserve(symbolic_->n);
+    if(workspace.fronts.size()<static_cast<std::size_t>(options_.threads))workspace.fronts.resize(options_.threads);
+    for(auto& front:workspace.fronts)front.reserve(rows);
+}
+void QRFactor::solve(std::span<const double> b,std::span<double> x,SolveWorkspace& workspace)const{
+    require_ready();
+    if(b.size()!=static_cast<std::size_t>(symbolic_->m)||x.size()!=static_cast<std::size_t>(symbolic_->n))throw std::runtime_error("QR RHS dimension mismatch");
+    reserve(workspace);
+    // Q^T b in the row slots of the fronts. A front has no scheduling point, so
+    // every thread can keep its own buffer.
+    auto& w=workspace.y;w.assign(b.begin(),b.end());
+    std::atomic<bool> failed{false};std::exception_ptr failure;
+    auto process=[&](const int* ids,int count){
+        auto& local=workspace.fronts[options_.threads>1?omp_get_thread_num():0];
+        for(int i=0;i<count;++i)apply_front(records_[ids?ids[i]:i],w.data(),1,true,local);
+    };
+    engine::traverse<16,20000000>(*symbolic_,options_.threads,true,process,failed,failure);
+    auto& y=workspace.x;y.assign(symbolic_->n,0.);
     for(int r=rank();r-->0;){int j=pivot_columns_[r];const auto& f=symbolic_->fronts[symbolic_->owner[j]];int local=j-f.first;
-        double v=c[r];const auto* values=r_row(j);for(int k=local+1;k<static_cast<int>(f.columns.size());++k)v-=values[k-local]*y[f.columns[k]];
+        double v=w[output_slots_[r]];const auto* values=r_row(j);for(int k=local+1;k<static_cast<int>(f.columns.size());++k)v-=values[k-local]*y[f.columns[k]];
         y[j]=v/values[0];if(!std::isfinite(y[j]))throw std::runtime_error("Nonfinite QR solution");}
     for(int j=0;j<symbolic_->n;++j)x[symbolic_->order[j]]=y[j];
-    return x;
 }
 void QRFactor::prepare_minimum_norm(){
     require_ready();if(rank()==symbolic_->n||rank()==0){minimum_factor_.reset();minimum_plan_.reset();return;}

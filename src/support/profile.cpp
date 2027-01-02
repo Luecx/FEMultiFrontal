@@ -1,6 +1,6 @@
 #include "femf/profile.h"
 
-#include <omp.h>
+#include "support/openmp.h"
 
 namespace mf {
 
